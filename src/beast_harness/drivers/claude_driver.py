@@ -759,6 +759,20 @@ class ClaudeManagedDriver:
         )
 
 
+_DEFAULT_CLAUDE_SDK_MODEL = "claude-sonnet-4-6"
+_MAX_STDERR_LINES = 40
+_MAX_STDERR_CHARS = 4000
+
+
+def _redact_secret_text(text: str, secret_value: str | None) -> str:
+    if not secret_value:
+        return text
+    cleaned = secret_value.strip()
+    if not cleaned:
+        return text
+    return text.replace(cleaned, "[REDACTED]")
+
+
 @dataclass
 class _ActiveClaudeRun:
     run_id: str
@@ -781,12 +795,14 @@ class ClaudeSdkDriver:
         cli_binary: str = "claude",
         allow_cli_login: bool = True,
         base_env: Mapping[str, str] | None = None,
+        default_model: str = _DEFAULT_CLAUDE_SDK_MODEL,
     ) -> None:
         self._secrets = ensure_chained_secret_provider(secrets)
         self._secret_key_name = secret_key_name
         self._cli_binary = cli_binary
         self._allow_cli_login = allow_cli_login
         self._base_env = dict(base_env) if base_env is not None else None
+        self._default_model = default_model.strip() or _DEFAULT_CLAUDE_SDK_MODEL
         self._runs: dict[str, DriverRunResult] = {}
         self._active_runs: dict[str, _ActiveClaudeRun] = {}
 
@@ -840,7 +856,7 @@ class ClaudeSdkDriver:
     bh:hasModelProfile [
         a bh:ModelProfile ;
         bh:modelFamily "anthropic" ;
-        bh:modelIdentifier "claude-sonnet-4-6" ;
+        bh:modelIdentifier "{self._default_model}" ;
         bh:contextWindowTokens 200000
     ] ;
     bh:supportsFacet [
@@ -890,6 +906,7 @@ class ClaudeSdkDriver:
         facets: dict[str, Any],
         resume_session_id: str | None = None,
         api_key: str | None = None,
+        stderr_lines: list[str] | None = None,
     ) -> Any:
         try:
             import claude_agent_sdk as cas
@@ -947,11 +964,21 @@ class ClaudeSdkDriver:
             "can_use_tool": can_use,
             "env": env_overrides,
             "setting_sources": [],
+            "model": str(facets.get("model") or "").strip() or self._default_model,
         }
         if cli_resolved:
             opts_kwargs["cli_path"] = Path(cli_resolved)
-        if facets.get("model"):
-            opts_kwargs["model"] = str(facets["model"])
+        if stderr_lines is not None:
+
+            def _on_stderr(line: str) -> None:
+                cleaned = line.strip()
+                if not cleaned:
+                    return
+                stderr_lines.append(_redact_secret_text(cleaned, api_key))
+                if len(stderr_lines) > _MAX_STDERR_LINES:
+                    del stderr_lines[: len(stderr_lines) - _MAX_STDERR_LINES]
+
+            opts_kwargs["stderr"] = _on_stderr
         if facets.get("thinking_effort"):
             opts_kwargs["effort"] = str(facets["thinking_effort"])
         if facets.get("max_budget_usd") is not None:
@@ -973,7 +1000,7 @@ class ClaudeSdkDriver:
         facets: dict[str, Any],
         prompt: str,
         resume_session_id: str | None = None,
-    ) -> tuple[Any, dict[str, Any], str]:
+    ) -> tuple[Any, dict[str, Any], str, list[str]]:
         try:
             import claude_agent_sdk as cas
         except ImportError as exc:
@@ -987,12 +1014,14 @@ class ClaudeSdkDriver:
                 f"ClaudeSdkDriver requires {self._secret_key_name} or an installed 'claude' CLI."
             )
 
+        stderr_lines: list[str] = []
         opts = self.build_agent_options(
             workspace_path=workspace_path,
             posture=posture,
             facets=facets,
             resume_session_id=resume_session_id,
             api_key=api_key,
+            stderr_lines=stderr_lines,
         )
 
         query_kwargs: dict[str, Any] = {"prompt": prompt, "options": opts}
@@ -1006,7 +1035,7 @@ class ClaudeSdkDriver:
                 )
 
         provisional_session_id = resume_session_id or f"claude-{uuid.uuid4().hex[:12]}"
-        return cas, query_kwargs, provisional_session_id
+        return cas, query_kwargs, provisional_session_id, stderr_lines
 
     async def _execute_query(
         self,
@@ -1016,11 +1045,11 @@ class ClaudeSdkDriver:
         facets: dict[str, Any],
         prompt: str,
         resume_session_id: str | None = None,
-        prepared: tuple[Any, dict[str, Any], str] | None = None,
+        prepared: tuple[Any, dict[str, Any], str, list[str]] | None = None,
         run_id: str | None = None,
     ) -> DriverRunResult:
         if prepared is None:
-            cas, query_kwargs, resolved_session_id = self._prepare_query(
+            cas, query_kwargs, resolved_session_id, stderr_lines = self._prepare_query(
                 workspace_path=workspace_path,
                 posture=posture,
                 facets=facets,
@@ -1028,7 +1057,7 @@ class ClaudeSdkDriver:
                 resume_session_id=resume_session_id,
             )
         else:
-            cas, query_kwargs, resolved_session_id = prepared
+            cas, query_kwargs, resolved_session_id, stderr_lines = prepared
 
         text_parts: list[str] = []
         audit_events: list[dict[str, Any]] = []
@@ -1069,7 +1098,12 @@ class ClaudeSdkDriver:
         except Exception as exc:
             if isinstance(exc, HarnessError):
                 raise
-            raise HarnessError(f"ClaudeSdkDriver query failed: {exc}") from exc
+            detail = str(exc)
+            if stderr_lines:
+                stderr_tail = "\n".join(stderr_lines)[-_MAX_STDERR_CHARS:]
+                if stderr_tail and stderr_tail not in detail:
+                    detail = f"{detail} | stderr: {stderr_tail}"
+            raise HarnessError(f"ClaudeSdkDriver query failed: {detail}") from exc
 
         answer = final_result_text or ("\n".join(text_parts).strip() if text_parts else None)
         if structured_output is None and isinstance(facets.get("structured_output_schema"), dict):
@@ -1115,7 +1149,7 @@ class ClaudeSdkDriver:
             prompt=prompt,
             resume_session_id=resume_session_id,
         )
-        _, _, provisional_session_id = prepared
+        _, _, provisional_session_id, _ = prepared
         run_id = f"{provisional_session_id}-run-{uuid.uuid4().hex[:6]}"
 
         run_in_background = facets.get("background", True) is not False

@@ -14,6 +14,7 @@ from typing import Any
 
 import pytest
 
+from beast_harness.capability_graph import parse_and_validate_capability_ttl
 from beast_harness.drivers.claude_driver import ClaudeSdkDriver
 from beast_harness.drivers.codex_driver import CodexAppServerDriver
 from beast_harness.ledger import SessionLedger
@@ -26,6 +27,7 @@ from beast_harness.types import (
     DriverRunResult,
     EndpointDescriptor,
     ExecutionPosture,
+    HarnessError,
     RunState,
     SessionRecord,
     VerifiedRepoRef,
@@ -465,3 +467,68 @@ for raw in sys.stdin:
     assert done_claude["answer"] == "CLAUDE_PAR_OK"
     assert done_codex["status"] == "finished"
     assert done_codex["answer"] == "CODEX_PAR_OK"
+
+
+def test_claude_sdk_defaults_to_announced_model_and_honors_override(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    _install_fake_claude_sdk(monkeypatch, release_event=asyncio.Event())
+    driver = ClaudeSdkDriver(
+        secrets=EnvSecretProvider({"ANTHROPIC_API_KEY": "sk-test"}),
+        allow_cli_login=False,
+    )
+
+    default_opts = driver.build_agent_options(
+        workspace_path=None,
+        posture=ExecutionPosture.OBSERVE_ONLY,
+        facets={},
+    )
+    assert default_opts.model == "claude-sonnet-4-6"
+
+    override_opts = driver.build_agent_options(
+        workspace_path=None,
+        posture=ExecutionPosture.OBSERVE_ONLY,
+        facets={"model": "claude-opus-4-6"},
+    )
+    assert override_opts.model == "claude-opus-4-6"
+
+    eps = parse_and_validate_capability_ttl(driver.announce_capabilities_ttl()[0])
+    assert len(eps) == 1
+    assert (
+        eps[0].capability_graph_digest
+        == "7e034d3850700019c3ab593c65bb110d6f39b48ba4fab6680045367dd90b822f"
+    )
+
+
+@pytest.mark.asyncio
+async def test_claude_sdk_captures_and_redacts_stderr_on_query_failure(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    _install_fake_claude_sdk(monkeypatch, release_event=asyncio.Event())
+    fake_cas = sys.modules["claude_agent_sdk"]
+
+    async def _failing_query(*, prompt: str, options: Any):
+        _ = prompt
+        assert callable(options.stderr)
+        options.stderr("fatal: bad token sk-secret-xyz123")
+        raise RuntimeError("Command failed with exit code 1")
+        yield  # pragma: no cover
+
+    fake_cas.query = _failing_query  # type: ignore[attr-defined]
+
+    driver = ClaudeSdkDriver(
+        secrets=EnvSecretProvider({"ANTHROPIC_API_KEY": "sk-secret-xyz123"}),
+        allow_cli_login=False,
+    )
+
+    with pytest.raises(HarnessError) as exc_info:
+        await driver._execute_query(
+            workspace_path=None,
+            posture=ExecutionPosture.OBSERVE_ONLY,
+            facets={},
+            prompt="Check stderr surfacing",
+        )
+
+    msg = str(exc_info.value)
+    assert "fatal: bad token [REDACTED]" in msg
+    assert "sk-secret-xyz123" not in msg
