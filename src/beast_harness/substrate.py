@@ -22,6 +22,7 @@ from beast_harness.drivers.beast_driver import BeastPeerDriver
 from beast_harness.drivers.claude_driver import ClaudeManagedDriver, ClaudeSdkDriver
 from beast_harness.drivers.codex_driver import CodexAppServerDriver
 from beast_harness.drivers.cursor_driver import CursorCloudDriver, CursorLocalDriver
+from beast_harness.drivers.kiro_driver import KiroCliDriver
 from beast_harness.ledger import SessionLedger
 from beast_harness.ref_verifier import PublishedRefVerifier
 from beast_harness.secrets import (
@@ -602,6 +603,15 @@ def create_default_substrate(
                 secrets=effective_secrets,
                 state_root=root / "codex",
                 base_env=driver_base_env,
+            ),
+            KiroCliDriver(
+                secrets=effective_secrets,
+                state_root=root / "kiro",
+                base_env=driver_base_env,
+                allow_cli_login=(
+                    env_source.get("BEAST_HARNESS_KIRO_ALLOW_CLI_LOGIN", "").strip().lower()
+                    in {"1", "true", "yes"}
+                ),
             ),
         ]
     )
