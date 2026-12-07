@@ -654,7 +654,7 @@ class CodexAppServerDriver:
         )
         self._active_turns[thread_id] = active
 
-        if facets.get("background") is True:
+        if facets.get("background", True) is not False:
             return DriverRunResult(
                 native_agent_id=thread_id,
                 run_id=turn_id,
@@ -754,7 +754,7 @@ class CodexAppServerDriver:
         )
         self._active_turns[session.native_agent_id] = new_active
 
-        if facets.get("background") is True:
+        if merged_facets.get("background", True) is not False:
             return DriverRunResult(
                 native_agent_id=session.native_agent_id,
                 run_id=turn_id,

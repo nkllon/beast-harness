@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -206,7 +207,8 @@ class HarnessSubstrate:
         if "extra_repos" in facets_dict and isinstance(facets_dict["extra_repos"], list):
             verified_extras: list[dict[str, Any]] = []
             for extra in facets_dict["extra_repos"]:
-                v_extra = self._ref_verifier.verify_published_ref(
+                v_extra = await asyncio.to_thread(
+                    self._ref_verifier.verify_published_ref,
                     str(extra["url"]),
                     str(extra["ref"]),
                 )
@@ -218,7 +220,8 @@ class HarnessSubstrate:
         session_id = f"bh-{uuid.uuid4().hex[:12]}"
         verified_ref: VerifiedRepoRef | None = None
         if repo_url is not None:
-            verified_ref = self._ref_verifier.verify_published_ref(
+            verified_ref = await asyncio.to_thread(
+                self._ref_verifier.verify_published_ref,
                 repo_url,
                 ref,
                 base_ref=base_ref,
@@ -231,7 +234,8 @@ class HarnessSubstrate:
                 writable_wt = (
                     resolved_posture == ExecutionPosture.PROPOSE_DIFF and not independent_review
                 )
-                verified_ref = self._ref_verifier.materialize_worktree(
+                verified_ref = await asyncio.to_thread(
+                    self._ref_verifier.materialize_worktree,
                     verified_ref,
                     session_id=session_id,
                     writable=writable_wt,
@@ -255,9 +259,12 @@ class HarnessSubstrate:
                 facets=facets_dict,
                 independent_review=independent_review,
             )
-        except Exception:
+        except BaseException:
             if verified_ref and verified_ref.local_worktree_path:
-                self._ref_verifier.cleanup_worktree(verified_ref.local_worktree_path)
+                await asyncio.to_thread(
+                    self._ref_verifier.cleanup_worktree,
+                    verified_ref.local_worktree_path,
+                )
             raise
 
         record = self._ledger.create_session(
@@ -299,7 +306,7 @@ class HarnessSubstrate:
     ) -> SessionRecord:
         clear_wt = False
         if release_worktree and session.worktree_path:
-            self._ref_verifier.cleanup_worktree(session.worktree_path)
+            await asyncio.to_thread(self._ref_verifier.cleanup_worktree, session.worktree_path)
             clear_wt = True
         updated = self._ledger.update_from_driver_result(
             session.session_id,
@@ -327,7 +334,8 @@ class HarnessSubstrate:
         if "extra_repos" in facets_dict and isinstance(facets_dict["extra_repos"], list):
             verified_extras: list[dict[str, Any]] = []
             for extra in facets_dict["extra_repos"]:
-                v_extra = self._ref_verifier.verify_published_ref(
+                v_extra = await asyncio.to_thread(
+                    self._ref_verifier.verify_published_ref,
                     str(extra["url"]),
                     str(extra["ref"]),
                 )
@@ -384,7 +392,7 @@ class HarnessSubstrate:
         session = self._ledger.get_session(session_id)
         if session.status.is_terminal:
             if session.worktree_path:
-                self._ref_verifier.cleanup_worktree(session.worktree_path)
+                await asyncio.to_thread(self._ref_verifier.cleanup_worktree, session.worktree_path)
                 return self._ledger.update_from_driver_result(
                     session_id,
                     DriverRunResult(

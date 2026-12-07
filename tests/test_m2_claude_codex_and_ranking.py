@@ -657,6 +657,7 @@ for raw in sys.stdin:
     assert st_after_rev["threads"]["thr_1"]["ephemeral"] is True
 
     # 2. Multi-turn session resumption across separate codex app-server subprocesses
+    # Default start/send return immediately in 'running' state; harness_wait collects completion.
     s_start = _extract_mcp_json(
         await mcp.call_tool(
             "harness_start",
@@ -667,6 +668,15 @@ for raw in sys.stdin:
                 "target_endpoint_id": "codex-app-server",
                 "facets": {"structured_output_schema": schema},
             },
+        )
+    )["session"]
+    assert s_start["status"] == "running"
+    assert s_start["worktree_path"] is not None
+
+    s_start = _extract_mcp_json(
+        await mcp.call_tool(
+            "harness_wait",
+            {"session_id": s_start["session_id"], "timeout_seconds": 10.0},
         )
     )["session"]
     assert s_start["status"] == "finished"
@@ -681,8 +691,29 @@ for raw in sys.stdin:
             },
         )
     )["session"]
+    assert s_turn2["status"] == "running"
+
+    s_turn2 = _extract_mcp_json(
+        await mcp.call_tool(
+            "harness_wait",
+            {"session_id": s_start["session_id"], "timeout_seconds": 10.0},
+        )
+    )["session"]
     assert s_turn2["status"] == "finished"
     assert s_turn2["structured_output"]["verdict"] == "RESUMED_TURN_2"
+
+    # Explicit background=False still blocks synchronously until finished
+    s_sync = _extract_mcp_json(
+        await mcp.call_tool(
+            "harness_start",
+            {
+                "prompt": "Sync turn check",
+                "target_endpoint_id": "codex-app-server",
+                "facets": {"background": False, "structured_output_schema": schema},
+            },
+        )
+    )["session"]
+    assert s_sync["status"] == "finished"
 
     # Cancel cleans up retained detached worktree
     wt_dir = Path(s_start["worktree_path"])
@@ -838,6 +869,8 @@ for raw in sys.stdin:
         prompt="Verify env scrubbing and stderr drain",
         target_endpoint_id="codex-app-server",
     )
+    assert rec.status == RunState.RUNNING
+    rec = await substrate.wait(rec.session_id, timeout_seconds=10.0)
     assert rec.status == RunState.FINISHED
     assert rec.answer == "ISOLATED_OK"
     assert raw_provider.get_calls == {"OPENAI_API_KEY": 1}

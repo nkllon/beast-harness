@@ -100,7 +100,11 @@ def build_mcp_server(substrate: HarnessSubstrate | None = None):
         facets: dict[str, Any] | None = None,
         independent_review: bool = False,
     ) -> str:
-        """Start an async agent run against a verified published git ref or standalone prompt."""
+        """Start a non-blocking async agent run against a verified published git ref or prompt.
+
+        Returns immediately with status='running' by default (pass facets={'background': False}
+        to block for completion); poll with harness_status or await completion with harness_wait.
+        """
         try:
             resolved_posture = ExecutionPosture.from_shorthand(posture)
             selection = DiscoveryQuery(
@@ -199,7 +203,7 @@ def build_mcp_server(substrate: HarnessSubstrate | None = None):
         max_cost_tier: str | None = None,
         max_latency_class: str | None = None,
         facets: dict[str, Any] | None = None,
-        timeout_seconds: float = 300.0,
+        timeout_seconds: float = 150.0,
     ) -> str:
         """Run a fresh ObserveOnly independent review against a verified published git ref."""
         try:

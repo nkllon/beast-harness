@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import importlib.util
 import inspect
 import json
@@ -11,6 +12,7 @@ import shutil
 import time
 import uuid
 from collections.abc import Mapping
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -757,6 +759,15 @@ class ClaudeManagedDriver:
         )
 
 
+@dataclass
+class _ActiveClaudeRun:
+    run_id: str
+    provisional_session_id: str
+    task: asyncio.Task[DriverRunResult]
+    done: asyncio.Event = field(default_factory=asyncio.Event)
+    result: DriverRunResult | None = None
+
+
 class ClaudeSdkDriver:
     """Local claude-agent-sdk driver over verified detached read-only worktrees."""
 
@@ -777,6 +788,7 @@ class ClaudeSdkDriver:
         self._allow_cli_login = allow_cli_login
         self._base_env = dict(base_env) if base_env is not None else None
         self._runs: dict[str, DriverRunResult] = {}
+        self._active_runs: dict[str, _ActiveClaudeRun] = {}
 
     def _which_cli(self) -> str | None:
         if self._base_env is not None and "PATH" in self._base_env:
@@ -801,6 +813,7 @@ class ClaudeSdkDriver:
         str_schema = json.dumps({"type": "string", "minLength": 1})
         budget_schema = json.dumps({"type": "number", "minimum": 0.01})
         turns_schema = json.dumps({"type": "integer", "minimum": 1, "maximum": 100})
+        bool_schema = json.dumps({"type": "boolean"})
         ttl = f"""\
 @prefix bh: <{BH_NS}> .
 @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
@@ -859,6 +872,12 @@ class ClaudeSdkDriver:
         bh:forCapability bh:RepoFreePrompt ;
         bh:facetKey "max_turns" ;
         bh:inputJsonSchema '{turns_schema}'
+    ] ;
+    bh:supportsFacet [
+        a bh:CapabilityFacetContract ;
+        bh:forCapability bh:FollowUpRunQueue ;
+        bh:facetKey "background" ;
+        bh:inputJsonSchema '{bool_schema}'
     ] .
 """
         return [ttl]
@@ -946,7 +965,7 @@ class ClaudeSdkDriver:
 
         return cas.ClaudeAgentOptions(**opts_kwargs)
 
-    async def _execute_query(
+    def _prepare_query(
         self,
         *,
         workspace_path: str | None,
@@ -954,7 +973,7 @@ class ClaudeSdkDriver:
         facets: dict[str, Any],
         prompt: str,
         resume_session_id: str | None = None,
-    ) -> DriverRunResult:
+    ) -> tuple[Any, dict[str, Any], str]:
         try:
             import claude_agent_sdk as cas
         except ImportError as exc:
@@ -976,14 +995,6 @@ class ClaudeSdkDriver:
             api_key=api_key,
         )
 
-        text_parts: list[str] = []
-        audit_events: list[dict[str, Any]] = []
-        structured_output: dict[str, Any] | None = None
-        resolved_session_id = resume_session_id or f"claude-{uuid.uuid4().hex[:12]}"
-        final_result_text: str | None = None
-        error_detail: str | None = None
-        state = RunState.FINISHED
-
         query_kwargs: dict[str, Any] = {"prompt": prompt, "options": opts}
         if self._base_env is not None:
             sig = inspect.signature(cas.query)
@@ -993,6 +1004,38 @@ class ClaudeSdkDriver:
                     opts,
                     base_env=opts.env,
                 )
+
+        provisional_session_id = resume_session_id or f"claude-{uuid.uuid4().hex[:12]}"
+        return cas, query_kwargs, provisional_session_id
+
+    async def _execute_query(
+        self,
+        *,
+        workspace_path: str | None,
+        posture: ExecutionPosture,
+        facets: dict[str, Any],
+        prompt: str,
+        resume_session_id: str | None = None,
+        prepared: tuple[Any, dict[str, Any], str] | None = None,
+        run_id: str | None = None,
+    ) -> DriverRunResult:
+        if prepared is None:
+            cas, query_kwargs, resolved_session_id = self._prepare_query(
+                workspace_path=workspace_path,
+                posture=posture,
+                facets=facets,
+                prompt=prompt,
+                resume_session_id=resume_session_id,
+            )
+        else:
+            cas, query_kwargs, resolved_session_id = prepared
+
+        text_parts: list[str] = []
+        audit_events: list[dict[str, Any]] = []
+        structured_output: dict[str, Any] | None = None
+        final_result_text: str | None = None
+        error_detail: str | None = None
+        state = RunState.FINISHED
 
         try:
             async for msg in cas.query(**query_kwargs):
@@ -1043,18 +1086,102 @@ class ClaudeSdkDriver:
                 except json.JSONDecodeError:
                     continue
 
-        run_id = f"{resolved_session_id}-run-{uuid.uuid4().hex[:6]}"
+        effective_run_id = run_id or f"{resolved_session_id}-run-{uuid.uuid4().hex[:6]}"
         result = DriverRunResult(
             native_agent_id=resolved_session_id,
-            run_id=run_id,
+            run_id=effective_run_id,
             state=state,
             answer=answer,
             structured_output=structured_output,
             audit_events=audit_events,
             error_detail=error_detail,
         )
-        self._runs[run_id] = result
+        self._runs[effective_run_id] = result
         return result
+
+    async def _launch_query(
+        self,
+        *,
+        workspace_path: str | None,
+        posture: ExecutionPosture,
+        facets: dict[str, Any],
+        prompt: str,
+        resume_session_id: str | None = None,
+    ) -> DriverRunResult:
+        prepared = self._prepare_query(
+            workspace_path=workspace_path,
+            posture=posture,
+            facets=facets,
+            prompt=prompt,
+            resume_session_id=resume_session_id,
+        )
+        _, _, provisional_session_id = prepared
+        run_id = f"{provisional_session_id}-run-{uuid.uuid4().hex[:6]}"
+
+        run_in_background = facets.get("background", True) is not False
+        if not run_in_background:
+            return await self._execute_query(
+                workspace_path=workspace_path,
+                posture=posture,
+                facets=facets,
+                prompt=prompt,
+                resume_session_id=resume_session_id,
+                prepared=prepared,
+                run_id=run_id,
+            )
+
+        done = asyncio.Event()
+        active_holder: list[_ActiveClaudeRun] = []
+
+        async def _runner() -> DriverRunResult:
+            res: DriverRunResult | None = None
+            try:
+                res = await self._execute_query(
+                    workspace_path=workspace_path,
+                    posture=posture,
+                    facets=facets,
+                    prompt=prompt,
+                    resume_session_id=resume_session_id,
+                    prepared=prepared,
+                    run_id=run_id,
+                )
+                return res
+            except asyncio.CancelledError:
+                res = DriverRunResult(
+                    native_agent_id=provisional_session_id,
+                    run_id=run_id,
+                    state=RunState.CANCELLED,
+                )
+                self._runs[run_id] = res
+                return res
+            except Exception as exc:
+                res = DriverRunResult(
+                    native_agent_id=provisional_session_id,
+                    run_id=run_id,
+                    state=RunState.ERROR,
+                    error_detail=str(exc),
+                )
+                self._runs[run_id] = res
+                return res
+            finally:
+                if active_holder:
+                    active_holder[0].result = res
+                done.set()
+
+        task = asyncio.create_task(_runner())
+        active = _ActiveClaudeRun(
+            run_id=run_id,
+            provisional_session_id=provisional_session_id,
+            task=task,
+            done=done,
+        )
+        active_holder.append(active)
+        self._active_runs[run_id] = active
+        return DriverRunResult(
+            native_agent_id=provisional_session_id,
+            run_id=run_id,
+            state=RunState.RUNNING,
+        )
 
     async def start_run(
         self,
@@ -1070,7 +1197,7 @@ class ClaudeSdkDriver:
         effective_prompt = f"{prompt}{_format_repo_context_suffix(repo_ref)}"
         if posture == ExecutionPosture.OBSERVE_ONLY or independent_review:
             effective_prompt = f"{effective_prompt}{_OBSERVE_GUARDRAIL}"
-        return await self._execute_query(
+        return await self._launch_query(
             workspace_path=ws_path,
             posture=posture,
             facets=facets,
@@ -1091,7 +1218,7 @@ class ClaudeSdkDriver:
             if session.posture == ExecutionPosture.OBSERVE_ONLY
             else prompt
         )
-        return await self._execute_query(
+        return await self._launch_query(
             workspace_path=session.worktree_path,
             posture=session.posture,
             facets=merged_facets,
@@ -1100,6 +1227,20 @@ class ClaudeSdkDriver:
         )
 
     async def poll_run(self, *, session: SessionRecord) -> DriverRunResult:
+        active = self._active_runs.get(session.latest_run_id)
+        if active is not None:
+            if active.done.is_set():
+                self._active_runs.pop(session.latest_run_id, None)
+                if active.result is not None:
+                    return active.result
+                if session.latest_run_id in self._runs:
+                    return self._runs[session.latest_run_id]
+            else:
+                return DriverRunResult(
+                    native_agent_id=session.native_agent_id,
+                    run_id=session.latest_run_id,
+                    state=RunState.RUNNING,
+                )
         if session.latest_run_id in self._runs:
             return self._runs[session.latest_run_id]
         return DriverRunResult(
@@ -1117,9 +1258,21 @@ class ClaudeSdkDriver:
         session: SessionRecord,
         timeout_seconds: float,
     ) -> DriverRunResult:
+        active = self._active_runs.get(session.latest_run_id)
+        if active is not None and not active.done.is_set():
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(
+                    active.done.wait(),
+                    timeout=max(0.1, float(timeout_seconds)),
+                )
         return await self.poll_run(session=session)
 
     async def cancel_run(self, *, session: SessionRecord) -> DriverRunResult:
+        active = self._active_runs.pop(session.latest_run_id, None)
+        if active is not None and not active.task.done():
+            active.task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, TimeoutError):
+                await asyncio.wait_for(active.done.wait(), timeout=5.0)
         cancelled = DriverRunResult(
             native_agent_id=session.native_agent_id,
             run_id=session.latest_run_id,
