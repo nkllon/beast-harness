@@ -567,7 +567,8 @@ async def test_claude_sdk_captures_and_redacts_stderr_on_query_failure(
     assert "tok-base-env-987654321" not in msg
     assert "-longer-secret" not in msg
     assert "pw-1234" not in msg
-    assert "line-0" not in msg
+    assert "line-6" not in msg
+    assert "line-7" in msg
     assert "line-44" in msg
     assert ("x" * 509 + "...") in msg
     assert ("x" * 510) not in msg
@@ -614,3 +615,72 @@ async def test_claude_sdk_redacts_result_message_error_and_appends_stderr(
     assert res.answer is not None
     assert "API rejected [REDACTED]" in res.answer
     assert "sk-api-secret-999" not in res.answer
+
+
+@pytest.mark.asyncio
+async def test_claude_sdk_redacts_ambient_env_and_structured_output(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    _install_fake_claude_sdk(monkeypatch, release_event=asyncio.Event())
+    fake_cas = sys.modules["claude_agent_sdk"]
+    monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "amb-tok-secret-42")
+
+    async def _ambient_fail_query(*, prompt: str, options: Any):
+        _ = prompt
+        assert callable(options.stderr)
+        options.stderr("ambient leak amb-tok-secret-42")
+        raise RuntimeError("boom amb-tok-secret-42")
+        yield  # pragma: no cover
+
+    fake_cas.query = _ambient_fail_query  # type: ignore[attr-defined]
+    driver = ClaudeSdkDriver(
+        secrets=EnvSecretProvider({"ANTHROPIC_API_KEY": "sk-api-ambient-1"}),
+        allow_cli_login=False,
+        base_env=None,
+    )
+    with pytest.raises(HarnessError) as exc_info:
+        await driver._execute_query(
+            workspace_path=None,
+            posture=ExecutionPosture.OBSERVE_ONLY,
+            facets={},
+            prompt="ambient check",
+        )
+    assert "amb-tok-secret-42" not in str(exc_info.value)
+    assert "ambient leak [REDACTED]" in str(exc_info.value)
+
+    async def _structured_fallback_query(*, prompt: str, options: Any):
+        _ = prompt, options
+        yield fake_cas.ResultMessage(
+            session_id="claude-struct-1",
+            result=json.dumps({"note": "leaked amb-tok-secret-42", "nested": ["sk-api-ambient-1"]}),
+            structured_output=None,
+            is_error=False,
+        )
+
+    fake_cas.query = _structured_fallback_query  # type: ignore[attr-defined]
+    res1 = await driver._execute_query(
+        workspace_path=None,
+        posture=ExecutionPosture.OBSERVE_ONLY,
+        facets={"structured_output_schema": {"type": "object"}},
+        prompt="fallback structured check",
+    )
+    assert res1.structured_output == {"note": "leaked [REDACTED]", "nested": ["[REDACTED]"]}
+    assert res1.answer is not None and "amb-tok-secret-42" not in res1.answer
+
+    async def _structured_direct_query(*, prompt: str, options: Any):
+        _ = prompt, options
+        yield fake_cas.ResultMessage(
+            session_id="claude-struct-2",
+            result="ok",
+            structured_output={"token": "amb-tok-secret-42"},
+            is_error=False,
+        )
+
+    fake_cas.query = _structured_direct_query  # type: ignore[attr-defined]
+    res2 = await driver._execute_query(
+        workspace_path=None,
+        posture=ExecutionPosture.OBSERVE_ONLY,
+        facets={"structured_output_schema": {"type": "object"}},
+        prompt="direct structured check",
+    )
+    assert res2.structured_output == {"token": "[REDACTED]"}

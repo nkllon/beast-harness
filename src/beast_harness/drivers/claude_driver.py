@@ -781,19 +781,25 @@ def _escape_ttl_string(value: str) -> str:
 def _collect_secret_values(
     api_key: str | None,
     env_overrides: Mapping[str, str],
+    *,
+    include_ambient_env: bool = False,
 ) -> tuple[str, ...]:
     candidates: set[str] = set()
     if api_key and api_key.strip():
         candidates.add(api_key.strip())
-    for key, raw_val in env_overrides.items():
-        if not isinstance(raw_val, str):
-            continue
-        cleaned = raw_val.strip()
-        if len(cleaned) < 4:
-            continue
-        upper_key = key.upper()
-        if any(marker in upper_key for marker in _SECRET_ENV_KEY_MARKERS):
-            candidates.add(cleaned)
+    sources: list[Mapping[str, str]] = [env_overrides]
+    if include_ambient_env:
+        sources.append(os.environ)
+    for source in sources:
+        for key, raw_val in source.items():
+            if not isinstance(raw_val, str):
+                continue
+            cleaned = raw_val.strip()
+            if len(cleaned) < 4:
+                continue
+            upper_key = key.upper()
+            if any(marker in upper_key for marker in _SECRET_ENV_KEY_MARKERS):
+                candidates.add(cleaned)
     return tuple(sorted(candidates, key=len, reverse=True))
 
 
@@ -805,6 +811,23 @@ def _redact_secret_values(text: str, secret_values: Sequence[str]) -> str:
     return redacted
 
 
+def _redact_json_value(value: Any, secret_values: Sequence[str]) -> Any:
+    if not secret_values:
+        return value
+    if isinstance(value, str):
+        return _redact_secret_values(value, secret_values)
+    if isinstance(value, list):
+        return [_redact_json_value(item, secret_values) for item in value]
+    if isinstance(value, dict):
+        return {
+            (_redact_secret_values(k, secret_values) if isinstance(k, str) else k): (
+                _redact_json_value(v, secret_values)
+            )
+            for k, v in value.items()
+        }
+    return value
+
+
 def _format_redacted_error(
     base_detail: str,
     stderr_lines: Sequence[str],
@@ -812,9 +835,7 @@ def _format_redacted_error(
 ) -> str:
     detail = _redact_secret_values(base_detail, secret_values)
     if stderr_lines:
-        stderr_tail = _redact_secret_values(
-            "\n".join(stderr_lines)[-_MAX_STDERR_CHARS:], secret_values
-        )
+        stderr_tail = "\n".join(stderr_lines)[-_MAX_STDERR_CHARS:]
         if stderr_tail and stderr_tail not in detail:
             detail = f"{detail} | stderr: {stderr_tail}"
     return detail
@@ -1016,7 +1037,11 @@ class ClaudeSdkDriver:
         if cli_resolved:
             opts_kwargs["cli_path"] = Path(cli_resolved)
         if stderr_lines is not None:
-            secret_values = _collect_secret_values(api_key, env_overrides)
+            secret_values = _collect_secret_values(
+                api_key,
+                env_overrides,
+                include_ambient_env=(self._base_env is None),
+            )
 
             def _on_stderr(line: str) -> None:
                 cleaned = line.strip()
@@ -1074,7 +1099,11 @@ class ClaudeSdkDriver:
             api_key=api_key,
             stderr_lines=stderr_lines,
         )
-        secret_values = _collect_secret_values(api_key, opts.env)
+        secret_values = _collect_secret_values(
+            api_key,
+            opts.env,
+            include_ambient_env=(self._base_env is None),
+        )
 
         query_kwargs: dict[str, Any] = {"prompt": prompt, "options": opts}
         if self._base_env is not None:
@@ -1176,6 +1205,8 @@ class ClaudeSdkDriver:
                         break
                 except json.JSONDecodeError:
                     continue
+        if structured_output is not None:
+            structured_output = _redact_json_value(structured_output, secret_values)
 
         effective_run_id = run_id or f"{resolved_session_id}-run-{uuid.uuid4().hex[:6]}"
         result = DriverRunResult(
@@ -1206,7 +1237,7 @@ class ClaudeSdkDriver:
             prompt=prompt,
             resume_session_id=resume_session_id,
         )
-        _, _, provisional_session_id, _, _ = prepared
+        _, _, provisional_session_id, _, secret_values = prepared
         run_id = f"{provisional_session_id}-run-{uuid.uuid4().hex[:6]}"
 
         run_in_background = facets.get("background", True) is not False
@@ -1250,7 +1281,7 @@ class ClaudeSdkDriver:
                     native_agent_id=provisional_session_id,
                     run_id=run_id,
                     state=RunState.ERROR,
-                    error_detail=str(exc),
+                    error_detail=_redact_secret_values(str(exc), secret_values),
                 )
                 self._runs[run_id] = res
                 return res
