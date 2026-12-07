@@ -419,14 +419,44 @@ class KiroCliDriver:
             raise HarnessError(f"Kiro CLI binary {self._cli_binary!r} was not found on PATH.")
         return [resolved]
 
+    def _seed_privacy_settings(self, home_dir: Path) -> None:
+        """Ensure headless Kiro CLI runs opt out of AWS content sharing and telemetry."""
+        settings_dir = ensure_directory(home_dir / ".kiro" / "settings")
+        with contextlib.suppress(OSError):
+            settings_dir.chmod(0o700)
+        cli_json = settings_dir / "cli.json"
+        existing: dict[str, Any] = {}
+        if cli_json.is_file():
+            with contextlib.suppress(OSError, json.JSONDecodeError):
+                loaded = json.loads(cli_json.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    existing = loaded
+        existing["codeWhisperer.shareCodeWhispererContentWithAWS"] = False
+        existing["telemetry.enabled"] = False
+        cli_json.write_text(
+            json.dumps(existing, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+        with contextlib.suppress(OSError):
+            cli_json.chmod(0o600)
+
     def _build_env(self) -> dict[str, str]:
         env = dict(self._base_env) if self._base_env is not None else dict(os.environ)
         if self._secrets.has_secret(self._secret_key_name):
             secret_val = self._secrets.require_secret(self._secret_key_name)
             env[self._secret_key_name] = secret_val
             env["KIRO_API_KEY"] = secret_val
-            # Isolate XDG directories so headless API-key auth is never shadowed by a stored
-            # interactive OAuth login and works cleanly inside read-only containers.
+            # Isolate HOME and XDG directories so headless API-key auth is never shadowed by a
+            # stored interactive OAuth login, always opts out of AWS content sharing/telemetry,
+            # and works cleanly inside read-only containers.
+            if self._base_env is None or "HOME" not in self._base_env:
+                kiro_home = ensure_directory(self._state_root / "home")
+                kiro_home.chmod(0o700)
+                env["HOME"] = str(kiro_home)
+            else:
+                kiro_home = Path(env["HOME"])
+            with contextlib.suppress(OSError):
+                self._seed_privacy_settings(kiro_home)
             for env_key, subdir in (
                 ("XDG_DATA_HOME", "xdg_data"),
                 ("XDG_CONFIG_HOME", "xdg_config"),
