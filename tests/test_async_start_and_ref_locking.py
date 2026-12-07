@@ -526,7 +526,12 @@ async def test_claude_sdk_captures_and_redacts_stderr_on_query_failure(
     async def _failing_query(*, prompt: str, options: Any):
         _ = prompt
         assert callable(options.stderr)
-        options.stderr("fatal: api sk-secret-xyz123 and auth tok-base-env-987654321")
+        for i in range(45):
+            options.stderr(f"line-{i}")
+        options.stderr(
+            "fatal: api sk-secret-xyz123, overlap sk-overlap-longer-secret, "
+            "short pw-1234, auth tok-base-env-987654321"
+        )
         options.stderr("x" * 700)
         raise RuntimeError(
             "Command failed with sk-secret-xyz123 and tok-base-env-987654321 (exit code 1)"
@@ -538,7 +543,12 @@ async def test_claude_sdk_captures_and_redacts_stderr_on_query_failure(
     driver = ClaudeSdkDriver(
         secrets=EnvSecretProvider({"ANTHROPIC_API_KEY": "sk-secret-xyz123"}),
         allow_cli_login=False,
-        base_env={"ANTHROPIC_AUTH_TOKEN": "tok-base-env-987654321"},
+        base_env={
+            "ANTHROPIC_AUTH_TOKEN": "tok-base-env-987654321",
+            "SHORT_TOKEN": "sk-overlap",
+            "LONG_TOKEN": "sk-overlap-longer-secret",
+            "PROXY_PASSWORD": "pw-1234",
+        },
     )
 
     with pytest.raises(HarnessError) as exc_info:
@@ -549,13 +559,18 @@ async def test_claude_sdk_captures_and_redacts_stderr_on_query_failure(
             prompt="Check stderr surfacing",
         )
 
+    assert exc_info.value.__cause__ is None
     msg = str(exc_info.value)
-    assert "fatal: api [REDACTED] and auth [REDACTED]" in msg
+    assert "fatal: api [REDACTED], overlap [REDACTED], short [REDACTED], auth [REDACTED]" in msg
     assert "Command failed with [REDACTED] and [REDACTED]" in msg
     assert "sk-secret-xyz123" not in msg
     assert "tok-base-env-987654321" not in msg
-    assert ("x" * 512 + "...") in msg
-    assert ("x" * 520) not in msg
+    assert "-longer-secret" not in msg
+    assert "pw-1234" not in msg
+    assert "line-0" not in msg
+    assert "line-44" in msg
+    assert ("x" * 509 + "...") in msg
+    assert ("x" * 510) not in msg
 
 
 @pytest.mark.asyncio
@@ -596,3 +611,6 @@ async def test_claude_sdk_redacts_result_message_error_and_appends_stderr(
     assert "cli stderr leak [REDACTED]" in res.error_detail
     assert "sk-api-secret-999" not in res.error_detail
     assert "tok-extra-secret-111" not in res.error_detail
+    assert res.answer is not None
+    assert "API rejected [REDACTED]" in res.answer
+    assert "sk-api-secret-999" not in res.answer

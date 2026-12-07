@@ -789,7 +789,7 @@ def _collect_secret_values(
         if not isinstance(raw_val, str):
             continue
         cleaned = raw_val.strip()
-        if len(cleaned) < 8:
+        if len(cleaned) < 4:
             continue
         upper_key = key.upper()
         if any(marker in upper_key for marker in _SECRET_ENV_KEY_MARKERS):
@@ -1024,7 +1024,7 @@ class ClaudeSdkDriver:
                     return
                 redacted = _redact_secret_values(cleaned, secret_values)
                 if len(redacted) > _MAX_STDERR_LINE_CHARS:
-                    redacted = f"{redacted[:_MAX_STDERR_LINE_CHARS]}..."
+                    redacted = f"{redacted[: _MAX_STDERR_LINE_CHARS - 3]}..."
                 stderr_lines.append(redacted)
                 if len(stderr_lines) > _MAX_STDERR_LINES:
                     del stderr_lines[: len(stderr_lines) - _MAX_STDERR_LINES]
@@ -1157,10 +1157,12 @@ class ClaudeSdkDriver:
         except Exception as exc:
             detail = _format_redacted_error(str(exc), stderr_lines, secret_values)
             if isinstance(exc, HarnessError):
-                raise HarnessError(detail) from exc
-            raise HarnessError(f"ClaudeSdkDriver query failed: {detail}") from exc
+                raise HarnessError(detail) from None
+            raise HarnessError(f"ClaudeSdkDriver query failed: {detail}") from None
 
         answer = final_result_text or ("\n".join(text_parts).strip() if text_parts else None)
+        if answer is not None:
+            answer = _redact_secret_values(answer, secret_values)
         if structured_output is None and isinstance(facets.get("structured_output_schema"), dict):
             candidates = [
                 *([final_result_text] if final_result_text else []),
