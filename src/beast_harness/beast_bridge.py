@@ -342,25 +342,47 @@ class BeastHarnessBridgeAgent(BaseAgent):
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run a BeastHarnessBridgeAgent on Beast Network.")
-    parser.add_argument("--agent-id", default="bridge-cursor-cloud")
+    parser.add_argument(
+        "--driver",
+        choices=("claude-sdk", "codex-app-server", "antigravity-sdk", "kiro-cli", "claude-managed"),
+        default="claude-sdk",
+    )
+    parser.add_argument("--agent-id", default=None)
     parser.add_argument("--redis-host", default="localhost")
     parser.add_argument("--redis-port", type=int, default=6379)
     parser.add_argument("--redis-db", type=int, default=0)
     args = parser.parse_args()
 
+    from pathlib import Path
+
     from beast_mailbox_core import MailboxConfig
 
     from beast_harness.capability_graph import parse_and_validate_capability_ttl
-    from beast_harness.drivers.cursor_driver import CursorCloudDriver
+    from beast_harness.drivers.antigravity_driver import AntigravitySdkDriver
+    from beast_harness.drivers.claude_driver import ClaudeManagedDriver, ClaudeSdkDriver
+    from beast_harness.drivers.codex_driver import CodexAppServerDriver
+    from beast_harness.drivers.kiro_driver import KiroCliDriver
     from beast_harness.secrets import ChainedSecretProvider, EnvSecretProvider
 
-    drv = CursorCloudDriver(secrets=ChainedSecretProvider([EnvSecretProvider()]))
+    secrets = ChainedSecretProvider([EnvSecretProvider()])
+    state_root = Path.home() / ".beast-harness"
+    driver_map: dict[str, HarnessDriver] = {
+        "claude-sdk": ClaudeSdkDriver(secrets=secrets),
+        "claude-managed": ClaudeManagedDriver(secrets=secrets),
+        "codex-app-server": CodexAppServerDriver(secrets=secrets, state_root=state_root / "codex"),
+        "antigravity-sdk": AntigravitySdkDriver(
+            secrets=secrets, state_root=state_root / "antigravity"
+        ),
+        "kiro-cli": KiroCliDriver(secrets=secrets, state_root=state_root / "kiro"),
+    }
+    drv = driver_map[args.driver]
+    agent_id = args.agent_id or f"bridge-{args.driver}"
     ep = parse_and_validate_capability_ttl(drv.announce_capabilities_ttl()[0])[0]
     mb_cfg = MailboxConfig(host=args.redis_host, port=args.redis_port, db=args.redis_db)
 
     async def _serve() -> None:
         agent = BeastHarnessBridgeAgent(
-            agent_id=args.agent_id,
+            agent_id=agent_id,
             driver=drv,
             endpoint=ep,
             mailbox_config=mb_cfg,

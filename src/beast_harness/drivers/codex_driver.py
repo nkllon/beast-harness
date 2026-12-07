@@ -382,7 +382,7 @@ class CodexAppServerDriver:
         state_root: Path | None = None,
         secret_key_name: str = "OPENAI_API_KEY",
         cli_binary: str = "codex",
-        allow_cli_login: bool = True,
+        allow_cli_login: bool = False,
         app_server_cmd: Sequence[str] | None = None,
         base_env: Mapping[str, str] | None = None,
     ) -> None:
@@ -519,6 +519,11 @@ class CodexAppServerDriver:
                 )
                 auth_path.chmod(0o600)
                 env["CODEX_HOME"] = str(codex_home)
+        elif not self._allow_cli_login and self._app_server_cmd is None:
+            raise HarnessError(
+                f"CodexAppServerDriver requires {self._secret_key_name} "
+                "(CLI login fallback is disabled)."
+            )
 
         scratch: tempfile.TemporaryDirectory[str] | None = None
         if workspace_path is not None:

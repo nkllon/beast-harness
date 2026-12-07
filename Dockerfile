@@ -1,3 +1,9 @@
+# PRIVATE / INTERNAL DEPLOYMENT ONLY — DO NOT PUBLISH TO PUBLIC REGISTRIES.
+# This image bundles proprietary third-party binaries and runtimes:
+# - kiro-cli (AWS Content governed by the AWS Intellectual Property License)
+# - 1Password CLI `op` (AgileBits proprietary binary)
+# - google-antigravity and claude-agent-sdk bundled runtimes
+# Redistribution outside internal private infrastructure is prohibited by vendor terms.
 FROM python:3.13-slim-bookworm
 
 ENV PYTHONDONTWRITEBYTECODE=1 \

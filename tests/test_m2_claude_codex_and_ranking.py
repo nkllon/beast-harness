@@ -1078,3 +1078,76 @@ print(json.dumps({{"session_id": "cur_loc_1", "result": "Cursor isolated ok"}}))
             independent_review=True,
         )
     assert drv._active_procs == {}
+
+
+@pytest.mark.asyncio
+async def test_tos_tightening_defaults_disable_cli_login_cursor_and_scrub_oauth(
+    tmp_path: Path,
+):
+    from beast_harness.substrate import _scrub_driver_base_env, create_default_substrate
+    from beast_harness.types import HarnessError
+
+    fake_bin_dir = tmp_path / "bin"
+    fake_bin_dir.mkdir()
+    for name in ("claude", "codex"):
+        bin_path = fake_bin_dir / name
+        bin_path.write_text("#!/bin/sh\nexit 0\n")
+        bin_path.chmod(0o755)
+
+    empty_secrets = ChainedSecretProvider([EnvSecretProvider({})])
+    path_env = {
+        "PATH": str(fake_bin_dir),
+        "CLAUDE_CODE_OAUTH_TOKEN": "oauth-consumer-token-should-be-stripped",
+        "CURSOR_API_KEY": "cur-prohibited-key",
+    }
+
+    # 1. ClaudeSdkDriver defaults to allow_cli_login=False and strips CLAUDE_CODE_OAUTH_TOKEN
+    claude_drv = ClaudeSdkDriver(secrets=empty_secrets, base_env=path_env)
+    assert claude_drv.is_available() is False
+    claude_opts = claude_drv.build_agent_options(
+        workspace_path=None,
+        posture=ExecutionPosture.OBSERVE_ONLY,
+        facets={},
+        api_key="sk-ant-commercial",
+    )
+    assert "CLAUDE_CODE_OAUTH_TOKEN" not in claude_opts.env
+    assert claude_opts.env.get("ANTHROPIC_API_KEY") == "sk-ant-commercial"
+
+    # 2. CodexAppServerDriver defaults to allow_cli_login=False and fails closed on spawn
+    codex_drv = CodexAppServerDriver(
+        secrets=empty_secrets,
+        state_root=tmp_path / "codex_fail_closed",
+        base_env=path_env,
+    )
+    assert codex_drv.is_available() is False
+    with pytest.raises(HarnessError, match="CLI login fallback is disabled"):
+        await codex_drv._spawn_connection(
+            posture=ExecutionPosture.OBSERVE_ONLY,
+            workspace_path=None,
+        )
+
+    # 3. _scrub_driver_base_env strips CLAUDE_CODE_OAUTH_TOKEN and CURSOR_API_KEY
+    scrubbed = _scrub_driver_base_env(path_env)
+    assert scrubbed is not None
+    assert "CLAUDE_CODE_OAUTH_TOKEN" not in scrubbed
+    assert "CURSOR_API_KEY" not in scrubbed
+    assert scrubbed.get("PATH") == str(fake_bin_dir)
+
+    # 4. create_default_substrate excludes cursor-cloud and cursor-local by default
+    substrate = create_default_substrate(
+        tmp_path / "default_sub",
+        secrets=empty_secrets,
+        base_env={"PATH": str(fake_bin_dir)},
+        include_beast_peers=False,
+    )
+    eps = await substrate.discover(DiscoveryQuery(only_alive=False))
+    ep_ids = {ep.endpoint_id for ep in eps}
+    assert "cursor-cloud" not in ep_ids
+    assert "cursor-local" not in ep_ids
+    assert {
+        "antigravity-sdk",
+        "claude-managed",
+        "claude-sdk",
+        "codex-app-server",
+        "kiro-cli",
+    } <= ep_ids

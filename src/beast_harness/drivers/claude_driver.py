@@ -141,7 +141,11 @@ def _build_isolated_claude_transport(
     from claude_agent_sdk.types import _configure_can_use_tool
 
     configured_options = _configure_can_use_tool(options)
-    isolated_base = {k: v for k, v in base_env.items() if k != "CLAUDECODE"}
+    isolated_base = {
+        k: v
+        for k, v in base_env.items()
+        if k != "CLAUDECODE" and k.upper() != "CLAUDE_CODE_OAUTH_TOKEN"
+    }
 
     class _IsolatedSubprocessCLITransport(subprocess_cli.SubprocessCLITransport):
         async def connect(self) -> None:
@@ -861,7 +865,7 @@ class ClaudeSdkDriver:
         secrets: SecretProvider | ChainedSecretProvider,
         secret_key_name: str = "ANTHROPIC_API_KEY",
         cli_binary: str = "claude",
-        allow_cli_login: bool = True,
+        allow_cli_login: bool = False,
         base_env: Mapping[str, str] | None = None,
         default_model: str = _DEFAULT_CLAUDE_SDK_MODEL,
     ) -> None:
@@ -1008,6 +1012,10 @@ class ClaudeSdkDriver:
             return cas.PermissionResultAllow()
 
         env_overrides: dict[str, str] = dict(self._base_env) if self._base_env is not None else {}
+        if not self._allow_cli_login or api_key:
+            env_overrides = {
+                k: v for k, v in env_overrides.items() if k.upper() != "CLAUDE_CODE_OAUTH_TOKEN"
+            }
         if api_key:
             env_overrides["ANTHROPIC_API_KEY"] = api_key
 
@@ -1087,7 +1095,8 @@ class ClaudeSdkDriver:
             api_key = self._secrets.require_secret(self._secret_key_name)
         elif not (self._allow_cli_login and self._which_cli()):
             raise HarnessError(
-                f"ClaudeSdkDriver requires {self._secret_key_name} or an installed 'claude' CLI."
+                f"ClaudeSdkDriver requires {self._secret_key_name} "
+                "(CLI login fallback is disabled by default)."
             )
 
         stderr_lines: list[str] = []

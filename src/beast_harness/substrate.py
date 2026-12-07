@@ -21,7 +21,6 @@ from beast_harness.drivers.antigravity_driver import AntigravitySdkDriver
 from beast_harness.drivers.beast_driver import BeastPeerDriver
 from beast_harness.drivers.claude_driver import ClaudeManagedDriver, ClaudeSdkDriver
 from beast_harness.drivers.codex_driver import CodexAppServerDriver
-from beast_harness.drivers.cursor_driver import CursorCloudDriver, CursorLocalDriver
 from beast_harness.drivers.kiro_driver import KiroCliDriver
 from beast_harness.ledger import SessionLedger
 from beast_harness.ref_verifier import PublishedRefVerifier
@@ -541,6 +540,8 @@ _HARNESS_SCRUBBED_ENV_KEYS = frozenset(
         "BEAST_HARNESS_MCP_AUTH_TOKEN_FILE",
         "BEAST_HARNESS_OP_REFS",
         "GITHUB_TOKEN",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "CURSOR_API_KEY",
     }
 )
 
@@ -594,8 +595,6 @@ def create_default_substrate(
         list(drivers)
         if drivers is not None
         else [
-            CursorCloudDriver(secrets=effective_secrets),
-            CursorLocalDriver(secrets=effective_secrets, base_env=driver_base_env),
             AntigravitySdkDriver(secrets=effective_secrets, state_root=root / "antigravity"),
             ClaudeManagedDriver(secrets=effective_secrets, base_env=driver_base_env),
             ClaudeSdkDriver(secrets=effective_secrets, base_env=driver_base_env),
