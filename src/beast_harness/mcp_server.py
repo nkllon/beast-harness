@@ -2,13 +2,20 @@
 
 from __future__ import annotations
 
+import argparse
+import hmac
 import json
+import os
+from collections.abc import Sequence
+from pathlib import Path
 from typing import Any
 
 try:
     from mcp.server.fastmcp import FastMCP  # type: ignore[import-not-found]
 except ImportError:
     from mcp.server.mcpserver import MCPServer as FastMCP  # type: ignore[assignment]
+
+from mcp.server.transport_security import TransportSecuritySettings
 
 from beast_harness.substrate import HarnessSubstrate, create_default_substrate
 from beast_harness.types import (
@@ -229,6 +236,169 @@ def build_mcp_server(substrate: HarnessSubstrate | None = None):
     return mcp
 
 
-def main() -> None:
-    server = build_mcp_server()
-    server.run()
+class _BearerAuthAndHealthASGI:
+    """ASGI wrapper adding unauthenticated /healthz and fail-closed Bearer auth."""
+
+    def __init__(self, app: Any, *, auth_token: str | None) -> None:
+        self._app = app
+        self._auth_token = auth_token
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") != "http":
+            await self._app(scope, receive, send)
+            return
+
+        path = scope.get("path", "")
+        method = str(scope.get("method", "GET")).upper()
+        if path == "/healthz" and method in {"GET", "HEAD"}:
+            body = json.dumps(
+                {
+                    "ok": True,
+                    "service": "beast-harness-mcp",
+                    "schema_version": SCHEMA_VERSION,
+                },
+                sort_keys=True,
+            ).encode("utf-8")
+            await send(
+                {
+                    "type": "http.response.start",
+                    "status": 200,
+                    "headers": [
+                        (b"content-type", b"application/json"),
+                        (b"content-length", str(len(body)).encode("ascii")),
+                    ],
+                }
+            )
+            await send(
+                {
+                    "type": "http.response.body",
+                    "body": b"" if method == "HEAD" else body,
+                }
+            )
+            return
+
+        if self._auth_token is not None:
+            auth_header = ""
+            for key, val in scope.get("headers") or ():
+                if key.lower() == b"authorization":
+                    auth_header = val.decode("latin-1").strip()
+                    break
+            supplied = ""
+            if auth_header.lower().startswith("bearer "):
+                supplied = auth_header[7:].strip()
+            if not supplied or not hmac.compare_digest(supplied, self._auth_token):
+                body = json.dumps(
+                    {
+                        "ok": False,
+                        "schema_version": SCHEMA_VERSION,
+                        "error": "unauthorized",
+                    },
+                    sort_keys=True,
+                ).encode("utf-8")
+                await send(
+                    {
+                        "type": "http.response.start",
+                        "status": 401,
+                        "headers": [
+                            (b"content-type", b"application/json"),
+                            (b"www-authenticate", b"Bearer"),
+                            (b"content-length", str(len(body)).encode("ascii")),
+                        ],
+                    }
+                )
+                await send({"type": "http.response.body", "body": body})
+                return
+
+        await self._app(scope, receive, send)
+
+
+def build_streamable_http_app(
+    substrate: HarnessSubstrate | None = None,
+    *,
+    auth_token: str | None = None,
+    allowed_hosts: Sequence[str] | None = None,
+    streamable_http_path: str = "/mcp",
+    allow_unauthenticated: bool = False,
+) -> Any:
+    """Build a hardened Streamable HTTP ASGI app with /healthz and Bearer auth."""
+    cleaned_token = (auth_token or "").strip() or None
+    if cleaned_token is None and not allow_unauthenticated:
+        raise ValueError(
+            "Streamable HTTP MCP requires an auth token "
+            "(set BEAST_HARNESS_MCP_AUTH_TOKEN or pass --allow-unauthenticated)."
+        )
+
+    hosts = list(allowed_hosts) if allowed_hosts else ["127.0.0.1:*", "localhost:*"]
+    mcp = build_mcp_server(substrate)
+    inner = mcp.streamable_http_app(
+        streamable_http_path=streamable_http_path,
+        transport_security=TransportSecuritySettings(
+            enable_dns_rebinding_protection=True,
+            allowed_hosts=hosts,
+        ),
+    )
+    return _BearerAuthAndHealthASGI(inner, auth_token=cleaned_token)
+
+
+def _resolve_auth_token() -> str | None:
+    env_token = os.environ.get("BEAST_HARNESS_MCP_AUTH_TOKEN", "").strip()
+    if env_token:
+        return env_token
+    token_file = os.environ.get("BEAST_HARNESS_MCP_AUTH_TOKEN_FILE", "").strip()
+    if token_file:
+        return Path(token_file).read_text(encoding="utf-8").strip() or None
+    return None
+
+
+def main(argv: Sequence[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description="Run the beast-harness MCP server.")
+    parser.add_argument(
+        "--transport",
+        choices=("stdio", "streamable-http"),
+        default=os.environ.get("BEAST_HARNESS_MCP_TRANSPORT", "stdio"),
+    )
+    parser.add_argument(
+        "--host",
+        default=os.environ.get("BEAST_HARNESS_MCP_HOST", "127.0.0.1"),
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=int(os.environ.get("BEAST_HARNESS_MCP_PORT", "8127")),
+    )
+    parser.add_argument(
+        "--allowed-host",
+        action="append",
+        default=[],
+        help="Allowed HTTP Host header pattern (repeatable, e.g. 100.67.155.96:8127).",
+    )
+    parser.add_argument(
+        "--allow-unauthenticated",
+        action="store_true",
+        default=False,
+        help="Allow Streamable HTTP without a Bearer token (local dev only).",
+    )
+    args = parser.parse_args(list(argv) if argv is not None else None)
+
+    if args.transport == "stdio":
+        server = build_mcp_server()
+        server.run()
+        return
+
+    import uvicorn
+
+    env_hosts = [
+        h.strip()
+        for h in os.environ.get("BEAST_HARNESS_MCP_ALLOWED_HOSTS", "").split(",")
+        if h.strip()
+    ]
+    allowed_hosts = ["127.0.0.1:*", "localhost:*", *env_hosts, *args.allowed_host]
+    if args.host not in {"0.0.0.0", "::", "127.0.0.1", "localhost"}:
+        allowed_hosts.append(f"{args.host}:*")
+
+    app = build_streamable_http_app(
+        auth_token=_resolve_auth_token(),
+        allowed_hosts=list(dict.fromkeys(allowed_hosts)),
+        allow_unauthenticated=args.allow_unauthenticated,
+    )
+    uvicorn.run(app, host=args.host, port=args.port, log_level="info")

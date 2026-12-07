@@ -36,6 +36,8 @@ beast = [
 ]
 mcp = [
   "mcp>=1.8.0",
+  "starlette>=0.40.0",
+  "uvicorn>=0.30.0",
 ]
 all = [
   "beast-harness[cursor,antigravity,claude,codex,beast,mcp]",

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import os
 import re
@@ -58,12 +59,21 @@ def _validate_safe_repo_url(repo_url: str) -> str:
 
 class PublishedRefVerifier:
     def __init__(self, worktree_root: Path | None = None) -> None:
-        default_root = Path.home() / ".beast-harness" / "worktrees"
+        env_root = os.environ.get("BEAST_HARNESS_WORKTREE_ROOT", "").strip()
+        default_root = (
+            Path(env_root) if env_root else (Path.home() / ".beast-harness" / "worktrees")
+        )
         self.worktree_root = Path(worktree_root) if worktree_root is not None else default_root
 
     def _git_env(self) -> dict[str, str]:
         env = dict(os.environ)
         env["GIT_TERMINAL_PROMPT"] = "0"
+        gh_token = env.get("GITHUB_TOKEN", "").strip()
+        if gh_token and "GIT_CONFIG_COUNT" not in env:
+            basic = base64.b64encode(f"x-access-token:{gh_token}".encode()).decode("ascii")
+            env["GIT_CONFIG_COUNT"] = "1"
+            env["GIT_CONFIG_KEY_0"] = "http.https://github.com/.extraheader"
+            env["GIT_CONFIG_VALUE_0"] = f"AUTHORIZATION: basic {basic}"
         return env
 
     def _bare_cache_dir(self, repo_url: str) -> Path:
