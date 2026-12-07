@@ -508,6 +508,17 @@ class CodexAppServerDriver:
             secret_val = self._secrets.require_secret(self._secret_key_name)
             env[self._secret_key_name] = secret_val
             env["OPENAI_API_KEY"] = secret_val
+            env["CODEX_API_KEY"] = secret_val
+            if self._base_env is None or "CODEX_HOME" not in self._base_env:
+                codex_home = ensure_directory(self._state_root / "codex_home")
+                codex_home.chmod(0o700)
+                auth_path = codex_home / "auth.json"
+                auth_path.write_text(
+                    json.dumps({"OPENAI_API_KEY": secret_val}),
+                    encoding="utf-8",
+                )
+                auth_path.chmod(0o600)
+                env["CODEX_HOME"] = str(codex_home)
 
         scratch: tempfile.TemporaryDirectory[str] | None = None
         if workspace_path is not None:
