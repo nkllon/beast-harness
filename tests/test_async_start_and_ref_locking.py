@@ -492,12 +492,28 @@ def test_claude_sdk_defaults_to_announced_model_and_honors_override(
     )
     assert override_opts.model == "claude-opus-4-6"
 
+    blank_override_opts = driver.build_agent_options(
+        workspace_path=None,
+        posture=ExecutionPosture.OBSERVE_ONLY,
+        facets={"model": "   "},
+    )
+    assert blank_override_opts.model == "claude-sonnet-4-6"
+
     eps = parse_and_validate_capability_ttl(driver.announce_capabilities_ttl()[0])
     assert len(eps) == 1
     assert (
         eps[0].capability_graph_digest
         == "7e034d3850700019c3ab593c65bb110d6f39b48ba4fab6680045367dd90b822f"
     )
+
+    escaped_driver = ClaudeSdkDriver(
+        secrets=EnvSecretProvider({"ANTHROPIC_API_KEY": "sk-test"}),
+        allow_cli_login=False,
+        default_model='claude-"bad"\\model\nline2',
+    )
+    escaped_eps = parse_and_validate_capability_ttl(escaped_driver.announce_capabilities_ttl()[0])
+    assert len(escaped_eps) == 1
+    assert escaped_eps[0].models[0].model_identifier == 'claude-"bad"\\model\nline2'
 
 
 @pytest.mark.asyncio
@@ -510,8 +526,11 @@ async def test_claude_sdk_captures_and_redacts_stderr_on_query_failure(
     async def _failing_query(*, prompt: str, options: Any):
         _ = prompt
         assert callable(options.stderr)
-        options.stderr("fatal: bad token sk-secret-xyz123")
-        raise RuntimeError("Command failed with exit code 1")
+        options.stderr("fatal: api sk-secret-xyz123 and auth tok-base-env-987654321")
+        options.stderr("x" * 700)
+        raise RuntimeError(
+            "Command failed with sk-secret-xyz123 and tok-base-env-987654321 (exit code 1)"
+        )
         yield  # pragma: no cover
 
     fake_cas.query = _failing_query  # type: ignore[attr-defined]
@@ -519,6 +538,7 @@ async def test_claude_sdk_captures_and_redacts_stderr_on_query_failure(
     driver = ClaudeSdkDriver(
         secrets=EnvSecretProvider({"ANTHROPIC_API_KEY": "sk-secret-xyz123"}),
         allow_cli_login=False,
+        base_env={"ANTHROPIC_AUTH_TOKEN": "tok-base-env-987654321"},
     )
 
     with pytest.raises(HarnessError) as exc_info:
@@ -530,5 +550,49 @@ async def test_claude_sdk_captures_and_redacts_stderr_on_query_failure(
         )
 
     msg = str(exc_info.value)
-    assert "fatal: bad token [REDACTED]" in msg
+    assert "fatal: api [REDACTED] and auth [REDACTED]" in msg
+    assert "Command failed with [REDACTED] and [REDACTED]" in msg
     assert "sk-secret-xyz123" not in msg
+    assert "tok-base-env-987654321" not in msg
+    assert ("x" * 512 + "...") in msg
+    assert ("x" * 520) not in msg
+
+
+@pytest.mark.asyncio
+async def test_claude_sdk_redacts_result_message_error_and_appends_stderr(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    _install_fake_claude_sdk(monkeypatch, release_event=asyncio.Event())
+    fake_cas = sys.modules["claude_agent_sdk"]
+
+    async def _error_result_query(*, prompt: str, options: Any):
+        _ = prompt
+        assert callable(options.stderr)
+        options.stderr("cli stderr leak tok-extra-secret-111")
+        yield fake_cas.ResultMessage(
+            session_id="claude-err-1",
+            result="API rejected sk-api-secret-999",
+            is_error=True,
+        )
+
+    fake_cas.query = _error_result_query  # type: ignore[attr-defined]
+
+    driver = ClaudeSdkDriver(
+        secrets=EnvSecretProvider({"ANTHROPIC_API_KEY": "sk-api-secret-999"}),
+        allow_cli_login=False,
+        base_env={"GITHUB_TOKEN": "tok-extra-secret-111"},
+    )
+
+    res = await driver._execute_query(
+        workspace_path=None,
+        posture=ExecutionPosture.OBSERVE_ONLY,
+        facets={},
+        prompt="Check ResultMessage is_error",
+    )
+
+    assert res.state == RunState.ERROR
+    assert res.error_detail is not None
+    assert "API rejected [REDACTED]" in res.error_detail
+    assert "cli stderr leak [REDACTED]" in res.error_detail
+    assert "sk-api-secret-999" not in res.error_detail
+    assert "tok-extra-secret-111" not in res.error_detail

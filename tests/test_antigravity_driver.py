@@ -32,6 +32,16 @@ def test_antigravity_capability_ttl_shacl_and_default_model(tmp_path: Path) -> N
         ep.facets.keys()
     )
 
+    cfg = drv.build_local_agent_config(
+        workspace_path=None,
+        posture=ExecutionPosture.OBSERVE_ONLY,
+        facets={"thinking_effort": "medium"},
+        api_key="sk-gem-test",
+    )
+    assert cfg.models is not None and len(cfg.models) >= 1
+    assert cfg.models[0].name == "gemini-3.8-flash"
+    assert cfg.api_key == "sk-gem-test"
+
 
 @pytest.mark.asyncio
 async def test_antigravity_async_lifecycle_followup_structured_and_cancel(

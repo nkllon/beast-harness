@@ -296,11 +296,10 @@ class AntigravitySdkDriver:
             cfg_kwargs["app_data_dir"] = str(Path(app_data_dir).resolve())
         if models_list is not None:
             cfg_kwargs["models"] = models_list
-        else:
-            if explicit_model:
-                cfg_kwargs["model"] = str(explicit_model)
-            if resolved_key:
-                cfg_kwargs["api_key"] = resolved_key
+        elif explicit_model:
+            cfg_kwargs["model"] = str(explicit_model)
+        if resolved_key:
+            cfg_kwargs["api_key"] = resolved_key
 
         return agy.LocalAgentConfig(**cfg_kwargs)
 

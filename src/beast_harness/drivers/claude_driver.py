@@ -11,7 +11,7 @@ import os
 import shutil
 import time
 import uuid
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -761,16 +761,63 @@ class ClaudeManagedDriver:
 
 _DEFAULT_CLAUDE_SDK_MODEL = "claude-sonnet-4-6"
 _MAX_STDERR_LINES = 40
+_MAX_STDERR_LINE_CHARS = 512
 _MAX_STDERR_CHARS = 4000
+_SECRET_ENV_KEY_MARKERS = (
+    "KEY",
+    "TOKEN",
+    "SECRET",
+    "PASSWORD",
+    "PASS",
+    "AUTH",
+    "CREDENTIAL",
+)
 
 
-def _redact_secret_text(text: str, secret_value: str | None) -> str:
-    if not secret_value:
-        return text
-    cleaned = secret_value.strip()
-    if not cleaned:
-        return text
-    return text.replace(cleaned, "[REDACTED]")
+def _escape_ttl_string(value: str) -> str:
+    return value.replace("\\", "\\\\").replace('"', '\\"').replace("\r", "\\r").replace("\n", "\\n")
+
+
+def _collect_secret_values(
+    api_key: str | None,
+    env_overrides: Mapping[str, str],
+) -> tuple[str, ...]:
+    candidates: set[str] = set()
+    if api_key and api_key.strip():
+        candidates.add(api_key.strip())
+    for key, raw_val in env_overrides.items():
+        if not isinstance(raw_val, str):
+            continue
+        cleaned = raw_val.strip()
+        if len(cleaned) < 8:
+            continue
+        upper_key = key.upper()
+        if any(marker in upper_key for marker in _SECRET_ENV_KEY_MARKERS):
+            candidates.add(cleaned)
+    return tuple(sorted(candidates, key=len, reverse=True))
+
+
+def _redact_secret_values(text: str, secret_values: Sequence[str]) -> str:
+    redacted = text
+    for secret in secret_values:
+        if secret:
+            redacted = redacted.replace(secret, "[REDACTED]")
+    return redacted
+
+
+def _format_redacted_error(
+    base_detail: str,
+    stderr_lines: Sequence[str],
+    secret_values: Sequence[str],
+) -> str:
+    detail = _redact_secret_values(base_detail, secret_values)
+    if stderr_lines:
+        stderr_tail = _redact_secret_values(
+            "\n".join(stderr_lines)[-_MAX_STDERR_CHARS:], secret_values
+        )
+        if stderr_tail and stderr_tail not in detail:
+            detail = f"{detail} | stderr: {stderr_tail}"
+    return detail
 
 
 @dataclass
@@ -856,7 +903,7 @@ class ClaudeSdkDriver:
     bh:hasModelProfile [
         a bh:ModelProfile ;
         bh:modelFamily "anthropic" ;
-        bh:modelIdentifier "{self._default_model}" ;
+        bh:modelIdentifier "{_escape_ttl_string(self._default_model)}" ;
         bh:contextWindowTokens 200000
     ] ;
     bh:supportsFacet [
@@ -969,12 +1016,16 @@ class ClaudeSdkDriver:
         if cli_resolved:
             opts_kwargs["cli_path"] = Path(cli_resolved)
         if stderr_lines is not None:
+            secret_values = _collect_secret_values(api_key, env_overrides)
 
             def _on_stderr(line: str) -> None:
                 cleaned = line.strip()
                 if not cleaned:
                     return
-                stderr_lines.append(_redact_secret_text(cleaned, api_key))
+                redacted = _redact_secret_values(cleaned, secret_values)
+                if len(redacted) > _MAX_STDERR_LINE_CHARS:
+                    redacted = f"{redacted[:_MAX_STDERR_LINE_CHARS]}..."
+                stderr_lines.append(redacted)
                 if len(stderr_lines) > _MAX_STDERR_LINES:
                     del stderr_lines[: len(stderr_lines) - _MAX_STDERR_LINES]
 
@@ -1000,7 +1051,7 @@ class ClaudeSdkDriver:
         facets: dict[str, Any],
         prompt: str,
         resume_session_id: str | None = None,
-    ) -> tuple[Any, dict[str, Any], str, list[str]]:
+    ) -> tuple[Any, dict[str, Any], str, list[str], tuple[str, ...]]:
         try:
             import claude_agent_sdk as cas
         except ImportError as exc:
@@ -1023,6 +1074,7 @@ class ClaudeSdkDriver:
             api_key=api_key,
             stderr_lines=stderr_lines,
         )
+        secret_values = _collect_secret_values(api_key, opts.env)
 
         query_kwargs: dict[str, Any] = {"prompt": prompt, "options": opts}
         if self._base_env is not None:
@@ -1035,7 +1087,7 @@ class ClaudeSdkDriver:
                 )
 
         provisional_session_id = resume_session_id or f"claude-{uuid.uuid4().hex[:12]}"
-        return cas, query_kwargs, provisional_session_id, stderr_lines
+        return cas, query_kwargs, provisional_session_id, stderr_lines, secret_values
 
     async def _execute_query(
         self,
@@ -1045,19 +1097,21 @@ class ClaudeSdkDriver:
         facets: dict[str, Any],
         prompt: str,
         resume_session_id: str | None = None,
-        prepared: tuple[Any, dict[str, Any], str, list[str]] | None = None,
+        prepared: tuple[Any, dict[str, Any], str, list[str], tuple[str, ...]] | None = None,
         run_id: str | None = None,
     ) -> DriverRunResult:
         if prepared is None:
-            cas, query_kwargs, resolved_session_id, stderr_lines = self._prepare_query(
-                workspace_path=workspace_path,
-                posture=posture,
-                facets=facets,
-                prompt=prompt,
-                resume_session_id=resume_session_id,
+            cas, query_kwargs, resolved_session_id, stderr_lines, secret_values = (
+                self._prepare_query(
+                    workspace_path=workspace_path,
+                    posture=posture,
+                    facets=facets,
+                    prompt=prompt,
+                    resume_session_id=resume_session_id,
+                )
             )
         else:
-            cas, query_kwargs, resolved_session_id, stderr_lines = prepared
+            cas, query_kwargs, resolved_session_id, stderr_lines, secret_values = prepared
 
         text_parts: list[str] = []
         audit_events: list[dict[str, Any]] = []
@@ -1090,19 +1144,20 @@ class ClaudeSdkDriver:
                     if msg.is_error:
                         state = RunState.ERROR
                         errs = getattr(msg, "errors", None)
-                        error_detail = (
+                        raw_error_detail = (
                             "; ".join(str(e) for e in errs)
                             if errs
                             else (final_result_text or "Claude SDK query reported is_error=True")
                         )
+                        error_detail = _format_redacted_error(
+                            raw_error_detail,
+                            stderr_lines,
+                            secret_values,
+                        )
         except Exception as exc:
+            detail = _format_redacted_error(str(exc), stderr_lines, secret_values)
             if isinstance(exc, HarnessError):
-                raise
-            detail = str(exc)
-            if stderr_lines:
-                stderr_tail = "\n".join(stderr_lines)[-_MAX_STDERR_CHARS:]
-                if stderr_tail and stderr_tail not in detail:
-                    detail = f"{detail} | stderr: {stderr_tail}"
+                raise HarnessError(detail) from exc
             raise HarnessError(f"ClaudeSdkDriver query failed: {detail}") from exc
 
         answer = final_result_text or ("\n".join(text_parts).strip() if text_parts else None)
@@ -1149,7 +1204,7 @@ class ClaudeSdkDriver:
             prompt=prompt,
             resume_session_id=resume_session_id,
         )
-        _, _, provisional_session_id, _ = prepared
+        _, _, provisional_session_id, _, _ = prepared
         run_id = f"{provisional_session_id}-run-{uuid.uuid4().hex[:6]}"
 
         run_in_background = facets.get("background", True) is not False
