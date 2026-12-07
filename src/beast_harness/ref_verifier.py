@@ -13,7 +13,13 @@ import threading
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from beast_harness.types import RefVerificationError, VerifiedRepoRef, ensure_directory
+from beast_harness.secrets import ChainedSecretProvider, ensure_chained_secret_provider
+from beast_harness.types import (
+    RefVerificationError,
+    SecretProvider,
+    VerifiedRepoRef,
+    ensure_directory,
+)
 
 _HEX40_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 _SAFE_SESSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
@@ -58,17 +64,37 @@ def _validate_safe_repo_url(repo_url: str) -> str:
 
 
 class PublishedRefVerifier:
-    def __init__(self, worktree_root: Path | None = None) -> None:
+    def __init__(
+        self,
+        worktree_root: Path | None = None,
+        *,
+        secrets: SecretProvider | ChainedSecretProvider | None = None,
+    ) -> None:
         env_root = os.environ.get("BEAST_HARNESS_WORKTREE_ROOT", "").strip()
         default_root = (
             Path(env_root) if env_root else (Path.home() / ".beast-harness" / "worktrees")
         )
         self.worktree_root = Path(worktree_root) if worktree_root is not None else default_root
+        self._secrets = ensure_chained_secret_provider(secrets) if secrets is not None else None
 
     def _git_env(self) -> dict[str, str]:
-        env = dict(os.environ)
+        env = {
+            k: v
+            for k, v in os.environ.items()
+            if k
+            not in {
+                "OP_SERVICE_ACCOUNT_TOKEN",
+                "OP_SERVICE_ACCOUNT_TOKEN_FILE",
+                "BEAST_HARNESS_MCP_AUTH_TOKEN",
+                "BEAST_HARNESS_MCP_AUTH_TOKEN_FILE",
+            }
+        }
         env["GIT_TERMINAL_PROMPT"] = "0"
-        gh_token = env.get("GITHUB_TOKEN", "").strip()
+        gh_token: str | None = None
+        if self._secrets is not None and self._secrets.has_secret("GITHUB_TOKEN"):
+            gh_token = self._secrets.get_secret("GITHUB_TOKEN")
+        if not gh_token:
+            gh_token = env.get("GITHUB_TOKEN", "").strip() or None
         if gh_token and "GIT_CONFIG_COUNT" not in env:
             basic = base64.b64encode(f"x-access-token:{gh_token}".encode()).decode("ascii")
             env["GIT_CONFIG_COUNT"] = "1"

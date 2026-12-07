@@ -17,6 +17,7 @@ except ImportError:
 
 from mcp.server.transport_security import TransportSecuritySettings
 
+from beast_harness.secrets import OnePasswordSecretProvider
 from beast_harness.substrate import HarnessSubstrate, create_default_substrate
 from beast_harness.types import (
     SCHEMA_VERSION,
@@ -346,7 +347,12 @@ def _resolve_auth_token() -> str | None:
         return env_token
     token_file = os.environ.get("BEAST_HARNESS_MCP_AUTH_TOKEN_FILE", "").strip()
     if token_file:
-        return Path(token_file).read_text(encoding="utf-8").strip() or None
+        val = Path(token_file).read_text(encoding="utf-8").strip()
+        if val:
+            return val
+    op_provider = OnePasswordSecretProvider.from_env()
+    if op_provider is not None and op_provider.has_secret("BEAST_HARNESS_MCP_AUTH_TOKEN"):
+        return op_provider.get_secret("BEAST_HARNESS_MCP_AUTH_TOKEN")
     return None
 
 

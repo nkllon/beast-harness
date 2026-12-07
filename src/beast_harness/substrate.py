@@ -27,6 +27,7 @@ from beast_harness.ref_verifier import PublishedRefVerifier
 from beast_harness.secrets import (
     ChainedSecretProvider,
     EnvSecretProvider,
+    OnePasswordSecretProvider,
     SecretProvider,
     ensure_chained_secret_provider,
 )
@@ -531,6 +532,32 @@ def _load_env_admitted_digests(
     return out
 
 
+_HARNESS_SCRUBBED_ENV_KEYS = frozenset(
+    {
+        "OP_SERVICE_ACCOUNT_TOKEN",
+        "OP_SERVICE_ACCOUNT_TOKEN_FILE",
+        "BEAST_HARNESS_MCP_AUTH_TOKEN",
+        "BEAST_HARNESS_MCP_AUTH_TOKEN_FILE",
+        "BEAST_HARNESS_OP_REFS",
+        "GITHUB_TOKEN",
+    }
+)
+
+
+def _scrub_driver_base_env(env_source: Mapping[str, str]) -> dict[str, str] | None:
+    """Scrub harness/1Password/MCP/GitHub secrets before spawning agent child processes."""
+    has_sensitive = any(
+        k in _HARNESS_SCRUBBED_ENV_KEYS or k.startswith("BEAST_HARNESS_OP_REF_") for k in env_source
+    )
+    if not has_sensitive:
+        return None
+    return {
+        k: v
+        for k, v in env_source.items()
+        if k not in _HARNESS_SCRUBBED_ENV_KEYS and not k.startswith("BEAST_HARNESS_OP_REF_")
+    }
+
+
 def create_default_substrate(
     state_dir: Path | None = None,
     *,
@@ -551,24 +578,30 @@ def create_default_substrate(
         env_db = env_source.get("BEAST_HARNESS_DB")
         db_path = Path(env_db) if env_db else root / "sessions.sqlite3"
 
-    effective_secrets = (
-        ensure_chained_secret_provider(secrets)
-        if secrets is not None
-        else ChainedSecretProvider([EnvSecretProvider(base_env)])
-    )
+    if secrets is not None:
+        effective_secrets = ensure_chained_secret_provider(secrets)
+    else:
+        providers: list[SecretProvider] = [EnvSecretProvider(base_env)]
+        op_provider = OnePasswordSecretProvider.from_env(env_source)
+        if op_provider is not None:
+            providers.append(op_provider)
+        effective_secrets = ChainedSecretProvider(providers)
+
+    driver_base_env = base_env if base_env is not None else _scrub_driver_base_env(env_source)
+
     effective_drivers: list[HarnessDriver] = (
         list(drivers)
         if drivers is not None
         else [
             CursorCloudDriver(secrets=effective_secrets),
-            CursorLocalDriver(secrets=effective_secrets, base_env=base_env),
+            CursorLocalDriver(secrets=effective_secrets, base_env=driver_base_env),
             AntigravitySdkDriver(secrets=effective_secrets, state_root=root / "antigravity"),
-            ClaudeManagedDriver(secrets=effective_secrets, base_env=base_env),
-            ClaudeSdkDriver(secrets=effective_secrets, base_env=base_env),
+            ClaudeManagedDriver(secrets=effective_secrets, base_env=driver_base_env),
+            ClaudeSdkDriver(secrets=effective_secrets, base_env=driver_base_env),
             CodexAppServerDriver(
                 secrets=effective_secrets,
                 state_root=root / "codex",
-                base_env=base_env,
+                base_env=driver_base_env,
             ),
         ]
     )
@@ -577,9 +610,11 @@ def create_default_substrate(
         if admitted_capability_digests is not None
         else _load_env_admitted_digests(env_source)
     )
+    env_wt_root = env_source.get("BEAST_HARNESS_WORKTREE_ROOT", "").strip()
+    wt_root = Path(env_wt_root) if env_wt_root else (root / "worktrees")
     return HarnessSubstrate(
         ledger=SessionLedger(db_path),
-        ref_verifier=PublishedRefVerifier(root / "worktrees"),
+        ref_verifier=PublishedRefVerifier(wt_root, secrets=effective_secrets),
         drivers=effective_drivers,
         beast_peer_driver=(
             _default_beast_peer_driver(effective_secrets, env=env_source)
