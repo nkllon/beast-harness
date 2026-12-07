@@ -51,7 +51,7 @@ COPY pyproject.toml README.md ./
 COPY src ./src
 
 RUN uv venv /app/.venv \
-    && uv pip install --python /app/.venv/bin/python "/app[claude,codex,mcp]"
+    && uv pip install --python /app/.venv/bin/python "/app[antigravity,claude,codex,kiro,mcp]"
 
 RUN groupadd -g 10000 beast \
     && useradd -u 10000 -g 10000 -m -d /var/lib/beast-harness/home beast \
