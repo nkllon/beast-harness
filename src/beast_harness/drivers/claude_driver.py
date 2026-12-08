@@ -9,6 +9,7 @@ import inspect
 import json
 import os
 import shutil
+import signal
 import tempfile
 import time
 import uuid
@@ -69,23 +70,56 @@ _PROPOSE_DIFF_EDIT_TOOLS = frozenset(
 
 _PROPOSE_DIFF_ALLOWED_TOOLS = _READ_ONLY_CLAUDE_TOOLS | _PROPOSE_DIFF_EDIT_TOOLS
 
-_MUTATING_CLAUDE_DISALLOWED_TOOLS = [
-    "Bash",
+_OBSERVE_ONLY_BUILTIN_TOOLS = [
+    "Read",
+    "Glob",
+    "Grep",
+]
+
+_PROPOSE_DIFF_BUILTIN_TOOLS = [
+    "Read",
+    "Glob",
+    "Grep",
     "Write",
     "Edit",
     "MultiEdit",
     "NotebookEdit",
-    "Task",
-    "WebFetch",
-    "WebSearch",
 ]
 
-_PROPOSE_DIFF_DISALLOWED_TOOLS = [
+_NON_ESSENTIAL_AND_AGENT_DISALLOWED_TOOLS = [
     "Bash",
     "Task",
+    "Agent",
+    "Skill",
+    "ToolSearch",
     "WebFetch",
     "WebSearch",
+    "EnterWorktree",
+    "ExitWorktree",
+    "EnterPlanMode",
+    "ExitPlanMode",
+    "CronCreate",
+    "CronDelete",
+    "CronList",
+    "TaskCreate",
+    "TaskGet",
+    "TaskList",
+    "TaskStop",
+    "TaskUpdate",
+    "SendMessage",
+    "PushNotification",
+    "DesignSync",
 ]
+
+_MUTATING_CLAUDE_DISALLOWED_TOOLS = [
+    "Write",
+    "Edit",
+    "MultiEdit",
+    "NotebookEdit",
+    *_NON_ESSENTIAL_AND_AGENT_DISALLOWED_TOOLS,
+]
+
+_PROPOSE_DIFF_DISALLOWED_TOOLS = list(_NON_ESSENTIAL_AND_AGENT_DISALLOWED_TOOLS)
 
 
 def _extract_candidate_tool_paths(input_data: dict[str, Any]) -> list[str]:
@@ -103,6 +137,38 @@ def _extract_candidate_tool_paths(input_data: dict[str, Any]) -> list[str]:
                     if isinstance(raw, str) and raw.strip():
                         paths.append(raw.strip())
     return paths
+
+
+def _check_observe_only_tool_input(
+    tool_name: str,
+    input_data: dict[str, Any],
+    workspace_path: str | None,
+) -> str | None:
+    """Return None if tool call is allowed under ObserveOnly, else a denial reason."""
+    if not workspace_path or not workspace_path.strip():
+        if tool_name == "StructuredOutput":
+            return None
+        return (
+            f"Tool {tool_name!r} is denied under beast-harness ObserveOnly RepoFreePrompt posture."
+        )
+
+    if tool_name not in _READ_ONLY_CLAUDE_TOOLS:
+        return f"Tool {tool_name!r} is denied under beast-harness ObserveOnly posture."
+
+    candidate_paths = _extract_candidate_tool_paths(input_data)
+    if candidate_paths:
+        ws_root = Path(workspace_path).resolve()
+        for raw_p in candidate_paths:
+            candidate = Path(raw_p)
+            resolved = (
+                candidate.resolve() if candidate.is_absolute() else (ws_root / candidate).resolve()
+            )
+            if not resolved.is_relative_to(ws_root):
+                return (
+                    f"Path {raw_p!r} escapes workspace_path {str(ws_root)!r} "
+                    "under ObserveOnly posture."
+                )
+    return None
 
 
 def _check_propose_diff_tool_input(
@@ -207,6 +273,7 @@ def _build_isolated_claude_transport(
                     stderr=stderr_dest,
                     cwd=self._cwd,
                     env=process_env,
+                    start_new_session=(os.name == "posix"),
                     user=self._options.user,
                 )
                 subprocess_cli._ACTIVE_CHILDREN.add(self._process)
@@ -232,6 +299,53 @@ def _build_isolated_claude_transport(
                 err = subprocess_cli.CLIConnectionError(f"Failed to start Claude Code: {exc}")
                 self._exit_error = err
                 raise err from exc
+
+        async def force_close(self) -> None:
+            """Terminate and reap the isolated CLI process group without waiting on stdin EOF."""
+            self._ready = False
+            if self._stderr_task is not None and not self._stderr_task.done():
+                self._stderr_task.cancel()
+                with contextlib.suppress(Exception), anyio.move_on_after(1.0):
+                    await self._stderr_task.wait()
+            self._stderr_task = None
+
+            if self._stdin_stream is not None:
+                with contextlib.suppress(Exception):
+                    await self._stdin_stream.aclose()
+                self._stdin_stream = None
+            if self._stderr_stream is not None:
+                with contextlib.suppress(Exception):
+                    await self._stderr_stream.aclose()
+                self._stderr_stream = None
+
+            proc = self._process
+            if proc is not None:
+                if proc.returncode is None:
+                    if os.name == "posix" and proc.pid:
+                        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                            os.killpg(proc.pid, signal.SIGTERM)
+                    else:
+                        with contextlib.suppress(ProcessLookupError, OSError):
+                            proc.terminate()
+                    with contextlib.suppress(Exception), anyio.move_on_after(2.0):
+                        await proc.wait()
+                if proc.returncode is None:
+                    if os.name == "posix" and proc.pid:
+                        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                            os.killpg(proc.pid, signal.SIGKILL)
+                    else:
+                        with contextlib.suppress(ProcessLookupError, OSError):
+                            proc.kill()
+                    with contextlib.suppress(Exception), anyio.move_on_after(2.0):
+                        await proc.wait()
+                if proc.returncode is not None:
+                    subprocess_cli._ACTIVE_CHILDREN.discard(proc)
+
+            self._process = None
+            self._stdout_stream = None
+            self._stdin_stream = None
+            self._stderr_stream = None
+            self._exit_error = None
 
     return _IsolatedSubprocessCLITransport(prompt=prompt, options=configured_options)
 
@@ -791,6 +905,7 @@ class ClaudeManagedDriver:
 
 
 _DEFAULT_CLAUDE_SDK_MODEL = "claude-sonnet-4-6"
+_DEFAULT_CLAUDE_SDK_EFFORT = "medium"
 _DEFAULT_CLAUDE_TURN_TIMEOUT_SECONDS = 300.0
 _MAX_STDERR_LINES = 40
 _MAX_STDERR_LINE_CHARS = 512
@@ -942,6 +1057,7 @@ class ClaudeSdkDriver:
         allow_cli_login: bool = False,
         base_env: Mapping[str, str] | None = None,
         default_model: str = _DEFAULT_CLAUDE_SDK_MODEL,
+        default_effort: str = _DEFAULT_CLAUDE_SDK_EFFORT,
     ) -> None:
         self._secrets = ensure_chained_secret_provider(secrets)
         self._state_root = (
@@ -954,6 +1070,7 @@ class ClaudeSdkDriver:
         self._allow_cli_login = allow_cli_login
         self._base_env = dict(base_env) if base_env is not None else None
         self._default_model = default_model.strip() or _DEFAULT_CLAUDE_SDK_MODEL
+        self._default_effort = default_effort.strip() or _DEFAULT_CLAUDE_SDK_EFFORT
         self._runs: dict[str, DriverRunResult] = {}
         self._active_runs: dict[str, _ActiveClaudeRun] = {}
 
@@ -1074,15 +1191,17 @@ class ClaudeSdkDriver:
 
         async def _observe_only_policy(
             tool_name: str,
-            _input_data: dict[str, Any],
+            input_data: dict[str, Any],
             _context: Any,
         ) -> Any:
-            if tool_name in _READ_ONLY_CLAUDE_TOOLS:
-                return cas.PermissionResultAllow()
-            return cas.PermissionResultDeny(
-                message=(f"Tool {tool_name!r} is denied under beast-harness ObserveOnly posture."),
-                interrupt=False,
+            denial = _check_observe_only_tool_input(
+                tool_name,
+                input_data if isinstance(input_data, dict) else {},
+                workspace_path,
             )
+            if denial is not None:
+                return cas.PermissionResultDeny(message=denial, interrupt=False)
+            return cas.PermissionResultAllow()
 
         async def _propose_diff_policy(
             tool_name: str,
@@ -1120,6 +1239,8 @@ class ClaudeSdkDriver:
                     target.chmod(0o700)
                 env_overrides[env_key] = str(target)
             env_overrides["ENABLE_CLAUDEAI_MCP_SERVERS"] = "false"
+            env_overrides["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] = "1"
+            env_overrides["DISABLE_AUTOUPDATER"] = "1"
         if api_key:
             _reject_consumer_oauth_token(api_key)
             env_overrides["ANTHROPIC_API_KEY"] = api_key
@@ -1147,14 +1268,29 @@ class ClaudeSdkDriver:
             "setting_sources": [],
             "model": str(facets.get("model") or "").strip() or self._default_model,
         }
+        has_workspace = bool(workspace_path and workspace_path.strip())
+        if not has_workspace:
+            builtin_tools: list[str] = []
+        elif posture == ExecutionPosture.OBSERVE_ONLY:
+            builtin_tools = list(_OBSERVE_ONLY_BUILTIN_TOOLS)
+        else:
+            builtin_tools = list(_PROPOSE_DIFF_BUILTIN_TOOLS)
+
+        opt_params = inspect.signature(cas.ClaudeAgentOptions).parameters
+        accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in opt_params.values())
+        if "tools" in opt_params or accepts_var_kw:
+            opts_kwargs["tools"] = builtin_tools
+
+        extra_args: dict[str, str | None] = {"disable-slash-commands": None}
         if not self._allow_cli_login:
-            opt_params = inspect.signature(cas.ClaudeAgentOptions).parameters
-            if "mcp_servers" in opt_params:
+            if "mcp_servers" in opt_params or accepts_var_kw:
                 opts_kwargs["mcp_servers"] = {}
-            if "strict_mcp_config" in opt_params:
+            if "strict_mcp_config" in opt_params or accepts_var_kw:
                 opts_kwargs["strict_mcp_config"] = True
             elif "extra_args" in opt_params:
-                opts_kwargs["extra_args"] = {"strict-mcp-config": None}
+                extra_args["strict-mcp-config"] = None
+        if "extra_args" in opt_params or accepts_var_kw:
+            opts_kwargs["extra_args"] = extra_args
         if cli_resolved:
             opts_kwargs["cli_path"] = Path(cli_resolved)
         if stderr_lines is not None:
@@ -1178,8 +1314,9 @@ class ClaudeSdkDriver:
                     on_stderr_line(redacted)
 
             opts_kwargs["stderr"] = _on_stderr
-        if facets.get("thinking_effort"):
-            opts_kwargs["effort"] = str(facets["thinking_effort"])
+        effective_effort = str(facets.get("thinking_effort") or "").strip() or self._default_effort
+        if "effort" in opt_params or accepts_var_kw:
+            opts_kwargs["effort"] = effective_effort
         if facets.get("max_budget_usd") is not None:
             opts_kwargs["max_budget_usd"] = float(facets["max_budget_usd"])
         if facets.get("max_turns") is not None:
@@ -1377,15 +1514,23 @@ class ClaudeSdkDriver:
                     with contextlib.suppress(Exception):
                         cleanup_task.result()
 
+            async def _close_transport_immediately() -> None:
+                if transport is None:
+                    return
+                if hasattr(transport, "force_close"):
+                    with contextlib.suppress(Exception):
+                        await _run_bounded_cleanup(transport.force_close(), timeout=6.0)
+                elif hasattr(transport, "close"):
+                    with contextlib.suppress(Exception):
+                        await _run_bounded_cleanup(transport.close(), timeout=6.0)
+
             stream_task: asyncio.Task[None] | None = None
             try:
                 stream_task = asyncio.create_task(_consume_stream())
                 done, _ = await asyncio.wait({stream_task}, timeout=timeout_s)
                 if not done:
                     stream_task.cancel()
-                    if transport is not None and hasattr(transport, "close"):
-                        with contextlib.suppress(Exception):
-                            await _run_bounded_cleanup(transport.close(), timeout=5.0)
+                    await _close_transport_immediately()
                     with contextlib.suppress(Exception):
                         await asyncio.wait({stream_task}, timeout=3.0)
                     raise TimeoutError
@@ -1413,9 +1558,7 @@ class ClaudeSdkDriver:
                     stream_task.cancel()
                     with contextlib.suppress(Exception):
                         await asyncio.wait({stream_task}, timeout=2.0)
-                if transport is not None and hasattr(transport, "close"):
-                    with contextlib.suppress(Exception):
-                        await _run_bounded_cleanup(transport.close(), timeout=5.0)
+                await _close_transport_immediately()
                 if active_state is not None:
                     active_state.phase = "cancelled"
                 METRICS.observe_driver_turn(

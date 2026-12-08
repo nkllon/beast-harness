@@ -691,3 +691,95 @@ async def test_antigravity_bounded_timeout_when_cleanup_stalls(
     res = await asyncio.wait_for(active.task, timeout=2.0)
     assert res.state == RunState.ERROR
     assert res.driver_phase == "timed_out"
+
+
+@pytest.mark.asyncio
+async def test_claude_isolated_transport_force_close_reaps_subprocess_and_timeout_calls_it(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+    import time
+    import types
+
+    import anyio
+
+    from beast_harness.drivers.claude_driver import _build_isolated_claude_transport
+
+    # 1. Verify force_close() terminates and reaps a real child subprocess in <3s
+    drv = ClaudeSdkDriver(
+        secrets=EnvSecretProvider({"ANTHROPIC_API_KEY": "sk-ant-force-close"}),
+        state_root=tmp_path / "claude_fc",
+        base_env={"PATH": os.environ.get("PATH", "/usr/bin:/bin")},
+    )
+    opts = drv.build_agent_options(
+        workspace_path=None,
+        posture=ExecutionPosture.OBSERVE_ONLY,
+        facets={},
+        api_key="sk-ant-force-close",
+    )
+    transport = _build_isolated_claude_transport(
+        "sleep test",
+        opts,
+        base_env={"PATH": os.environ.get("PATH", "/usr/bin:/bin")},
+    )
+    proc = await anyio.open_process(
+        [sys.executable, "-c", "import time; time.sleep(60)"],
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        start_new_session=(os.name == "posix"),
+    )
+    transport._process = proc
+    started = time.monotonic()
+    await transport.force_close()
+    elapsed = time.monotonic() - started
+    assert proc.returncode is not None
+    assert elapsed < 3.0
+    assert transport._process is None
+
+    # 2. Verify _execute_query invokes force_close() (not close()) on timeout when present
+    calls: list[str] = []
+
+    class _FakeTransport:
+        async def force_close(self) -> None:
+            calls.append("force_close")
+
+        async def close(self) -> None:
+            calls.append("close")
+
+    class _FakeOptions:
+        def __init__(self, **kwargs: Any) -> None:
+            self.env = kwargs.get("env", {})
+            self.stderr = kwargs.get("stderr")
+
+    async def _slow_query(*, prompt: str, options: Any, transport: Any = None) -> Any:
+        await asyncio.sleep(5.0)
+        if False:
+            yield None
+
+    fake_cas = types.SimpleNamespace(
+        AssistantMessage=type("AssistantMessage", (), {}),
+        TextBlock=type("TextBlock", (), {}),
+        ToolUseBlock=type("ToolUseBlock", (), {}),
+        ResultMessage=type("ResultMessage", (), {}),
+        ClaudeAgentOptions=_FakeOptions,
+        PermissionResultAllow=lambda: None,
+        PermissionResultDeny=lambda **kw: kw,
+        query=_slow_query,
+    )
+    monkeypatch.setitem(sys.modules, "claude_agent_sdk", fake_cas)
+    monkeypatch.setattr(
+        "beast_harness.drivers.claude_driver._build_isolated_claude_transport",
+        lambda *_a, **_kw: _FakeTransport(),
+    )
+
+    res = await drv._execute_query(
+        workspace_path=None,
+        posture=ExecutionPosture.OBSERVE_ONLY,
+        facets={"turn_timeout_seconds": 0.15},
+        prompt="timeout test",
+    )
+    assert res.state == RunState.ERROR
+    assert res.driver_phase == "timed_out"
+    assert calls == ["force_close"]

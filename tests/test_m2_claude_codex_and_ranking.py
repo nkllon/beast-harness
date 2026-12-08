@@ -1235,3 +1235,112 @@ def test_driver_env_isolation_and_consumer_oauth_rejection(tmp_path: Path) -> No
     )
     with pytest.raises(HarnessError, match="CLI login fallback is disabled"):
         kiro_no_key._build_env()
+
+
+@pytest.mark.asyncio
+async def test_claude_sdk_tool_confinement_disables_skills_and_defaults_effort(
+    tmp_path: Path,
+) -> None:
+    """Verify ClaudeSdkDriver disables skills/subagents, confines paths, and defaults effort."""
+    import claude_agent_sdk as cas
+    from claude_agent_sdk.types import _configure_can_use_tool
+
+    from beast_harness.drivers.claude_driver import ClaudeSdkDriver
+    from beast_harness.secrets import ChainedSecretProvider, EnvSecretProvider
+
+    ws_dir = tmp_path / "pinned_wt"
+    ws_dir.mkdir()
+    driver = ClaudeSdkDriver(
+        secrets=ChainedSecretProvider([EnvSecretProvider({"ANTHROPIC_API_KEY": "sk-ant-test"})]),
+        state_root=tmp_path / "claude_state",
+        allow_cli_login=False,
+        base_env={"PATH": "/usr/bin:/bin"},
+    )
+
+    # 1. ObserveOnly with workspace_path
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        obs_opts = driver.build_agent_options(
+            workspace_path=str(ws_dir),
+            posture=ExecutionPosture.OBSERVE_ONLY,
+            facets={},
+            api_key="sk-ant-test",
+        )
+        _configure_can_use_tool(obs_opts)
+
+    assert len(caught) == 0, f"Unexpected SDK warnings: {[str(w.message) for w in caught]}"
+    assert obs_opts.tools == ["Read", "Glob", "Grep"]
+    assert "disable-slash-commands" in obs_opts.extra_args
+    assert obs_opts.extra_args["disable-slash-commands"] is None
+    for forbidden in ("Skill", "Agent", "ToolSearch", "EnterWorktree"):
+        assert forbidden in obs_opts.disallowed_tools
+    assert obs_opts.effort == "medium"
+    assert obs_opts.env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] == "1"
+    assert obs_opts.env["DISABLE_AUTOUPDATER"] == "1"
+
+    assert obs_opts.can_use_tool is not None
+    assert isinstance(
+        await obs_opts.can_use_tool("Read", {"file_path": "module.py"}, None),
+        cas.PermissionResultAllow,
+    )
+    assert isinstance(
+        await obs_opts.can_use_tool("Read", {"file_path": "/etc/passwd"}, None),
+        cas.PermissionResultDeny,
+    )
+    assert isinstance(
+        await obs_opts.can_use_tool("Read", {"file_path": "../outside.txt"}, None),
+        cas.PermissionResultDeny,
+    )
+    for denied_tool in ("Skill", "ToolSearch", "EnterWorktree"):
+        assert isinstance(
+            await obs_opts.can_use_tool(denied_tool, {}, None),
+            cas.PermissionResultDeny,
+        )
+
+    # Explicit thinking_effort facet overrides default medium
+    high_opts = driver.build_agent_options(
+        workspace_path=str(ws_dir),
+        posture=ExecutionPosture.OBSERVE_ONLY,
+        facets={"thinking_effort": "high"},
+        api_key="sk-ant-test",
+    )
+    assert high_opts.effort == "high"
+
+    # 2. RepoFreePrompt (workspace_path=None): disable built-in tools, allow only StructuredOutput
+    free_opts = driver.build_agent_options(
+        workspace_path=None,
+        posture=ExecutionPosture.OBSERVE_ONLY,
+        facets={},
+        api_key="sk-ant-test",
+    )
+    assert free_opts.tools == []
+    assert free_opts.can_use_tool is not None
+    assert isinstance(
+        await free_opts.can_use_tool("Read", {"file_path": "/app/pyproject.toml"}, None),
+        cas.PermissionResultDeny,
+    )
+    assert isinstance(
+        await free_opts.can_use_tool("StructuredOutput", {"verdict": "PASS"}, None),
+        cas.PermissionResultAllow,
+    )
+
+    # 3. ProposeDiff with workspace_path
+    prop_opts = driver.build_agent_options(
+        workspace_path=str(ws_dir),
+        posture=ExecutionPosture.PROPOSE_DIFF,
+        facets={},
+        api_key="sk-ant-test",
+    )
+    assert prop_opts.tools == [
+        "Read",
+        "Glob",
+        "Grep",
+        "Write",
+        "Edit",
+        "MultiEdit",
+        "NotebookEdit",
+    ]
+    for forbidden in ("Skill", "ToolSearch", "Agent"):
+        assert forbidden in prop_opts.disallowed_tools
+    assert "disable-slash-commands" in prop_opts.extra_args
+    assert prop_opts.extra_args["disable-slash-commands"] is None
