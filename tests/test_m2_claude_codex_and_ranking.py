@@ -1151,3 +1151,87 @@ async def test_tos_tightening_defaults_disable_cli_login_cursor_and_scrub_oauth(
         "codex-app-server",
         "kiro-cli",
     } <= ep_ids
+
+
+def test_driver_env_isolation_and_consumer_oauth_rejection(tmp_path: Path) -> None:
+    """Verify fail-closed env scrubbing, isolated HOME/config dirs, and sk-ant-oat rejection."""
+    from beast_harness.drivers.claude_driver import ClaudeSdkDriver
+    from beast_harness.drivers.kiro_driver import KiroCliDriver
+    from beast_harness.secrets import ChainedSecretProvider, EnvSecretProvider
+    from beast_harness.substrate import _scrub_driver_base_env
+    from beast_harness.types import HarnessError
+
+    # 1. _scrub_driver_base_env always returns a dict and scrubs cross-provider/MCP keys
+    clean = _scrub_driver_base_env({"PATH": "/usr/bin", "HOME": "/Users/lou"})
+    assert isinstance(clean, dict)
+    assert clean == {"PATH": "/usr/bin", "HOME": "/Users/lou"}
+
+    dirty = _scrub_driver_base_env(
+        {
+            "PATH": "/usr/bin",
+            "ANTHROPIC_API_KEY": "sk-ant-api-foreign",
+            "ANTHROPIC_AUTH_TOKEN": "oauth-bearer",
+            "OPENAI_API_KEY": "sk-openai-foreign",
+            "CLAUDE_CONFIG_DIR": "/Users/lou/.claude",
+            "CODEX_HOME": "/Users/lou/.codex",
+            "MCP_SERVER_TOKEN": "mcp-secret",
+            "mcp__claude_ai_docs": "1",
+        }
+    )
+    assert dirty == {"PATH": "/usr/bin"}
+
+    # 2. ClaudeSdkDriver isolates HOME/CLAUDE_CONFIG_DIR/XDG_*, disables MCP, rejects sk-ant-oat
+    claude_state = tmp_path / "claude_state"
+    claude_drv = ClaudeSdkDriver(
+        secrets=ChainedSecretProvider([EnvSecretProvider({})]),
+        state_root=claude_state,
+        base_env={
+            "PATH": "/usr/bin",
+            "HOME": "/Users/lou",
+            "CLAUDE_CONFIG_DIR": "/Users/lou/.claude",
+        },
+    )
+    opts = claude_drv.build_agent_options(
+        workspace_path=None,
+        posture=ExecutionPosture.OBSERVE_ONLY,
+        facets={},
+        api_key="sk-ant-api03-commercial",
+    )
+    assert opts.env["HOME"] == str(claude_state / "home")
+    assert opts.env["CLAUDE_CONFIG_DIR"] == str(claude_state / "claude_config")
+    assert opts.env["XDG_CONFIG_HOME"] == str(claude_state / "xdg_config")
+    assert opts.env["ENABLE_CLAUDEAI_MCP_SERVERS"] == "false"
+    assert opts.mcp_servers == {}
+    assert opts.strict_mcp_config is True
+
+    with pytest.raises(HarnessError, match="sk-ant-oat"):
+        claude_drv.build_agent_options(
+            workspace_path=None,
+            posture=ExecutionPosture.OBSERVE_ONLY,
+            facets={},
+            api_key="sk-ant-oat01-consumer-oauth-token",
+        )
+
+    # 3. KiroCliDriver unconditionally overrides ambient HOME/XDG_* and fails closed without key
+    host_home = tmp_path / "operator_home"
+    host_home.mkdir()
+    kiro_state = tmp_path / "kiro_state"
+    kiro_drv = KiroCliDriver(
+        secrets=EnvSecretProvider({"KIRO_API_KEY": "ksk_test"}),
+        state_root=kiro_state,
+        base_env={"PATH": "/usr/bin", "HOME": str(host_home), "XDG_CONFIG_HOME": str(host_home)},
+    )
+    kiro_env = kiro_drv._build_env()
+    assert kiro_env["HOME"] == str(kiro_state / "home")
+    assert kiro_env["XDG_CONFIG_HOME"] == str(kiro_state / "xdg_config")
+    assert not (host_home / ".kiro").exists()
+    assert (kiro_state / "home" / ".kiro" / "settings" / "cli.json").is_file()
+
+    kiro_no_key = KiroCliDriver(
+        secrets=EnvSecretProvider({}),
+        state_root=tmp_path / "kiro_no_key",
+        base_env={"PATH": "/usr/bin"},
+        allow_cli_login=False,
+    )
+    with pytest.raises(HarnessError, match="CLI login fallback is disabled"):
+        kiro_no_key._build_env()

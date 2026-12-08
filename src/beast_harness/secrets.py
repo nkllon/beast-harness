@@ -270,3 +270,48 @@ def ensure_chained_secret_provider(
     if secrets is None:
         return ChainedSecretProvider([EnvSecretProvider()])
     return ChainedSecretProvider([secrets])
+
+
+SCRUBBED_DRIVER_ENV_KEYS: frozenset[str] = frozenset(
+    {
+        "OP_SERVICE_ACCOUNT_TOKEN",
+        "OP_SERVICE_ACCOUNT_TOKEN_FILE",
+        "BEAST_HARNESS_MCP_AUTH_TOKEN",
+        "BEAST_HARNESS_MCP_AUTH_TOKEN_FILE",
+        "BEAST_HARNESS_OP_REFS",
+        "GITHUB_TOKEN",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "CURSOR_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "OPENAI_API_KEY",
+        "CODEX_API_KEY",
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+        "GOOGLE_GENAI_API_KEY",
+        "KIRO_API_KEY",
+        "OPENROUTER_API_KEY",
+        "XAI_API_KEY",
+        "CLAUDE_CONFIG_DIR",
+        "CODEX_HOME",
+    }
+)
+
+_SCRUBBED_DRIVER_ENV_PREFIXES: tuple[str, ...] = (
+    "BEAST_HARNESS_OP_REF_",
+    "MCP_",
+    "MCP__",
+)
+
+
+def scrub_driver_env(env_source: Mapping[str, str]) -> dict[str, str]:
+    """Return a scrubbed child-process base env dict (never None)."""
+    out: dict[str, str] = {}
+    for k, v in env_source.items():
+        upper = k.upper()
+        if upper in SCRUBBED_DRIVER_ENV_KEYS:
+            continue
+        if any(upper.startswith(prefix) for prefix in _SCRUBBED_DRIVER_ENV_PREFIXES):
+            continue
+        out[k] = v
+    return out

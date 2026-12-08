@@ -15,7 +15,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from beast_harness.secrets import ChainedSecretProvider, ensure_chained_secret_provider
+from beast_harness.secrets import (
+    ChainedSecretProvider,
+    ensure_chained_secret_provider,
+    scrub_driver_env,
+)
 from beast_harness.types import (
     BH_NS,
     DriverRunResult,
@@ -441,20 +445,28 @@ class KiroCliDriver:
             cli_json.chmod(0o600)
 
     def _build_env(self) -> dict[str, str]:
-        env = dict(self._base_env) if self._base_env is not None else dict(os.environ)
-        if self._secrets.has_secret(self._secret_key_name):
+        env = (
+            scrub_driver_env(self._base_env)
+            if self._base_env is not None
+            else scrub_driver_env(os.environ)
+        )
+        has_secret = self._secrets.has_secret(self._secret_key_name)
+        if not has_secret and not self._allow_cli_login and self._cli_cmd is None:
+            raise HarnessError(
+                f"KiroCliDriver requires {self._secret_key_name} (CLI login fallback is disabled)."
+            )
+        if has_secret:
             secret_val = self._secrets.require_secret(self._secret_key_name)
             env[self._secret_key_name] = secret_val
             env["KIRO_API_KEY"] = secret_val
-            # Isolate HOME and XDG directories so headless API-key auth is never shadowed by a
-            # stored interactive OAuth login, always opts out of AWS content sharing/telemetry,
-            # and works cleanly inside read-only containers.
-            if self._base_env is None or "HOME" not in self._base_env:
-                kiro_home = ensure_directory(self._state_root / "home")
+        if has_secret or not self._allow_cli_login:
+            # Always isolate HOME and XDG directories under state_root so headless runs
+            # never shadow API-key auth with host OAuth state and never write cli.json
+            # into the operator's real ~/.kiro directory.
+            kiro_home = ensure_directory(self._state_root / "home")
+            with contextlib.suppress(OSError):
                 kiro_home.chmod(0o700)
-                env["HOME"] = str(kiro_home)
-            else:
-                kiro_home = Path(env["HOME"])
+            env["HOME"] = str(kiro_home)
             with contextlib.suppress(OSError):
                 self._seed_privacy_settings(kiro_home)
             for env_key, subdir in (
@@ -462,10 +474,10 @@ class KiroCliDriver:
                 ("XDG_CONFIG_HOME", "xdg_config"),
                 ("XDG_CACHE_HOME", "xdg_cache"),
             ):
-                if self._base_env is None or env_key not in self._base_env:
-                    target = ensure_directory(self._state_root / subdir)
+                target = ensure_directory(self._state_root / subdir)
+                with contextlib.suppress(OSError):
                     target.chmod(0o700)
-                    env[env_key] = str(target)
+                env[env_key] = str(target)
         return env
 
     def _build_args(

@@ -523,8 +523,8 @@ async def test_claude_sdk_captures_and_redacts_stderr_on_query_failure(
     _install_fake_claude_sdk(monkeypatch, release_event=asyncio.Event())
     fake_cas = sys.modules["claude_agent_sdk"]
 
-    async def _failing_query(*, prompt: str, options: Any):
-        _ = prompt
+    async def _failing_query(*, prompt: str, options: Any, transport: Any = None):
+        _ = (prompt, transport)
         assert callable(options.stderr)
         for i in range(45):
             options.stderr(f"line-{i}")
@@ -539,6 +539,10 @@ async def test_claude_sdk_captures_and_redacts_stderr_on_query_failure(
         yield  # pragma: no cover
 
     fake_cas.query = _failing_query  # type: ignore[attr-defined]
+    monkeypatch.setattr(
+        "beast_harness.drivers.claude_driver._build_isolated_claude_transport",
+        lambda prompt, options, *, base_env: object(),
+    )
 
     driver = ClaudeSdkDriver(
         secrets=EnvSecretProvider({"ANTHROPIC_API_KEY": "sk-secret-xyz123"}),
@@ -581,8 +585,8 @@ async def test_claude_sdk_redacts_result_message_error_and_appends_stderr(
     _install_fake_claude_sdk(monkeypatch, release_event=asyncio.Event())
     fake_cas = sys.modules["claude_agent_sdk"]
 
-    async def _error_result_query(*, prompt: str, options: Any):
-        _ = prompt
+    async def _error_result_query(*, prompt: str, options: Any, transport: Any = None):
+        _ = (prompt, transport)
         assert callable(options.stderr)
         options.stderr("cli stderr leak tok-extra-secret-111")
         yield fake_cas.ResultMessage(
@@ -592,6 +596,10 @@ async def test_claude_sdk_redacts_result_message_error_and_appends_stderr(
         )
 
     fake_cas.query = _error_result_query  # type: ignore[attr-defined]
+    monkeypatch.setattr(
+        "beast_harness.drivers.claude_driver._build_isolated_claude_transport",
+        lambda prompt, options, *, base_env: object(),
+    )
 
     driver = ClaudeSdkDriver(
         secrets=EnvSecretProvider({"ANTHROPIC_API_KEY": "sk-api-secret-999"}),

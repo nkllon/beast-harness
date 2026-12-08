@@ -25,11 +25,13 @@ from beast_harness.drivers.kiro_driver import KiroCliDriver
 from beast_harness.ledger import SessionLedger
 from beast_harness.ref_verifier import PublishedRefVerifier
 from beast_harness.secrets import (
+    SCRUBBED_DRIVER_ENV_KEYS,
     ChainedSecretProvider,
     EnvSecretProvider,
     OnePasswordSecretProvider,
     SecretProvider,
     ensure_chained_secret_provider,
+    scrub_driver_env,
 )
 from beast_harness.types import (
     BH_NS,
@@ -532,32 +534,12 @@ def _load_env_admitted_digests(
     return out
 
 
-_HARNESS_SCRUBBED_ENV_KEYS = frozenset(
-    {
-        "OP_SERVICE_ACCOUNT_TOKEN",
-        "OP_SERVICE_ACCOUNT_TOKEN_FILE",
-        "BEAST_HARNESS_MCP_AUTH_TOKEN",
-        "BEAST_HARNESS_MCP_AUTH_TOKEN_FILE",
-        "BEAST_HARNESS_OP_REFS",
-        "GITHUB_TOKEN",
-        "CLAUDE_CODE_OAUTH_TOKEN",
-        "CURSOR_API_KEY",
-    }
-)
+_HARNESS_SCRUBBED_ENV_KEYS = SCRUBBED_DRIVER_ENV_KEYS
 
 
-def _scrub_driver_base_env(env_source: Mapping[str, str]) -> dict[str, str] | None:
-    """Scrub harness/1Password/MCP/GitHub secrets before spawning agent child processes."""
-    has_sensitive = any(
-        k in _HARNESS_SCRUBBED_ENV_KEYS or k.startswith("BEAST_HARNESS_OP_REF_") for k in env_source
-    )
-    if not has_sensitive:
-        return None
-    return {
-        k: v
-        for k, v in env_source.items()
-        if k not in _HARNESS_SCRUBBED_ENV_KEYS and not k.startswith("BEAST_HARNESS_OP_REF_")
-    }
+def _scrub_driver_base_env(env_source: Mapping[str, str]) -> dict[str, str]:
+    """Scrub harness/1Password/MCP/GitHub/cross-provider secrets before spawning child processes."""
+    return scrub_driver_env(env_source)
 
 
 def create_default_substrate(
@@ -589,7 +571,7 @@ def create_default_substrate(
             providers.append(op_provider)
         effective_secrets = ChainedSecretProvider(providers)
 
-    driver_base_env = base_env if base_env is not None else _scrub_driver_base_env(env_source)
+    driver_base_env = _scrub_driver_base_env(env_source)
 
     effective_drivers: list[HarnessDriver] = (
         list(drivers)
@@ -597,7 +579,11 @@ def create_default_substrate(
         else [
             AntigravitySdkDriver(secrets=effective_secrets, state_root=root / "antigravity"),
             ClaudeManagedDriver(secrets=effective_secrets, base_env=driver_base_env),
-            ClaudeSdkDriver(secrets=effective_secrets, base_env=driver_base_env),
+            ClaudeSdkDriver(
+                secrets=effective_secrets,
+                state_root=root / "claude",
+                base_env=driver_base_env,
+            ),
             CodexAppServerDriver(
                 secrets=effective_secrets,
                 state_root=root / "codex",

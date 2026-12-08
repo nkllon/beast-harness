@@ -9,6 +9,7 @@ import inspect
 import json
 import os
 import shutil
+import tempfile
 import time
 import uuid
 from collections.abc import Mapping, Sequence
@@ -18,7 +19,11 @@ from typing import Any
 
 import httpx
 
-from beast_harness.secrets import ChainedSecretProvider, ensure_chained_secret_provider
+from beast_harness.secrets import (
+    ChainedSecretProvider,
+    ensure_chained_secret_provider,
+    scrub_driver_env,
+)
 from beast_harness.types import (
     BH_NS,
     DriverRunResult,
@@ -30,6 +35,7 @@ from beast_harness.types import (
     SecretProvider,
     SessionRecord,
     VerifiedRepoRef,
+    ensure_directory,
 )
 
 _MANAGED_AGENTS_BETA = "managed-agents-2026-04-01"
@@ -129,6 +135,24 @@ def _check_propose_diff_tool_input(
     return None
 
 
+_DISALLOWED_CLAUDE_ENV_KEYS = frozenset(
+    {
+        "CLAUDECODE",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "ANTHROPIC_AUTH_TOKEN",
+    }
+)
+
+
+def _reject_consumer_oauth_token(api_key: str) -> None:
+    """Reject Anthropic consumer OAuth tokens (sk-ant-oat*) on Commercial API-key drivers."""
+    if api_key.strip().startswith("sk-ant-oat"):
+        raise HarnessError(
+            "Consumer OAuth token (sk-ant-oat*) is prohibited for headless "
+            "Anthropic API-key drivers."
+        )
+
+
 def _build_isolated_claude_transport(
     prompt: str,
     options: Any,
@@ -142,9 +166,7 @@ def _build_isolated_claude_transport(
 
     configured_options = _configure_can_use_tool(options)
     isolated_base = {
-        k: v
-        for k, v in base_env.items()
-        if k != "CLAUDECODE" and k.upper() != "CLAUDE_CODE_OAUTH_TOKEN"
+        k: v for k, v in base_env.items() if k.upper() not in _DISALLOWED_CLAUDE_ENV_KEYS
     }
 
     class _IsolatedSubprocessCLITransport(subprocess_cli.SubprocessCLITransport):
@@ -157,11 +179,14 @@ def _build_isolated_claude_transport(
 
             cmd = self._build_command()
             try:
-                process_env: dict[str, str] = {
+                raw_env: dict[str, str] = {
                     **isolated_base,
                     "CLAUDE_CODE_ENTRYPOINT": "sdk-py",
                     **self._options.env,
                     "CLAUDE_AGENT_SDK_VERSION": subprocess_cli.__version__,
+                }
+                process_env: dict[str, str] = {
+                    k: v for k, v in raw_env.items() if k.upper() not in _DISALLOWED_CLAUDE_ENV_KEYS
                 }
                 if not any(
                     key.upper() == subprocess_cli._SDK_READS_SESSION_STATE_ENV
@@ -413,6 +438,7 @@ class ClaudeManagedDriver:
 
     def _auth_headers(self) -> dict[str, str]:
         api_key = self._secrets.require_secret(self._secret_key_name)
+        _reject_consumer_oauth_token(api_key)
         return {
             "x-api-key": api_key,
             "anthropic-version": _ANTHROPIC_VERSION,
@@ -863,6 +889,7 @@ class ClaudeSdkDriver:
         self,
         *,
         secrets: SecretProvider | ChainedSecretProvider,
+        state_root: Path | None = None,
         secret_key_name: str = "ANTHROPIC_API_KEY",
         cli_binary: str = "claude",
         allow_cli_login: bool = False,
@@ -870,6 +897,11 @@ class ClaudeSdkDriver:
         default_model: str = _DEFAULT_CLAUDE_SDK_MODEL,
     ) -> None:
         self._secrets = ensure_chained_secret_provider(secrets)
+        self._state_root = (
+            ensure_directory(Path(state_root))
+            if state_root is not None
+            else ensure_directory(Path(tempfile.gettempdir()) / "beast-harness-claude")
+        )
         self._secret_key_name = secret_key_name
         self._cli_binary = cli_binary
         self._allow_cli_login = allow_cli_login
@@ -1011,12 +1043,30 @@ class ClaudeSdkDriver:
                 return cas.PermissionResultDeny(message=denial, interrupt=False)
             return cas.PermissionResultAllow()
 
-        env_overrides: dict[str, str] = dict(self._base_env) if self._base_env is not None else {}
+        env_overrides: dict[str, str] = (
+            scrub_driver_env(self._base_env) if self._base_env is not None else {}
+        )
         if not self._allow_cli_login or api_key:
             env_overrides = {
-                k: v for k, v in env_overrides.items() if k.upper() != "CLAUDE_CODE_OAUTH_TOKEN"
+                k: v
+                for k, v in env_overrides.items()
+                if k.upper() not in _DISALLOWED_CLAUDE_ENV_KEYS
             }
+        if not self._allow_cli_login:
+            for env_key, subdir in (
+                ("HOME", "home"),
+                ("CLAUDE_CONFIG_DIR", "claude_config"),
+                ("XDG_CONFIG_HOME", "xdg_config"),
+                ("XDG_DATA_HOME", "xdg_data"),
+                ("XDG_CACHE_HOME", "xdg_cache"),
+            ):
+                target = ensure_directory(self._state_root / subdir)
+                with contextlib.suppress(OSError):
+                    target.chmod(0o700)
+                env_overrides[env_key] = str(target)
+            env_overrides["ENABLE_CLAUDEAI_MCP_SERVERS"] = "false"
         if api_key:
+            _reject_consumer_oauth_token(api_key)
             env_overrides["ANTHROPIC_API_KEY"] = api_key
 
         if posture == ExecutionPosture.OBSERVE_ONLY:
@@ -1042,12 +1092,20 @@ class ClaudeSdkDriver:
             "setting_sources": [],
             "model": str(facets.get("model") or "").strip() or self._default_model,
         }
+        if not self._allow_cli_login:
+            opt_params = inspect.signature(cas.ClaudeAgentOptions).parameters
+            if "mcp_servers" in opt_params:
+                opts_kwargs["mcp_servers"] = {}
+            if "strict_mcp_config" in opt_params:
+                opts_kwargs["strict_mcp_config"] = True
+            elif "extra_args" in opt_params:
+                opts_kwargs["extra_args"] = {"strict-mcp-config": None}
         if cli_resolved:
             opts_kwargs["cli_path"] = Path(cli_resolved)
         if stderr_lines is not None:
             secret_values = _collect_secret_values(
                 api_key,
-                env_overrides,
+                {**(self._base_env or {}), **env_overrides},
                 include_ambient_env=(self._base_env is None),
             )
 
@@ -1093,6 +1151,7 @@ class ClaudeSdkDriver:
         api_key: str | None = None
         if self._secrets.has_secret(self._secret_key_name):
             api_key = self._secrets.require_secret(self._secret_key_name)
+            _reject_consumer_oauth_token(api_key)
         elif not (self._allow_cli_login and self._which_cli()):
             raise HarnessError(
                 f"ClaudeSdkDriver requires {self._secret_key_name} "
@@ -1110,19 +1169,25 @@ class ClaudeSdkDriver:
         )
         secret_values = _collect_secret_values(
             api_key,
-            opts.env,
+            {**(self._base_env or {}), **opts.env},
             include_ambient_env=(self._base_env is None),
         )
 
         query_kwargs: dict[str, Any] = {"prompt": prompt, "options": opts}
-        if self._base_env is not None:
-            sig = inspect.signature(cas.query)
-            if "transport" in sig.parameters:
-                query_kwargs["transport"] = _build_isolated_claude_transport(
-                    prompt,
-                    opts,
-                    base_env=opts.env,
-                )
+        sig = inspect.signature(cas.query)
+        if "transport" in sig.parameters:
+            transport_base = (
+                dict(opts.env)
+                if self._base_env is not None
+                else {**scrub_driver_env(os.environ), **opts.env}
+            )
+            query_kwargs["transport"] = _build_isolated_claude_transport(
+                prompt,
+                opts,
+                base_env=transport_base,
+            )
+        elif self._base_env is not None:
+            raise HarnessError("claude-agent-sdk does not support isolated transport.")
 
         provisional_session_id = resume_session_id or f"claude-{uuid.uuid4().hex[:12]}"
         return cas, query_kwargs, provisional_session_id, stderr_lines, secret_values

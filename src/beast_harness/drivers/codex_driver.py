@@ -15,7 +15,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from beast_harness.secrets import ChainedSecretProvider, ensure_chained_secret_provider
+from beast_harness.secrets import (
+    ChainedSecretProvider,
+    ensure_chained_secret_provider,
+    scrub_driver_env,
+)
 from beast_harness.types import (
     BH_NS,
     DriverRunResult,
@@ -503,22 +507,31 @@ class CodexAppServerDriver:
         workspace_path: str | None,
     ) -> tuple[_CodexJsonRpcConnection, str]:
         cmd = self._resolve_command()
-        env = dict(self._base_env) if self._base_env is not None else dict(os.environ)
+        env = (
+            scrub_driver_env(self._base_env)
+            if self._base_env is not None
+            else scrub_driver_env(os.environ)
+        )
         if self._secrets.has_secret(self._secret_key_name):
             secret_val = self._secrets.require_secret(self._secret_key_name)
             env[self._secret_key_name] = secret_val
             env["OPENAI_API_KEY"] = secret_val
             env["CODEX_API_KEY"] = secret_val
-            if self._base_env is None or "CODEX_HOME" not in self._base_env:
-                codex_home = ensure_directory(self._state_root / "codex_home")
+            codex_home = ensure_directory(self._state_root / "codex_home")
+            with contextlib.suppress(OSError):
                 codex_home.chmod(0o700)
-                auth_path = codex_home / "auth.json"
-                auth_path.write_text(
-                    json.dumps({"OPENAI_API_KEY": secret_val}),
-                    encoding="utf-8",
-                )
+            auth_path = codex_home / "auth.json"
+            auth_path.write_text(
+                json.dumps({"OPENAI_API_KEY": secret_val}),
+                encoding="utf-8",
+            )
+            with contextlib.suppress(OSError):
                 auth_path.chmod(0o600)
-                env["CODEX_HOME"] = str(codex_home)
+            env["CODEX_HOME"] = str(codex_home)
+            codex_user_home = ensure_directory(self._state_root / "home")
+            with contextlib.suppress(OSError):
+                codex_user_home.chmod(0o700)
+            env["HOME"] = str(codex_user_home)
         elif not self._allow_cli_login and self._app_server_cmd is None:
             raise HarnessError(
                 f"CodexAppServerDriver requires {self._secret_key_name} "

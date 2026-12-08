@@ -386,22 +386,26 @@ def test_kiro_driver_seeds_privacy_opt_out_settings(tmp_path: Path) -> None:
     assert settings["codeWhisperer.shareCodeWhispererContentWithAWS"] is False
     assert settings["telemetry.enabled"] is False
 
-    # Preserve unrelated keys if cli.json already exists in an explicit isolated HOME
+    # Preserve unrelated keys in isolated state_root/home while never touching caller's host HOME
     custom_home = tmp_path / "custom_home"
-    custom_settings_dir = custom_home / ".kiro" / "settings"
-    custom_settings_dir.mkdir(parents=True)
-    custom_cli_json = custom_settings_dir / "cli.json"
-    custom_cli_json.write_text(
+    custom_home.mkdir()
+    custom_state = tmp_path / "kiro_custom"
+    iso_settings_dir = custom_state / "home" / ".kiro" / "settings"
+    iso_settings_dir.mkdir(parents=True)
+    iso_cli_json = iso_settings_dir / "cli.json"
+    iso_cli_json.write_text(
         json.dumps({"chat.historyMode": "session", "telemetry.enabled": True}),
         encoding="utf-8",
     )
     drv_custom = KiroCliDriver(
         secrets=EnvSecretProvider({"KIRO_API_KEY": "ksk_privacy_test"}),
-        state_root=tmp_path / "kiro_custom",
+        state_root=custom_state,
         base_env={"PATH": "/usr/bin", "HOME": str(custom_home)},
     )
-    drv_custom._build_env()
-    merged = json.loads(custom_cli_json.read_text(encoding="utf-8"))
+    env_custom = drv_custom._build_env()
+    assert env_custom["HOME"] == str(custom_state / "home")
+    assert not (custom_home / ".kiro").exists()
+    merged = json.loads(iso_cli_json.read_text(encoding="utf-8"))
     assert merged["chat.historyMode"] == "session"
     assert merged["codeWhisperer.shareCodeWhispererContentWithAWS"] is False
     assert merged["telemetry.enabled"] is False
