@@ -439,13 +439,14 @@ class PublishedRefVerifier:
         env: dict[str, str],
         secret_values: Sequence[str],
         timeout: float = 120.0,
+        allow_cache_hit: bool = True,
     ) -> bool:
         started = time.monotonic()
         with start_span(
             "git_fetch",
             attributes={"repo_url": cleaned_url, "ref": sha, "commit_sha": sha},
         ) as span:
-            if self._has_commit(cache_dir, sha, env=env):
+            if allow_cache_hit and self._has_commit(cache_dir, sha, env=env):
                 span.set_attribute("cache_hit", True)
                 span.set_attribute("exit_code", 0)
                 METRICS.inc_worktree_fetch(
@@ -582,6 +583,7 @@ class PublishedRefVerifier:
                     env=env,
                     secret_values=secret_values,
                     timeout=90.0,
+                    allow_cache_hit=False,
                 )
             return target_sha
 
