@@ -6,6 +6,7 @@ import asyncio
 import base64
 import concurrent.futures
 import json
+import os
 import subprocess
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -442,3 +443,251 @@ async def test_metrics_endpoint_and_otlp_metadata_only_export(
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_bare_cache_recovery_refuses_rmtree_with_live_worktree(tmp_path: Path) -> None:
+    verifier = PublishedRefVerifier(tmp_path / "wt")
+    cache_dir = tmp_path / "wt" / ".bare-cache" / "deadbeef0123456789ab.git"
+    wt_dir = tmp_path / "wt" / "sessions" / "bh-live-session"
+    wt_dir.mkdir(parents=True)
+    # Create a corrupt bare cache (missing HEAD/objects) that still registers a live worktree
+    admin_dir = cache_dir / "worktrees" / "bh-live-session"
+    admin_dir.mkdir(parents=True)
+    (admin_dir / "gitdir").write_text(str(wt_dir / ".git") + "\n", encoding="utf-8")
+
+    env, _ = verifier._git_env_and_secrets()
+    assert verifier._has_live_worktrees_locked(cache_dir, env) is True
+    assert verifier._attempt_cache_recovery_locked(cache_dir, env) is False
+    assert cache_dir.exists()
+    with pytest.raises(RefVerificationError, match="live linked worktrees"):
+        verifier._ensure_bare_cache_locked(cache_dir, env)
+
+    # Also fail closed if gitdir file is missing/unreadable inside worktrees/
+    (admin_dir / "gitdir").unlink()
+    assert verifier._has_live_worktrees_locked(cache_dir, env) is True
+
+
+def test_validate_safe_repo_url_rejects_query_string_credentials() -> None:
+    from beast_harness.ref_verifier import _validate_safe_repo_url
+
+    with pytest.raises(RefVerificationError, match="Query strings"):
+        _validate_safe_repo_url(
+            "https://github.com/energration/eudorus.git?token=ghp_1234567890abcd"
+        )
+
+
+def test_materialize_worktree_refetches_head_after_base_triggers_rebuild(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = tmp_path / "origin.git"
+    subprocess.run(["git", "init", "--bare", str(repo)], check=True, capture_output=True)
+    src = tmp_path / "src"
+    subprocess.run(["git", "clone", str(repo), str(src)], check=True, capture_output=True)
+    git_env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "Tester",
+        "GIT_AUTHOR_EMAIL": "t@example.com",
+        "GIT_COMMITTER_NAME": "Tester",
+        "GIT_COMMITTER_EMAIL": "t@example.com",
+    }
+    (src / "a.txt").write_text("v1\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(src), "add", "a.txt"], check=True, env=git_env)
+    subprocess.run(["git", "-C", str(src), "commit", "-m", "c1"], check=True, env=git_env)
+    base_sha = subprocess.run(
+        ["git", "-C", str(src), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    (src / "a.txt").write_text("v2\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(src), "commit", "-am", "c2"], check=True, env=git_env)
+    head_sha = subprocess.run(
+        ["git", "-C", str(src), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    subprocess.run(["git", "-C", str(src), "push", "origin", "HEAD"], check=True, env=git_env)
+
+    verifier = PublishedRefVerifier(tmp_path / "wt")
+    verified = verifier.verify_published_ref(str(repo), head_sha, base_ref=base_sha)
+
+    real_fetch = verifier._fetch_sha_locked
+    triggered = {"done": False}
+
+    def _fetch_with_base_rebuild(
+        cache_dir: Path,
+        cleaned_url: str,
+        sha: str,
+        *,
+        env: dict[str, str],
+        secret_values: Any,
+        timeout: float = 120.0,
+    ) -> bool:
+        if sha == base_sha and not triggered["done"]:
+            triggered["done"] = True
+            # Simulate a cache rebuild while fetching base_sha (wiping head_sha)
+            import shutil
+
+            shutil.rmtree(cache_dir)
+            verifier._ensure_bare_cache_locked(cache_dir, env)
+            real_fetch(
+                cache_dir,
+                cleaned_url,
+                sha,
+                env=env,
+                secret_values=secret_values,
+                timeout=timeout,
+            )
+            return True
+        return real_fetch(
+            cache_dir,
+            cleaned_url,
+            sha,
+            env=env,
+            secret_values=secret_values,
+            timeout=timeout,
+        )
+
+    monkeypatch.setattr(verifier, "_fetch_sha_locked", _fetch_with_base_rebuild)
+    mat = verifier.materialize_worktree(verified, session_id="bh-rebuild-test")
+    assert mat.local_worktree_path is not None
+    assert (Path(mat.local_worktree_path) / "a.txt").read_text(encoding="utf-8") == "v2\n"
+
+
+@pytest.mark.asyncio
+async def test_codex_and_kiro_stderr_line_framing_redacts_split_secrets() -> None:
+    from beast_harness.drivers.codex_driver import _CodexJsonRpcConnection
+    from beast_harness.drivers.kiro_driver import _KiroStreamProcess
+    from beast_harness.telemetry import redact_secrets
+
+    secret = "sk-super-secret-split-token-123456"
+    assert "[REDACTED]" in redact_secrets(f"Bearer {secret}", [secret])
+    assert secret not in redact_secrets(f"Bearer {secret}", [secret])
+
+    # Simulate a subprocess stderr stream where the secret is split across two read() chunks
+    class _ChunkedStream:
+        def __init__(self, chunks: list[bytes]) -> None:
+            self._chunks = list(chunks)
+
+        async def read(self, _n: int) -> bytes:
+            if not self._chunks:
+                return b""
+            return self._chunks.pop(0)
+
+        async def readline(self) -> bytes:
+            await asyncio.sleep(0.05)
+            return b""
+
+    class _FakeProc:
+        def __init__(self, chunks: list[bytes]) -> None:
+            self.stdin = None
+            self.stdout = _ChunkedStream([])
+            self.stderr = _ChunkedStream(chunks)
+            self.returncode = 0
+            self.pid = 0
+
+        async def wait(self) -> int:
+            return 0
+
+    half = len(secret) // 2
+    chunks = [f"error auth={secret[:half]}".encode(), f"{secret[half:]} failed\n".encode()]
+
+    codex_conn = _CodexJsonRpcConnection(
+        _FakeProc(chunks),  # type: ignore[arg-type]
+        posture=ExecutionPosture.OBSERVE_ONLY,
+        secret_values=[secret],
+    )
+    await asyncio.sleep(0.1)
+    assert codex_conn.stderr_tail
+    assert all(secret not in line for line in codex_conn.stderr_tail)
+    assert any("[REDACTED]" in line for line in codex_conn.stderr_tail)
+    await codex_conn.close()
+
+    kiro_proc = _KiroStreamProcess(
+        _FakeProc(chunks),  # type: ignore[arg-type]
+        provisional_session_id="kiro-test-1",
+        secret_values=[secret],
+    )
+    await asyncio.sleep(0.1)
+    assert kiro_proc.stderr_tail
+    assert all(secret not in line for line in kiro_proc.stderr_tail)
+    assert any("[REDACTED]" in line for line in kiro_proc.stderr_tail)
+    await kiro_proc.close(terminate=False)
+
+
+def test_otlp_exporter_survives_malformed_endpoint() -> None:
+    from beast_harness.telemetry import _OtlpSpanExporter, resolve_otlp_endpoint
+
+    assert resolve_otlp_endpoint({"BEAST_HARNESS_OTLP_ENDPOINT": "not-a-url"}) is None
+    assert resolve_otlp_endpoint({"BEAST_HARNESS_OTLP_ENDPOINT": "ftp://host/v1/traces"}) is None
+    exporter = _OtlpSpanExporter(timeout_seconds=0.5)
+    exporter.enqueue("not-a-valid-endpoint", "svc", {"traceId": "1" * 32, "spanId": "2" * 16})
+    assert exporter.flush(timeout=2.0)
+    assert exporter._worker is not None and exporter._worker.is_alive()
+
+
+@pytest.mark.asyncio
+async def test_antigravity_bounded_timeout_when_cleanup_stalls(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    METRICS.reset()
+    import sys
+    import types
+
+    class _StubbornResponse:
+        async def text(self) -> str:
+            try:
+                await asyncio.sleep(10.0)
+                return "too late"
+            finally:
+                # Simulate a stubborn SDK finally block that sleeps on cancellation
+                await asyncio.sleep(0.05)
+
+        async def cancel(self) -> None:
+            await asyncio.sleep(0.05)
+
+    class _FakeAgent:
+        conversation_id = "conv-stubborn"
+
+        def __init__(self, config: Any) -> None:
+            self.config = config
+
+        async def __aenter__(self) -> _FakeAgent:
+            return self
+
+        async def __aexit__(self, *args: Any) -> None:
+            return None
+
+        async def chat(self, prompt: str) -> _StubbornResponse:
+            return _StubbornResponse()
+
+    fake_agy = types.SimpleNamespace(Agent=_FakeAgent)
+    fake_google = types.ModuleType("google")
+    fake_google.antigravity = fake_agy  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "google", fake_google)
+    monkeypatch.setitem(sys.modules, "google.antigravity", fake_agy)
+    drv = AntigravitySdkDriver(
+        secrets=EnvSecretProvider({"GEMINI_API_KEY": "test-key"}),
+        state_root=tmp_path / "agy",
+    )
+    monkeypatch.setattr(
+        drv,
+        "build_local_agent_config",
+        lambda **kwargs: types.SimpleNamespace(response_schema=None),
+    )
+    active = drv._spawn_turn(
+        provisional_id="agy-stubborn-1",
+        run_id="agy-stubborn-1-run-1",
+        save_dir=tmp_path / "agy" / "agy-stubborn-1",
+        resume_conv_id=None,
+        workspace_path=None,
+        posture=ExecutionPosture.OBSERVE_ONLY,
+        facets={"background": True, "turn_timeout_seconds": 0.15},
+        prompt="stubborn prompt",
+    )
+    res = await asyncio.wait_for(active.task, timeout=2.0)
+    assert res.state == RunState.ERROR
+    assert res.driver_phase == "timed_out"

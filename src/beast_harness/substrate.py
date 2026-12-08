@@ -244,8 +244,6 @@ class HarnessSubstrate:
                 "endpoint_id": endpoint.endpoint_id,
                 "driver_id": endpoint.driver_id,
                 "repo_url": repo_url,
-                "ref": ref if repo_url is not None else None,
-                "base_ref": base_ref,
                 "prompt_bytes": prompt_bytes,
                 "estimated_tokens": max(1, prompt_bytes // 4),
                 "worktree_mode": worktree_mode,
@@ -311,11 +309,6 @@ class HarnessSubstrate:
                 span.set_error(type(exc).__name__, exc.error_reason or type(exc).__name__)
                 raise
 
-            METRICS.register_endpoint(endpoint.endpoint_id)
-            if not initial.state.is_terminal:
-                self._active_tracked_sessions[session_id] = endpoint.endpoint_id
-                METRICS.inc_sessions_active(endpoint.endpoint_id)
-
             record = self._ledger.create_session(
                 session_id=session_id,
                 endpoint_id=endpoint.endpoint_id,
@@ -327,6 +320,10 @@ class HarnessSubstrate:
                 initial_run=initial,
                 trace_id=trace_id,
             )
+            METRICS.register_endpoint(endpoint.endpoint_id)
+            if not initial.state.is_terminal:
+                self._active_tracked_sessions[session_id] = endpoint.endpoint_id
+                METRICS.inc_sessions_active(endpoint.endpoint_id)
             span.set_attribute("status", record.status.value)
             if record.status.is_terminal:
                 should_release_wt = (

@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import queue
+import re
 import secrets
 import threading
 import time
@@ -129,6 +130,27 @@ def bind_trace_context(
         _CURRENT_TRACE_ID.reset(tok_trace)
 
 
+_AUTH_HEADER_RE = re.compile(r"(?i)(authorization\s*:\s*(?:basic|bearer)\s+)[^\s\"']+")
+_URL_USERINFO_RE = re.compile(r"(https?://)([^/@\s]+@)")
+_TOKEN_PREFIX_RE = re.compile(
+    r"\b(?:sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9_]{12,}|"
+    r"github_pat_[A-Za-z0-9_]{12,}|AIza[0-9A-Za-z_-]{20,}|AKIA[0-9A-Z]{16})\b"
+)
+
+
+def redact_secrets(text: str, secret_values: Sequence[str] = ()) -> str:
+    """Redact explicit secret values, auth headers, URL userinfo, and known token formats."""
+    cleaned = str(text)
+    if not cleaned:
+        return ""
+    for secret in sorted((s for s in secret_values if s), key=len, reverse=True):
+        cleaned = cleaned.replace(secret, "[REDACTED]")
+    cleaned = _AUTH_HEADER_RE.sub(r"\1[REDACTED]", cleaned)
+    cleaned = _URL_USERINFO_RE.sub(r"\1[REDACTED]@", cleaned)
+    cleaned = _TOKEN_PREFIX_RE.sub("[REDACTED]", cleaned)
+    return cleaned
+
+
 def sanitize_repo_url(url: str) -> str:
     """Strip any embedded credentials/userinfo from a repository URL."""
     cleaned = url.strip()
@@ -193,6 +215,9 @@ def resolve_otlp_endpoint(env: Mapping[str, str] | None = None) -> str | None:
         or ""
     ).strip()
     if not raw:
+        return None
+    parsed = urlsplit(raw)
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
         return None
     if raw.endswith("/v1/traces"):
         return raw
@@ -323,23 +348,28 @@ class _OtlpSpanExporter:
             ]
         }
         body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
-        req = urllib.request.Request(
-            endpoint,
-            data=body,
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
         try:
+            parsed = urlsplit(endpoint)
+            if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
+                return
+            req = urllib.request.Request(
+                endpoint,
+                data=body,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
             with urllib.request.urlopen(req, timeout=self._timeout) as resp:
-                resp.read()
+                resp.read(1024)
         except (urllib.error.URLError, OSError, ValueError) as exc:
-            logger.debug("OTLP span export to %s failed: %s", endpoint, exc)
+            logger.debug("OTLP span export to %s failed: %s", sanitize_repo_url(endpoint), exc)
 
     def _run(self) -> None:
         while True:
             endpoint, service_name, otlp_span = self._queue.get()
             try:
                 self._send(endpoint, service_name, otlp_span)
+            except Exception as exc:
+                logger.debug("OTLP span exporter worker caught unexpected error: %s", exc)
             finally:
                 self._queue.task_done()
 

@@ -7,6 +7,7 @@ import contextlib
 import json
 import os
 import shutil
+import signal
 import tempfile
 import time
 import uuid
@@ -21,7 +22,7 @@ from beast_harness.secrets import (
     ensure_chained_secret_provider,
     scrub_driver_env,
 )
-from beast_harness.telemetry import METRICS, get_current_trace_id, start_span
+from beast_harness.telemetry import METRICS, get_current_trace_id, redact_secrets, start_span
 from beast_harness.types import (
     BH_NS,
     DriverRunResult,
@@ -76,11 +77,13 @@ class _KiroStreamProcess:
         *,
         provisional_session_id: str,
         scratch_dir: tempfile.TemporaryDirectory[str] | None = None,
+        secret_values: Sequence[str] = (),
     ) -> None:
         self.proc = proc
         self.provisional_session_id = provisional_session_id
         self.session_id: str | None = None
         self._scratch_dir = scratch_dir
+        self._secret_values: tuple[str, ...] = tuple(s for s in secret_values if s)
         self.done = asyncio.Event()
         self.cancelled = False
         self.final_event: dict[str, Any] | None = None
@@ -94,18 +97,37 @@ class _KiroStreamProcess:
         self._stderr_task = asyncio.create_task(self._stderr_drain_loop())
         self._reader_task = asyncio.create_task(self._read_loop())
 
+    def _redact(self, text: str) -> str:
+        return redact_secrets(text, self._secret_values)
+
     async def _stderr_drain_loop(self) -> None:
         if self.proc.stderr is None:
             return
+        max_line_bytes = 16384
+        buf = bytearray()
         try:
             while True:
                 chunk = await self.proc.stderr.read(4096)
                 if not chunk:
                     break
-                for line in chunk.decode("utf-8", errors="replace").splitlines():
-                    stripped = line.strip()
+                buf.extend(chunk)
+                while b"\n" in buf:
+                    nl = buf.index(b"\n")
+                    raw_line = bytes(buf[:nl])
+                    del buf[: nl + 1]
+                    stripped = raw_line.decode("utf-8", errors="replace").strip()
                     if stripped:
-                        self.stderr_tail.append(stripped[:512])
+                        self.stderr_tail.append(self._redact(stripped)[:512])
+                if len(buf) > max_line_bytes:
+                    raw_line = bytes(buf)
+                    buf.clear()
+                    stripped = raw_line.decode("utf-8", errors="replace").strip()
+                    if stripped:
+                        self.stderr_tail.append(self._redact(stripped)[:512])
+            if buf:
+                stripped = bytes(buf).decode("utf-8", errors="replace").strip()
+                if stripped:
+                    self.stderr_tail.append(self._redact(stripped)[:512])
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -166,7 +188,7 @@ class _KiroStreamProcess:
             self.final_event = data
         elif ev_type == "error":
             err_msg = data.get("message") or ev.get("message") or data
-            self.protocol_error = str(err_msg)
+            self.protocol_error = self._redact(str(err_msg))
 
     async def _read_loop(self) -> None:
         assert self.proc.stdout is not None
@@ -263,9 +285,9 @@ class _KiroStreamProcess:
             if state == RunState.ERROR:
                 err_obj = self.final_event.get("error") or self.final_event.get("message")
                 if isinstance(err_obj, dict):
-                    err_detail = str(err_obj.get("message") or err_obj)
+                    err_detail = self._redact(str(err_obj.get("message") or err_obj))
                 elif err_obj:
-                    err_detail = str(err_obj)
+                    err_detail = self._redact(str(err_obj))
         else:
             rc = self.returncode if self.returncode is not None else self.proc.returncode
             if rc == 0 and chunk_text:
@@ -276,11 +298,12 @@ class _KiroStreamProcess:
 
         if state == RunState.ERROR and not err_detail:
             stderr_hint = "; ".join(list(self.stderr_tail)[-3:]) if self.stderr_tail else ""
-            err_detail = self.protocol_error or (
+            raw_err = self.protocol_error or (
                 f"kiro-cli exited with code {self.returncode}: {stderr_hint}"
                 if stderr_hint
                 else f"kiro-cli exited with code {self.returncode}."
             )
+            err_detail = self._redact(raw_err)
 
         final_phase = "completed" if state == RunState.FINISHED else state.value
         return DriverRunResult(
@@ -299,24 +322,36 @@ class _KiroStreamProcess:
         )
 
     async def close(self, *, terminate: bool = False) -> None:
-        if terminate:
-            self.cancelled = True
-            if self.proc.returncode is None:
-                with contextlib.suppress(ProcessLookupError):
-                    self.proc.terminate()
-                try:
-                    await asyncio.wait_for(self.proc.wait(), timeout=3.0)
-                except TimeoutError:
-                    with contextlib.suppress(ProcessLookupError):
-                        self.proc.kill()
-                    with contextlib.suppress(Exception):
-                        await self.proc.wait()
         self._reader_task.cancel()
         self._stderr_task.cancel()
         with contextlib.suppress(asyncio.CancelledError, Exception):
-            await self._reader_task
-        with contextlib.suppress(asyncio.CancelledError, Exception):
-            await self._stderr_task
+            await asyncio.wait({self._reader_task, self._stderr_task}, timeout=2.0)
+        if terminate:
+            self.cancelled = True
+            if self.proc.returncode is None:
+                if os.name == "posix" and self.proc.pid:
+                    try:
+                        os.killpg(self.proc.pid, signal.SIGTERM)
+                    except (ProcessLookupError, PermissionError, OSError):
+                        with contextlib.suppress(ProcessLookupError):
+                            self.proc.terminate()
+                else:
+                    with contextlib.suppress(ProcessLookupError):
+                        self.proc.terminate()
+                try:
+                    await asyncio.wait_for(self.proc.wait(), timeout=3.0)
+                except TimeoutError:
+                    if os.name == "posix" and self.proc.pid:
+                        try:
+                            os.killpg(self.proc.pid, signal.SIGKILL)
+                        except (ProcessLookupError, PermissionError, OSError):
+                            with contextlib.suppress(ProcessLookupError):
+                                self.proc.kill()
+                    else:
+                        with contextlib.suppress(ProcessLookupError):
+                            self.proc.kill()
+                    with contextlib.suppress(TimeoutError, Exception):
+                        await asyncio.wait_for(self.proc.wait(), timeout=3.0)
         if self._scratch_dir is not None:
             with contextlib.suppress(Exception):
                 self._scratch_dir.cleanup()
@@ -587,6 +622,11 @@ class KiroCliDriver:
             resume_session_id=resume_session_id,
         )
         env = self._build_env()
+        secret_values: list[str] = []
+        if env.get("KIRO_API_KEY"):
+            secret_values.append(env["KIRO_API_KEY"])
+        if env.get(self._secret_key_name):
+            secret_values.append(env[self._secret_key_name])
 
         scratch: tempfile.TemporaryDirectory[str] | None = None
         if workspace_path is not None:
@@ -607,6 +647,7 @@ class KiroCliDriver:
                 cwd=effective_cwd,
                 env=env,
                 limit=8 * 1024 * 1024,
+                start_new_session=(os.name == "posix"),
             )
         except Exception as exc:
             if scratch is not None:
@@ -617,6 +658,7 @@ class KiroCliDriver:
             proc,
             provisional_session_id=provisional_session_id,
             scratch_dir=scratch,
+            secret_values=secret_values,
         )
         timeout_s = float(facets.get("turn_timeout_seconds") or 300.0)
         trace_id = get_current_trace_id()
@@ -652,11 +694,7 @@ class KiroCliDriver:
                         active.stream.done.wait(),
                         timeout=active.turn_timeout_seconds,
                     )
-                    res = active.stream.build_result(
-                        run_id=active.run_id,
-                        turn_timeout_seconds=active.turn_timeout_seconds,
-                        trace_id=active.trace_id,
-                    )
+                    res = await self._finalize_active(active)
                     elapsed = time.monotonic() - active.stream.started_monotonic
                     span.set_attribute("status", res.state.value)
                     span.set_attribute("duration_seconds", round(elapsed, 2))

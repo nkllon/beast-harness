@@ -42,47 +42,63 @@ class SessionLedger:
         return conn
 
     def _init_schema(self) -> None:
-        with contextlib.closing(self._connect()) as conn, conn:
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS harness_sessions (
-                    session_id TEXT PRIMARY KEY,
-                    endpoint_id TEXT NOT NULL,
-                    driver_id TEXT NOT NULL,
-                    native_agent_id TEXT NOT NULL,
-                    latest_run_id TEXT NOT NULL,
-                    repo_url TEXT,
-                    commit_sha TEXT,
-                    base_sha TEXT,
-                    worktree_path TEXT,
-                    posture TEXT NOT NULL,
-                    independent_review INTEGER NOT NULL,
-                    facets_json TEXT NOT NULL,
-                    status TEXT NOT NULL,
-                    answer TEXT,
-                    structured_output_json TEXT,
-                    audit_events_json TEXT NOT NULL,
-                    audit_digest TEXT,
-                    error_detail TEXT,
-                    trace_id TEXT,
-                    driver_phase TEXT,
-                    driver_diagnostics_json TEXT,
-                    created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
+        conn = sqlite3.connect(str(self.db_path), timeout=15.0, isolation_level=None)
+        conn.row_factory = sqlite3.Row
+        with contextlib.closing(conn):
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS harness_sessions (
+                        session_id TEXT PRIMARY KEY,
+                        endpoint_id TEXT NOT NULL,
+                        driver_id TEXT NOT NULL,
+                        native_agent_id TEXT NOT NULL,
+                        latest_run_id TEXT NOT NULL,
+                        repo_url TEXT,
+                        commit_sha TEXT,
+                        base_sha TEXT,
+                        worktree_path TEXT,
+                        posture TEXT NOT NULL,
+                        independent_review INTEGER NOT NULL,
+                        facets_json TEXT NOT NULL,
+                        status TEXT NOT NULL,
+                        answer TEXT,
+                        structured_output_json TEXT,
+                        audit_events_json TEXT NOT NULL,
+                        audit_digest TEXT,
+                        error_detail TEXT,
+                        trace_id TEXT,
+                        driver_phase TEXT,
+                        driver_diagnostics_json TEXT,
+                        created_at TEXT NOT NULL,
+                        updated_at TEXT NOT NULL
+                    )
+                    """
                 )
-                """
-            )
-            existing_cols = {
-                str(row[1])
-                for row in conn.execute("PRAGMA table_info(harness_sessions)").fetchall()
-            }
-            for col_name, col_type in (
-                ("trace_id", "TEXT"),
-                ("driver_phase", "TEXT"),
-                ("driver_diagnostics_json", "TEXT"),
-            ):
-                if col_name not in existing_cols:
-                    conn.execute(f"ALTER TABLE harness_sessions ADD COLUMN {col_name} {col_type}")
+                existing_cols = {
+                    str(row[1])
+                    for row in conn.execute("PRAGMA table_info(harness_sessions)").fetchall()
+                }
+                for col_name, col_type in (
+                    ("trace_id", "TEXT"),
+                    ("driver_phase", "TEXT"),
+                    ("driver_diagnostics_json", "TEXT"),
+                ):
+                    if col_name not in existing_cols:
+                        try:
+                            conn.execute(
+                                f"ALTER TABLE harness_sessions ADD COLUMN {col_name} {col_type}"
+                            )
+                        except sqlite3.OperationalError as exc:
+                            if "duplicate column name" not in str(exc).lower():
+                                raise
+                conn.execute("COMMIT")
+            except BaseException:
+                with contextlib.suppress(sqlite3.Error):
+                    conn.execute("ROLLBACK")
+                raise
 
     def _row_to_record(self, row: sqlite3.Row) -> SessionRecord:
         structured_raw = row["structured_output_json"]

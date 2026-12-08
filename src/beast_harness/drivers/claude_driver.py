@@ -1366,11 +1366,18 @@ class ClaudeSdkDriver:
             },
         ) as span:
             try:
-                await asyncio.wait_for(_consume_stream(), timeout=timeout_s)
-            except TimeoutError:
-                if transport is not None and hasattr(transport, "close"):
+                stream_task = asyncio.create_task(_consume_stream())
+                done, _ = await asyncio.wait({stream_task}, timeout=timeout_s)
+                if not done:
+                    stream_task.cancel()
+                    if transport is not None and hasattr(transport, "close"):
+                        with contextlib.suppress(Exception):
+                            await asyncio.wait_for(transport.close(), timeout=5.0)
                     with contextlib.suppress(Exception):
-                        await transport.close()
+                        await asyncio.wait({stream_task}, timeout=3.0)
+                    raise TimeoutError
+                stream_task.result()
+            except TimeoutError:
                 elapsed = round(max(0.0, time.monotonic() - started), 2)
                 state = RunState.ERROR
                 final_phase = "timed_out"
@@ -1391,7 +1398,7 @@ class ClaudeSdkDriver:
             except asyncio.CancelledError:
                 if transport is not None and hasattr(transport, "close"):
                     with contextlib.suppress(Exception):
-                        await transport.close()
+                        await asyncio.wait_for(transport.close(), timeout=5.0)
                 if active_state is not None:
                     active_state.phase = "cancelled"
                 METRICS.observe_driver_turn(

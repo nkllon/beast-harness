@@ -551,10 +551,21 @@ class AntigravitySdkDriver:
                                 holder[0].real_conv_id = real_cid.strip()
                             return text, structured, native_id
 
-                    text, structured, native_id = await asyncio.wait_for(
-                        _execute_chat(),
-                        timeout=timeout_s,
-                    )
+                    chat_task = asyncio.create_task(_execute_chat())
+                    done, _ = await asyncio.wait({chat_task}, timeout=timeout_s)
+                    if not done:
+                        chat_task.cancel()
+                        if (
+                            holder
+                            and holder[0].response is not None
+                            and hasattr(holder[0].response, "cancel")
+                        ):
+                            with contextlib.suppress(Exception):
+                                await asyncio.wait_for(holder[0].response.cancel(), timeout=5.0)
+                        with contextlib.suppress(Exception):
+                            await asyncio.wait({chat_task}, timeout=3.0)
+                        raise TimeoutError
+                    text, structured, native_id = chat_task.result()
                     elapsed = time.monotonic() - started
                     if holder:
                         holder[0].phase = "completed"
@@ -581,13 +592,6 @@ class AntigravitySdkDriver:
                         driver_diagnostics=holder[0].build_diagnostics() if holder else {},
                     )
                 except TimeoutError:
-                    if (
-                        holder
-                        and holder[0].response is not None
-                        and hasattr(holder[0].response, "cancel")
-                    ):
-                        with contextlib.suppress(Exception):
-                            await holder[0].response.cancel()
                     elapsed = round(max(0.0, time.monotonic() - started), 2)
                     if holder:
                         holder[0].phase = "timed_out"
@@ -706,13 +710,13 @@ class AntigravitySdkDriver:
 
     async def _cancel_active(self, active: _ActiveAgyRun) -> None:
         active.cancelled = True
-        if active.response is not None and hasattr(active.response, "cancel"):
-            with contextlib.suppress(Exception):
-                await active.response.cancel()
         if not active.task.done():
             active.task.cancel()
+        if active.response is not None and hasattr(active.response, "cancel"):
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(active.response.cancel(), timeout=5.0)
         with contextlib.suppress(asyncio.CancelledError, Exception):
-            await active.task
+            await asyncio.wait({active.task}, timeout=5.0)
         active.closed = True
         self._active_runs.pop(active.provisional_id, None)
 

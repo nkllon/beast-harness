@@ -22,7 +22,13 @@ from beast_harness.secrets import (
     ensure_chained_secret_provider,
     scrub_driver_env,
 )
-from beast_harness.telemetry import METRICS, get_current_trace_id, start_span
+from beast_harness.telemetry import (
+    METRICS,
+    get_current_trace_id,
+    redact_secrets,
+    sanitize_repo_url,
+    start_span,
+)
 from beast_harness.types import (
     RefVerificationError,
     SecretProvider,
@@ -124,7 +130,13 @@ def _validate_safe_repo_url(repo_url: str) -> str:
         parsed = urlsplit(cleaned)
         if parsed.username or parsed.password:
             raise RefVerificationError("Embedded userinfo credentials in repo_url are prohibited.")
+        if parsed.scheme.lower() in {"http", "https"} and (parsed.query or parsed.fragment):
+            raise RefVerificationError("Query strings and fragments in repo_url are prohibited.")
     return cleaned
+
+
+def _display_url(url: str) -> str:
+    return sanitize_repo_url(url)
 
 
 def _sanitize_git_stderr(raw: str | bytes | None, secret_values: Sequence[str] = ()) -> str:
@@ -134,10 +146,7 @@ def _sanitize_git_stderr(raw: str | bytes | None, secret_values: Sequence[str] =
     cleaned = text.strip()
     if not cleaned:
         return ""
-    for secret in sorted((s for s in secret_values if s), key=len, reverse=True):
-        cleaned = cleaned.replace(secret, "[REDACTED]")
-    cleaned = _AUTH_HEADER_RE.sub(r"\1[REDACTED]", cleaned)
-    cleaned = _URL_USERINFO_RE.sub(r"\1[REDACTED]@", cleaned)
+    cleaned = redact_secrets(cleaned, secret_values)
     if len(cleaned) > _MAX_STDERR_CHARS:
         cleaned = f"...{cleaned[-_MAX_STDERR_CHARS:]}"
     return cleaned
@@ -246,6 +255,31 @@ class PublishedRefVerifier:
                 with contextlib.suppress(OSError):
                     lock_path.unlink()
 
+    def _has_registered_worktree_dirs_locked(self, cache_dir: Path) -> bool:
+        """Inspect `<cache_dir>/worktrees/*` directly without relying on `git`."""
+        wt_admin_dir = cache_dir / "worktrees"
+        if not wt_admin_dir.exists() or not wt_admin_dir.is_dir():
+            return False
+        try:
+            entries = list(wt_admin_dir.iterdir())
+        except OSError:
+            return True
+        for entry in entries:
+            gitdir_file = entry / "gitdir"
+            if not gitdir_file.is_file():
+                # Fail closed if registration metadata is unreadable or malformed.
+                return True
+            try:
+                raw_gitdir = gitdir_file.read_text(encoding="utf-8", errors="replace").strip()
+            except OSError:
+                return True
+            if not raw_gitdir:
+                return True
+            target_dir = Path(raw_gitdir).parent
+            if target_dir.exists():
+                return True
+        return False
+
     def _ensure_bare_cache_locked(self, cache_dir: Path, env: dict[str, str]) -> None:
         if (
             cache_dir.exists()
@@ -254,6 +288,12 @@ class PublishedRefVerifier:
         ):
             return
         if cache_dir.exists():
+            if self._has_registered_worktree_dirs_locked(cache_dir):
+                raise RefVerificationError(
+                    "Bare cache is corrupt while live linked worktrees still depend on it.",
+                    trace_id=get_current_trace_id(),
+                    error_reason="corrupt_cache_with_live_worktrees",
+                )
             shutil.rmtree(cache_dir, ignore_errors=True)
         subprocess.run(
             ["git", "init", "--bare", "--", str(cache_dir)],
@@ -271,16 +311,25 @@ class PublishedRefVerifier:
         return cache_dir
 
     def _has_live_worktrees_locked(self, cache_dir: Path, env: dict[str, str]) -> bool:
-        proc = subprocess.run(
-            ["git", "--git-dir", str(cache_dir), "worktree", "list", "--porcelain"],
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=10.0,
-            env=env,
-        )
+        if self._has_registered_worktree_dirs_locked(cache_dir):
+            return True
+        try:
+            proc = subprocess.run(
+                ["git", "--git-dir", str(cache_dir), "worktree", "list", "--porcelain"],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=10.0,
+                env=env,
+            )
+        except (subprocess.TimeoutExpired, OSError):
+            return True
         if proc.returncode != 0:
-            return False
+            wt_admin_dir = cache_dir / "worktrees"
+            try:
+                return wt_admin_dir.exists() and any(wt_admin_dir.iterdir())
+            except OSError:
+                return True
         resolved_cache = cache_dir.resolve()
         for line in proc.stdout.splitlines():
             if line.startswith("worktree "):
@@ -293,18 +342,23 @@ class PublishedRefVerifier:
         return False
 
     def _attempt_cache_recovery_locked(self, cache_dir: Path, env: dict[str, str]) -> bool:
-        """Clean stale locks and rebuild a corrupt bare cache if no live worktrees depend on it."""
+        """Clean stale locks and rebuild a corrupt bare cache if no live worktrees depend on it.
+
+        Returns True if the bare cache was actually deleted and rebuilt, False if only
+        non-destructive cleanup (stale lock removal / worktree prune) was performed.
+        """
         self._clean_stale_locks(cache_dir)
-        subprocess.run(
-            ["git", "--git-dir", str(cache_dir), "worktree", "prune"],
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=15.0,
-            env=env,
-        )
+        with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+            subprocess.run(
+                ["git", "--git-dir", str(cache_dir), "worktree", "prune"],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=15.0,
+                env=env,
+            )
         if self._has_live_worktrees_locked(cache_dir, env):
-            return True
+            return False
         shutil.rmtree(cache_dir, ignore_errors=True)
         self._ensure_bare_cache_locked(cache_dir, env)
         return True
@@ -337,7 +391,7 @@ class PublishedRefVerifier:
                 stderr = _sanitize_git_stderr(exc.stderr, secret_values)
                 span.set_error("RefVerificationError", "timeout")
                 raise RefVerificationError(
-                    f"Timed out querying remote refs for {cleaned_url!r}"
+                    f"Timed out querying remote refs for {_display_url(cleaned_url)!r}"
                     + (f" | stderr: {stderr}" if stderr else ""),
                     trace_id=get_current_trace_id(),
                     error_reason="timeout",
@@ -348,7 +402,7 @@ class PublishedRefVerifier:
                 span.set_attribute("exit_code", exc.returncode)
                 span.set_error("RefVerificationError", reason)
                 raise RefVerificationError(
-                    f"Failed to query remote refs for {cleaned_url!r} "
+                    f"Failed to query remote refs for {_display_url(cleaned_url)!r} "
                     f"(exit {exc.returncode}, reason={reason})"
                     + (f" | stderr: {stderr}" if stderr else ""),
                     trace_id=get_current_trace_id(),
@@ -357,7 +411,7 @@ class PublishedRefVerifier:
             except OSError as exc:
                 span.set_error("RefVerificationError", "os_error")
                 raise RefVerificationError(
-                    f"Failed to query remote refs for {cleaned_url!r}: {exc}",
+                    f"Failed to query remote refs for {_display_url(cleaned_url)!r}: {exc}",
                     trace_id=get_current_trace_id(),
                     error_reason="os_error",
                 ) from None
@@ -381,7 +435,7 @@ class PublishedRefVerifier:
         env: dict[str, str],
         secret_values: Sequence[str],
         timeout: float = 120.0,
-    ) -> None:
+    ) -> bool:
         started = time.monotonic()
         with start_span(
             "git_fetch",
@@ -395,7 +449,7 @@ class PublishedRefVerifier:
                     reason="ok",
                     duration_seconds=time.monotonic() - started,
                 )
-                return
+                return False
 
             self._clean_stale_locks(cache_dir)
             cmd = [
@@ -411,6 +465,7 @@ class PublishedRefVerifier:
                 sha,
             ]
             recovered = False
+            rebuilt = False
             for attempt in range(2):
                 try:
                     proc = subprocess.run(
@@ -458,12 +513,12 @@ class PublishedRefVerifier:
                         reason="ok",
                         duration_seconds=time.monotonic() - started,
                     )
-                    return
+                    return rebuilt
 
                 stderr = _sanitize_git_stderr(proc.stderr, secret_values)
                 reason = _classify_git_error(stderr)
                 if attempt == 0 and _is_recoverable_cache_error(stderr):
-                    self._attempt_cache_recovery_locked(cache_dir, env)
+                    rebuilt = self._attempt_cache_recovery_locked(cache_dir, env)
                     recovered = True
                     continue
 
@@ -475,12 +530,14 @@ class PublishedRefVerifier:
                     duration_seconds=time.monotonic() - started,
                 )
                 raise RefVerificationError(
-                    f"Failed to fetch published commit {sha} from {cleaned_url!r} "
+                    f"Failed to fetch published commit {sha} from {_display_url(cleaned_url)!r} "
                     f"(exit {proc.returncode}, reason={reason})"
                     + (f" | stderr: {stderr}" if stderr else ""),
                     trace_id=get_current_trace_id(),
                     error_reason=reason,
                 )
+
+        return rebuilt
 
     def _resolve_remote_sha(
         self,
@@ -525,7 +582,7 @@ class PublishedRefVerifier:
             return target_sha
 
         raise RefVerificationError(
-            f"Reference {cleaned_ref!r} was not found on remote {cleaned_url!r}.",
+            f"Reference {cleaned_ref!r} was not found on remote {_display_url(cleaned_url)!r}.",
             trace_id=get_current_trace_id(),
             error_reason="ref_not_found",
         )
@@ -609,15 +666,28 @@ class PublishedRefVerifier:
         ) as span:
             with _cache_flock(cache_dir):
                 self._ensure_bare_cache_locked(cache_dir, env)
+                for _pass in range(2):
+                    rebuilt_any = False
+                    for sha in shas_to_fetch:
+                        if self._fetch_sha_locked(
+                            cache_dir,
+                            cleaned_url,
+                            sha,
+                            env=env,
+                            secret_values=secret_values,
+                            timeout=120.0,
+                        ):
+                            rebuilt_any = True
+                    if not rebuilt_any:
+                        break
                 for sha in shas_to_fetch:
-                    self._fetch_sha_locked(
-                        cache_dir,
-                        cleaned_url,
-                        sha,
-                        env=env,
-                        secret_values=secret_values,
-                        timeout=120.0,
-                    )
+                    if not self._has_commit(cache_dir, sha, env):
+                        raise RefVerificationError(
+                            f"Required commit {sha} missing from bare cache after fetch "
+                            f"for {_display_url(cleaned_url)!r}.",
+                            trace_id=get_current_trace_id(),
+                            error_reason="missing_object_after_fetch",
+                        )
 
                 wt_cmd = [
                     "git",
