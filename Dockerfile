@@ -68,12 +68,17 @@ RUN groupadd -g 10000 beast \
         /var/lib/beast-harness/worktrees \
     && chown -R 10000:10000 /var/lib/beast-harness
 
+ARG BEAST_HARNESS_OTLP_ENDPOINT=""
+ARG BEAST_HARNESS_OTLP_SERVICE_NAME="beast-harness-mcp"
+
 ENV HOME=/var/lib/beast-harness/home \
     XDG_DATA_HOME=/var/lib/beast-harness/home/.local/share \
     XDG_CONFIG_HOME=/var/lib/beast-harness/home/.config \
     XDG_CACHE_HOME=/var/lib/beast-harness/home/.cache \
     BEAST_HARNESS_DB=/var/lib/beast-harness/sessions.db \
     BEAST_HARNESS_WORKTREE_ROOT=/var/lib/beast-harness/worktrees \
+    BEAST_HARNESS_OTLP_ENDPOINT="${BEAST_HARNESS_OTLP_ENDPOINT}" \
+    BEAST_HARNESS_OTLP_SERVICE_NAME="${BEAST_HARNESS_OTLP_SERVICE_NAME}" \
     PATH="/app/.venv/bin:/usr/local/bin:/usr/bin:/bin"
 
 USER 10000:10000

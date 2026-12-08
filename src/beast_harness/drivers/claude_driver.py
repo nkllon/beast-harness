@@ -24,6 +24,7 @@ from beast_harness.secrets import (
     ensure_chained_secret_provider,
     scrub_driver_env,
 )
+from beast_harness.telemetry import METRICS, get_current_trace_id, start_span
 from beast_harness.types import (
     BH_NS,
     DriverRunResult,
@@ -790,6 +791,7 @@ class ClaudeManagedDriver:
 
 
 _DEFAULT_CLAUDE_SDK_MODEL = "claude-sonnet-4-6"
+_DEFAULT_CLAUDE_TURN_TIMEOUT_SECONDS = 300.0
 _MAX_STDERR_LINES = 40
 _MAX_STDERR_LINE_CHARS = 512
 _MAX_STDERR_CHARS = 4000
@@ -802,6 +804,22 @@ _SECRET_ENV_KEY_MARKERS = (
     "AUTH",
     "CREDENTIAL",
 )
+
+
+def _classify_claude_stderr_retry(line: str) -> tuple[str, int | None] | None:
+    lowered = line.lower()
+    if (
+        "429" in lowered
+        or "rate_limit" in lowered
+        or "rate limit" in lowered
+        or "too many requests" in lowered
+    ):
+        return ("rate_limit_429", 429)
+    if "529" in lowered or "overloaded" in lowered:
+        return ("overloaded_529", 529)
+    if "output token limit" in lowered:
+        return ("output_token_limit", None)
+    return None
 
 
 def _escape_ttl_string(value: str) -> str:
@@ -878,6 +896,35 @@ class _ActiveClaudeRun:
     task: asyncio.Task[DriverRunResult]
     done: asyncio.Event = field(default_factory=asyncio.Event)
     result: DriverRunResult | None = None
+    started_monotonic: float = field(default_factory=time.monotonic)
+    last_event_monotonic: float = field(default_factory=time.monotonic)
+    phase: str = "starting"
+    model: str = _DEFAULT_CLAUDE_SDK_MODEL
+    prompt_bytes: int = 0
+    turn_timeout_seconds: float = _DEFAULT_CLAUDE_TURN_TIMEOUT_SECONDS
+    stderr_lines: list[str] = field(default_factory=list)
+    audit_events: list[dict[str, Any]] = field(default_factory=list)
+    retry_count: int = 0
+    last_retry_reason: str | None = None
+    last_http_status: int | None = None
+    trace_id: str | None = None
+    transport: Any = None
+
+    def build_diagnostics(self) -> dict[str, Any]:
+        now = time.monotonic()
+        return {
+            "phase": self.phase,
+            "elapsed_seconds": round(max(0.0, now - self.started_monotonic), 2),
+            "last_activity_seconds_ago": round(max(0.0, now - self.last_event_monotonic), 2),
+            "prompt_bytes": self.prompt_bytes,
+            "turn_timeout_seconds": self.turn_timeout_seconds,
+            "model": self.model,
+            "retry_count": self.retry_count,
+            "last_retry_reason": self.last_retry_reason,
+            "last_http_status": self.last_http_status,
+            "tool_call_count": len(self.audit_events),
+            "stderr_tail": [line[:256] for line in self.stderr_lines[-10:]],
+        }
 
 
 class ClaudeSdkDriver:
@@ -934,6 +981,7 @@ class ClaudeSdkDriver:
         budget_schema = json.dumps({"type": "number", "minimum": 0.01})
         turns_schema = json.dumps({"type": "integer", "minimum": 1, "maximum": 100})
         bool_schema = json.dumps({"type": "boolean"})
+        timeout_schema = json.dumps({"type": "number", "minimum": 1.0, "maximum": 3600.0})
         ttl = f"""\
 @prefix bh: <{BH_NS}> .
 @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
@@ -998,6 +1046,12 @@ class ClaudeSdkDriver:
         bh:forCapability bh:FollowUpRunQueue ;
         bh:facetKey "background" ;
         bh:inputJsonSchema '{bool_schema}'
+    ] ;
+    bh:supportsFacet [
+        a bh:CapabilityFacetContract ;
+        bh:forCapability bh:RepoFreePrompt ;
+        bh:facetKey "turn_timeout_seconds" ;
+        bh:inputJsonSchema '{timeout_schema}'
     ] .
 """
         return [ttl]
@@ -1011,6 +1065,7 @@ class ClaudeSdkDriver:
         resume_session_id: str | None = None,
         api_key: str | None = None,
         stderr_lines: list[str] | None = None,
+        on_stderr_line: Any | None = None,
     ) -> Any:
         try:
             import claude_agent_sdk as cas
@@ -1119,6 +1174,8 @@ class ClaudeSdkDriver:
                 stderr_lines.append(redacted)
                 if len(stderr_lines) > _MAX_STDERR_LINES:
                     del stderr_lines[: len(stderr_lines) - _MAX_STDERR_LINES]
+                if on_stderr_line is not None:
+                    on_stderr_line(redacted)
 
             opts_kwargs["stderr"] = _on_stderr
         if facets.get("thinking_effort"):
@@ -1142,6 +1199,8 @@ class ClaudeSdkDriver:
         facets: dict[str, Any],
         prompt: str,
         resume_session_id: str | None = None,
+        stderr_lines: list[str] | None = None,
+        on_stderr_line: Any | None = None,
     ) -> tuple[Any, dict[str, Any], str, list[str], tuple[str, ...]]:
         try:
             import claude_agent_sdk as cas
@@ -1158,14 +1217,15 @@ class ClaudeSdkDriver:
                 "(CLI login fallback is disabled by default)."
             )
 
-        stderr_lines: list[str] = []
+        effective_stderr = stderr_lines if stderr_lines is not None else []
         opts = self.build_agent_options(
             workspace_path=workspace_path,
             posture=posture,
             facets=facets,
             resume_session_id=resume_session_id,
             api_key=api_key,
-            stderr_lines=stderr_lines,
+            stderr_lines=effective_stderr,
+            on_stderr_line=on_stderr_line,
         )
         secret_values = _collect_secret_values(
             api_key,
@@ -1190,7 +1250,7 @@ class ClaudeSdkDriver:
             raise HarnessError("claude-agent-sdk does not support isolated transport.")
 
         provisional_session_id = resume_session_id or f"claude-{uuid.uuid4().hex[:12]}"
-        return cas, query_kwargs, provisional_session_id, stderr_lines, secret_values
+        return cas, query_kwargs, provisional_session_id, effective_stderr, secret_values
 
     async def _execute_query(
         self,
@@ -1202,7 +1262,18 @@ class ClaudeSdkDriver:
         resume_session_id: str | None = None,
         prepared: tuple[Any, dict[str, Any], str, list[str], tuple[str, ...]] | None = None,
         run_id: str | None = None,
+        active_state: _ActiveClaudeRun | None = None,
     ) -> DriverRunResult:
+        started = active_state.started_monotonic if active_state is not None else time.monotonic()
+        timeout_s = float(
+            facets.get("turn_timeout_seconds") or _DEFAULT_CLAUDE_TURN_TIMEOUT_SECONDS
+        )
+        model_name = str(facets.get("model") or "").strip() or self._default_model
+        prompt_bytes = len(prompt.encode("utf-8"))
+        trace_id = (
+            active_state.trace_id if active_state is not None else None
+        ) or get_current_trace_id()
+
         if prepared is None:
             cas, query_kwargs, resolved_session_id, stderr_lines, secret_values = (
                 self._prepare_query(
@@ -1211,25 +1282,48 @@ class ClaudeSdkDriver:
                     facets=facets,
                     prompt=prompt,
                     resume_session_id=resume_session_id,
+                    stderr_lines=active_state.stderr_lines if active_state is not None else None,
                 )
             )
         else:
             cas, query_kwargs, resolved_session_id, stderr_lines, secret_values = prepared
 
+        transport = query_kwargs.get("transport")
+        if active_state is not None:
+            active_state.transport = transport
+            active_state.phase = "awaiting_model"
+            active_state.last_event_monotonic = time.monotonic()
+
         text_parts: list[str] = []
-        audit_events: list[dict[str, Any]] = []
+        audit_events: list[dict[str, Any]] = (
+            active_state.audit_events if active_state is not None else []
+        )
         structured_output: dict[str, Any] | None = None
         final_result_text: str | None = None
         error_detail: str | None = None
         state = RunState.FINISHED
+        final_phase = "completed"
 
-        try:
+        async def _consume_stream() -> None:
+            nonlocal \
+                resolved_session_id, \
+                structured_output, \
+                final_result_text, \
+                error_detail, \
+                state, \
+                final_phase
             async for msg in cas.query(**query_kwargs):
+                if active_state is not None:
+                    active_state.last_event_monotonic = time.monotonic()
                 if isinstance(msg, cas.AssistantMessage):
+                    if active_state is not None:
+                        active_state.phase = "streaming"
                     for block in msg.content:
                         if isinstance(block, cas.TextBlock) and block.text:
                             text_parts.append(block.text)
                         elif isinstance(block, cas.ToolUseBlock):
+                            if active_state is not None:
+                                active_state.phase = "tool_use"
                             audit_events.append(
                                 {
                                     "type": "tool_use",
@@ -1246,6 +1340,7 @@ class ClaudeSdkDriver:
                         structured_output = msg.structured_output
                     if msg.is_error:
                         state = RunState.ERROR
+                        final_phase = "error"
                         errs = getattr(msg, "errors", None)
                         raw_error_detail = (
                             "; ".join(str(e) for e in errs)
@@ -1257,11 +1352,88 @@ class ClaudeSdkDriver:
                             stderr_lines,
                             secret_values,
                         )
-        except Exception as exc:
-            detail = _format_redacted_error(str(exc), stderr_lines, secret_values)
-            if isinstance(exc, HarnessError):
-                raise HarnessError(detail) from None
-            raise HarnessError(f"ClaudeSdkDriver query failed: {detail}") from None
+
+        with start_span(
+            "driver_turn",
+            trace_id=trace_id,
+            attributes={
+                "endpoint_id": "claude-sdk",
+                "driver_id": "claude-sdk",
+                "model": model_name,
+                "prompt_bytes": prompt_bytes,
+                "estimated_tokens": max(1, prompt_bytes // 4),
+                "turn_timeout_seconds": timeout_s,
+            },
+        ) as span:
+            try:
+                await asyncio.wait_for(_consume_stream(), timeout=timeout_s)
+            except TimeoutError:
+                if transport is not None and hasattr(transport, "close"):
+                    with contextlib.suppress(Exception):
+                        await transport.close()
+                elapsed = round(max(0.0, time.monotonic() - started), 2)
+                state = RunState.ERROR
+                final_phase = "timed_out"
+                if active_state is not None:
+                    active_state.phase = "timed_out"
+                    active_state.retry_count += 1
+                    active_state.last_retry_reason = "timeout"
+                METRICS.inc_driver_retry(endpoint="claude-sdk", reason="timeout")
+                span.add_event(
+                    "driver_timeout", {"duration_seconds": elapsed, "retry_reason": "timeout"}
+                )
+                span.set_error("TimeoutError", "timeout")
+                error_detail = _format_redacted_error(
+                    f"ClaudeSdkDriver turn timed out after {timeout_s:.1f}s (elapsed={elapsed}s)",
+                    stderr_lines,
+                    secret_values,
+                )
+            except asyncio.CancelledError:
+                if transport is not None and hasattr(transport, "close"):
+                    with contextlib.suppress(Exception):
+                        await transport.close()
+                if active_state is not None:
+                    active_state.phase = "cancelled"
+                METRICS.observe_driver_turn(
+                    endpoint="claude-sdk",
+                    status=RunState.CANCELLED.value,
+                    duration_seconds=time.monotonic() - started,
+                )
+                span.set_attribute("status", RunState.CANCELLED.value)
+                raise
+            except Exception as exc:
+                if active_state is not None:
+                    active_state.phase = "error"
+                elapsed = time.monotonic() - started
+                METRICS.observe_driver_turn(
+                    endpoint="claude-sdk",
+                    status=RunState.ERROR.value,
+                    duration_seconds=elapsed,
+                )
+                span.set_error(type(exc).__name__, "driver_error")
+                detail = _format_redacted_error(str(exc), stderr_lines, secret_values)
+                if isinstance(exc, HarnessError):
+                    raise HarnessError(detail, trace_id=trace_id) from None
+                raise HarnessError(
+                    f"ClaudeSdkDriver query failed: {detail}", trace_id=trace_id
+                ) from None
+
+            elapsed = time.monotonic() - started
+            if active_state is not None:
+                active_state.phase = final_phase
+            span.set_attribute("status", state.value)
+            span.set_attribute("phase", final_phase)
+            span.set_attribute("duration_seconds", round(elapsed, 2))
+            span.set_attribute("tool_call_count", len(audit_events))
+            if active_state is not None:
+                span.set_attribute("retry_count", active_state.retry_count)
+                if active_state.last_http_status is not None:
+                    span.set_attribute("http_status", active_state.last_http_status)
+            METRICS.observe_driver_turn(
+                endpoint="claude-sdk",
+                status=state.value,
+                duration_seconds=elapsed,
+            )
 
         answer = final_result_text or ("\n".join(text_parts).strip() if text_parts else None)
         if answer is not None:
@@ -1282,6 +1454,19 @@ class ClaudeSdkDriver:
         if structured_output is not None:
             structured_output = _redact_json_value(structured_output, secret_values)
 
+        diag = (
+            active_state.build_diagnostics()
+            if active_state is not None
+            else {
+                "phase": final_phase,
+                "elapsed_seconds": round(max(0.0, time.monotonic() - started), 2),
+                "prompt_bytes": prompt_bytes,
+                "turn_timeout_seconds": timeout_s,
+                "model": model_name,
+                "tool_call_count": len(audit_events),
+                "stderr_tail": [line[:256] for line in stderr_lines[-10:]],
+            }
+        )
         effective_run_id = run_id or f"{resolved_session_id}-run-{uuid.uuid4().hex[:6]}"
         result = DriverRunResult(
             native_agent_id=resolved_session_id,
@@ -1289,8 +1474,11 @@ class ClaudeSdkDriver:
             state=state,
             answer=answer,
             structured_output=structured_output,
-            audit_events=audit_events,
+            audit_events=list(audit_events),
             error_detail=error_detail,
+            trace_id=trace_id,
+            driver_phase=final_phase,
+            driver_diagnostics=diag,
         )
         self._runs[effective_run_id] = result
         return result
@@ -1304,12 +1492,37 @@ class ClaudeSdkDriver:
         prompt: str,
         resume_session_id: str | None = None,
     ) -> DriverRunResult:
+        shared_stderr: list[str] = []
+        active_holder: list[_ActiveClaudeRun] = []
+        trace_id = get_current_trace_id()
+        timeout_s = float(
+            facets.get("turn_timeout_seconds") or _DEFAULT_CLAUDE_TURN_TIMEOUT_SECONDS
+        )
+        model_name = str(facets.get("model") or "").strip() or self._default_model
+        prompt_bytes = len(prompt.encode("utf-8"))
+
+        def _on_stderr_event(redacted_line: str) -> None:
+            classified = _classify_claude_stderr_retry(redacted_line)
+            if classified is None:
+                return
+            reason, http_status = classified
+            METRICS.inc_driver_retry(endpoint="claude-sdk", reason=reason)
+            if active_holder:
+                st = active_holder[0]
+                st.retry_count += 1
+                st.last_retry_reason = reason
+                st.last_http_status = http_status
+                st.phase = f"retrying_{http_status}" if http_status else reason
+                st.last_event_monotonic = time.monotonic()
+
         prepared = self._prepare_query(
             workspace_path=workspace_path,
             posture=posture,
             facets=facets,
             prompt=prompt,
             resume_session_id=resume_session_id,
+            stderr_lines=shared_stderr,
+            on_stderr_line=_on_stderr_event,
         )
         _, _, provisional_session_id, _, secret_values = prepared
         run_id = f"{provisional_session_id}-run-{uuid.uuid4().hex[:6]}"
@@ -1327,7 +1540,6 @@ class ClaudeSdkDriver:
             )
 
         done = asyncio.Event()
-        active_holder: list[_ActiveClaudeRun] = []
 
         async def _runner() -> DriverRunResult:
             res: DriverRunResult | None = None
@@ -1340,22 +1552,33 @@ class ClaudeSdkDriver:
                     resume_session_id=resume_session_id,
                     prepared=prepared,
                     run_id=run_id,
+                    active_state=active_holder[0] if active_holder else None,
                 )
                 return res
             except asyncio.CancelledError:
+                diag = active_holder[0].build_diagnostics() if active_holder else {}
                 res = DriverRunResult(
                     native_agent_id=provisional_session_id,
                     run_id=run_id,
                     state=RunState.CANCELLED,
+                    audit_events=list(active_holder[0].audit_events) if active_holder else [],
+                    trace_id=trace_id,
+                    driver_phase="cancelled",
+                    driver_diagnostics=diag,
                 )
                 self._runs[run_id] = res
                 return res
             except Exception as exc:
+                diag = active_holder[0].build_diagnostics() if active_holder else {}
                 res = DriverRunResult(
                     native_agent_id=provisional_session_id,
                     run_id=run_id,
                     state=RunState.ERROR,
+                    audit_events=list(active_holder[0].audit_events) if active_holder else [],
                     error_detail=_redact_secret_values(str(exc), secret_values),
+                    trace_id=trace_id,
+                    driver_phase="error",
+                    driver_diagnostics=diag,
                 )
                 self._runs[run_id] = res
                 return res
@@ -1370,6 +1593,11 @@ class ClaudeSdkDriver:
             provisional_session_id=provisional_session_id,
             task=task,
             done=done,
+            model=model_name,
+            prompt_bytes=prompt_bytes,
+            turn_timeout_seconds=timeout_s,
+            stderr_lines=shared_stderr,
+            trace_id=trace_id,
         )
         active_holder.append(active)
         self._active_runs[run_id] = active
@@ -1377,6 +1605,9 @@ class ClaudeSdkDriver:
             native_agent_id=provisional_session_id,
             run_id=run_id,
             state=RunState.RUNNING,
+            trace_id=trace_id,
+            driver_phase=active.phase,
+            driver_diagnostics=active.build_diagnostics(),
         )
 
     async def start_run(
@@ -1436,9 +1667,26 @@ class ClaudeSdkDriver:
                     native_agent_id=session.native_agent_id,
                     run_id=session.latest_run_id,
                     state=RunState.RUNNING,
+                    audit_events=list(active.audit_events),
+                    trace_id=active.trace_id or session.trace_id,
+                    driver_phase=active.phase,
+                    driver_diagnostics=active.build_diagnostics(),
                 )
         if session.latest_run_id in self._runs:
             return self._runs[session.latest_run_id]
+        if not session.status.is_terminal:
+            return DriverRunResult(
+                native_agent_id=session.native_agent_id,
+                run_id=session.latest_run_id,
+                state=RunState.ERROR,
+                error_detail=(
+                    "Local claude-sdk process was lost "
+                    "(daemon restarted while run was in progress)."
+                ),
+                trace_id=session.trace_id,
+                driver_phase="orphaned",
+                driver_diagnostics={"phase": "orphaned"},
+            )
         return DriverRunResult(
             native_agent_id=session.native_agent_id,
             run_id=session.latest_run_id,
@@ -1446,6 +1694,9 @@ class ClaudeSdkDriver:
             answer=session.answer,
             structured_output=session.structured_output,
             error_detail=session.error_detail,
+            trace_id=session.trace_id,
+            driver_phase=session.driver_phase,
+            driver_diagnostics=dict(session.driver_diagnostics),
         )
 
     async def wait_run(

@@ -16,6 +16,17 @@ BH_NS = "https://nkllon.com/ontology/beast-harness#"
 class HarnessError(RuntimeError):
     """Base fail-closed error for beast-harness."""
 
+    def __init__(
+        self,
+        message: str,
+        *,
+        trace_id: str | None = None,
+        error_reason: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.trace_id = trace_id
+        self.error_reason = error_reason
+
 
 class CapabilityValidationError(HarnessError):
     """Raised when an announced Turtle capability graph or facet input fails SHACL/schema checks."""
@@ -235,6 +246,9 @@ class SessionRecord(BaseModel):
     audit_events: list[dict[str, Any]] = Field(default_factory=list)
     audit_digest: str | None = None
     error_detail: str | None = None
+    trace_id: str | None = None
+    driver_phase: str | None = None
+    driver_diagnostics: dict[str, Any] = Field(default_factory=dict)
     created_at: datetime
     updated_at: datetime
 
@@ -247,6 +261,9 @@ class DriverRunResult(BaseModel):
     structured_output: dict[str, Any] | None = None
     audit_events: list[dict[str, Any]] = Field(default_factory=list)
     error_detail: str | None = None
+    trace_id: str | None = None
+    driver_phase: str | None = None
+    driver_diagnostics: dict[str, Any] = Field(default_factory=dict)
 
 
 @runtime_checkable

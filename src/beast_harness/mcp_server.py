@@ -19,6 +19,11 @@ from mcp.server.transport_security import TransportSecuritySettings
 
 from beast_harness.secrets import OnePasswordSecretProvider
 from beast_harness.substrate import HarnessSubstrate, create_default_substrate
+from beast_harness.telemetry import (
+    bind_trace_context,
+    get_current_trace_id,
+    render_prometheus_metrics,
+)
 from beast_harness.types import (
     SCHEMA_VERSION,
     CostTier,
@@ -30,22 +35,30 @@ from beast_harness.types import (
 )
 
 
-def _ok(payload: dict[str, Any]) -> str:
+def _ok(payload: dict[str, Any], *, trace_id: str | None = None) -> str:
+    resolved_trace = trace_id or get_current_trace_id()
+    body: dict[str, Any] = {"ok": True, "schema_version": SCHEMA_VERSION, **payload}
+    if resolved_trace:
+        body["trace_id"] = resolved_trace
     return json.dumps(
-        {"ok": True, "schema_version": SCHEMA_VERSION, **payload},
+        body,
         sort_keys=True,
         default=str,
     )
 
 
-def _err(exc: Exception) -> str:
+def _err(exc: Exception, *, trace_id: str | None = None) -> str:
+    resolved_trace = getattr(exc, "trace_id", None) or trace_id or get_current_trace_id()
+    body: dict[str, Any] = {
+        "ok": False,
+        "schema_version": SCHEMA_VERSION,
+        "error_type": type(exc).__name__,
+        "message": str(exc),
+    }
+    if resolved_trace:
+        body["trace_id"] = resolved_trace
     return json.dumps(
-        {
-            "ok": False,
-            "schema_version": SCHEMA_VERSION,
-            "error_type": type(exc).__name__,
-            "message": str(exc),
-        },
+        body,
         sort_keys=True,
     )
 
@@ -113,33 +126,39 @@ def build_mcp_server(substrate: HarnessSubstrate | None = None):
         Returns immediately with status='running' by default (pass facets={'background': False}
         to block for completion); poll with harness_status or await completion with harness_wait.
         """
-        try:
-            resolved_posture = ExecutionPosture.from_shorthand(posture)
-            selection = DiscoveryQuery(
-                required_capabilities=tuple(required_capabilities or ()),
-                preferred_capabilities=tuple(preferred_capabilities or ()),
-                exclude_model_families=tuple(exclude_model_families or ()),
-                required_posture=resolved_posture,
-                ranking_profile=RankingProfile.from_shorthand(ranking_profile),
-                max_cost_tier=CostTier.from_shorthand(max_cost_tier) if max_cost_tier else None,
-                max_latency_class=(
-                    LatencyClass.from_shorthand(max_latency_class) if max_latency_class else None
-                ),
-            )
-            session = await active_substrate.start(
-                prompt=prompt,
-                repo_url=repo_url,
-                ref=ref,
-                base_ref=base_ref,
-                target_endpoint_id=target_endpoint_id,
-                selection=selection,
-                posture=resolved_posture,
-                facets=facets,
-                independent_review=independent_review,
-            )
-            return _ok({"session": session.model_dump(mode="json")})
-        except Exception as exc:
-            return _err(exc)
+        with bind_trace_context() as trace_id:
+            try:
+                resolved_posture = ExecutionPosture.from_shorthand(posture)
+                selection = DiscoveryQuery(
+                    required_capabilities=tuple(required_capabilities or ()),
+                    preferred_capabilities=tuple(preferred_capabilities or ()),
+                    exclude_model_families=tuple(exclude_model_families or ()),
+                    required_posture=resolved_posture,
+                    ranking_profile=RankingProfile.from_shorthand(ranking_profile),
+                    max_cost_tier=CostTier.from_shorthand(max_cost_tier) if max_cost_tier else None,
+                    max_latency_class=(
+                        LatencyClass.from_shorthand(max_latency_class)
+                        if max_latency_class
+                        else None
+                    ),
+                )
+                session = await active_substrate.start(
+                    prompt=prompt,
+                    repo_url=repo_url,
+                    ref=ref,
+                    base_ref=base_ref,
+                    target_endpoint_id=target_endpoint_id,
+                    selection=selection,
+                    posture=resolved_posture,
+                    facets=facets,
+                    independent_review=independent_review,
+                )
+                return _ok(
+                    {"session": session.model_dump(mode="json")},
+                    trace_id=session.trace_id or trace_id,
+                )
+            except Exception as exc:
+                return _err(exc, trace_id=trace_id)
 
     @mcp.tool()
     async def harness_send(
@@ -148,54 +167,74 @@ def build_mcp_server(substrate: HarnessSubstrate | None = None):
         facets: dict[str, Any] | None = None,
     ) -> str:
         """Send a follow-up prompt to a durable non-review session."""
-        try:
-            session = await active_substrate.send(
-                session_id=session_id,
-                prompt=prompt,
-                facets=facets,
-            )
-            return _ok({"session": session.model_dump(mode="json")})
-        except Exception as exc:
-            return _err(exc)
+        with bind_trace_context() as trace_id:
+            try:
+                session = await active_substrate.send(
+                    session_id=session_id,
+                    prompt=prompt,
+                    facets=facets,
+                )
+                return _ok(
+                    {"session": session.model_dump(mode="json")},
+                    trace_id=session.trace_id or trace_id,
+                )
+            except Exception as exc:
+                return _err(exc, trace_id=trace_id)
 
     @mcp.tool()
     async def harness_status(session_id: str) -> str:
         """Non-blocking status check for an active or completed session."""
-        try:
-            session = await active_substrate.status(session_id)
-            return _ok({"session": session.model_dump(mode="json")})
-        except Exception as exc:
-            return _err(exc)
+        with bind_trace_context() as trace_id:
+            try:
+                session = await active_substrate.status(session_id)
+                return _ok(
+                    {"session": session.model_dump(mode="json")},
+                    trace_id=session.trace_id or trace_id,
+                )
+            except Exception as exc:
+                return _err(exc, trace_id=trace_id)
 
     @mcp.tool()
     async def harness_wait(session_id: str, timeout_seconds: float = 120.0) -> str:
         """Wait up to timeout_seconds for a session's active run to reach a terminal state."""
-        try:
-            session = await active_substrate.wait(
-                session_id,
-                timeout_seconds=timeout_seconds,
-            )
-            return _ok({"session": session.model_dump(mode="json")})
-        except Exception as exc:
-            return _err(exc)
+        with bind_trace_context() as trace_id:
+            try:
+                session = await active_substrate.wait(
+                    session_id,
+                    timeout_seconds=timeout_seconds,
+                )
+                return _ok(
+                    {"session": session.model_dump(mode="json")},
+                    trace_id=session.trace_id or trace_id,
+                )
+            except Exception as exc:
+                return _err(exc, trace_id=trace_id)
 
     @mcp.tool()
     async def harness_result(session_id: str) -> str:
         """Retrieve the answer, structured_output, and audit_digest for a session."""
-        try:
-            session = await active_substrate.result(session_id)
-            return _ok({"session": session.model_dump(mode="json")})
-        except Exception as exc:
-            return _err(exc)
+        with bind_trace_context() as trace_id:
+            try:
+                session = await active_substrate.result(session_id)
+                return _ok(
+                    {"session": session.model_dump(mode="json")},
+                    trace_id=session.trace_id or trace_id,
+                )
+            except Exception as exc:
+                return _err(exc, trace_id=trace_id)
 
     @mcp.tool()
     async def harness_cancel(session_id: str) -> str:
         """Cancel an active session run and clean up any local read-only worktree."""
-        try:
-            session = await active_substrate.cancel(session_id)
-            return _ok({"session": session.model_dump(mode="json")})
-        except Exception as exc:
-            return _err(exc)
+        with bind_trace_context() as trace_id:
+            try:
+                session = await active_substrate.cancel(session_id)
+                return _ok(
+                    {"session": session.model_dump(mode="json")},
+                    trace_id=session.trace_id or trace_id,
+                )
+            except Exception as exc:
+                return _err(exc, trace_id=trace_id)
 
     @mcp.tool()
     async def harness_review(
@@ -214,25 +253,29 @@ def build_mcp_server(substrate: HarnessSubstrate | None = None):
         timeout_seconds: float = 150.0,
     ) -> str:
         """Run a fresh ObserveOnly independent review against a verified published git ref."""
-        try:
-            session = await active_substrate.review(
-                prompt=prompt,
-                repo_url=repo_url,
-                ref=ref,
-                base_ref=base_ref,
-                target_endpoint_id=target_endpoint_id,
-                required_capabilities=tuple(required_capabilities or ()),
-                preferred_capabilities=tuple(preferred_capabilities or ()),
-                exclude_model_families=tuple(exclude_model_families or ()),
-                ranking_profile=ranking_profile,
-                max_cost_tier=max_cost_tier,
-                max_latency_class=max_latency_class,
-                facets=facets,
-                timeout_seconds=timeout_seconds,
-            )
-            return _ok({"session": session.model_dump(mode="json")})
-        except Exception as exc:
-            return _err(exc)
+        with bind_trace_context() as trace_id:
+            try:
+                session = await active_substrate.review(
+                    prompt=prompt,
+                    repo_url=repo_url,
+                    ref=ref,
+                    base_ref=base_ref,
+                    target_endpoint_id=target_endpoint_id,
+                    required_capabilities=tuple(required_capabilities or ()),
+                    preferred_capabilities=tuple(preferred_capabilities or ()),
+                    exclude_model_families=tuple(exclude_model_families or ()),
+                    ranking_profile=ranking_profile,
+                    max_cost_tier=max_cost_tier,
+                    max_latency_class=max_latency_class,
+                    facets=facets,
+                    timeout_seconds=timeout_seconds,
+                )
+                return _ok(
+                    {"session": session.model_dump(mode="json")},
+                    trace_id=session.trace_id or trace_id,
+                )
+            except Exception as exc:
+                return _err(exc, trace_id=trace_id)
 
     return mcp
 
@@ -251,6 +294,26 @@ class _BearerAuthAndHealthASGI:
 
         path = scope.get("path", "")
         method = str(scope.get("method", "GET")).upper()
+        if path == "/metrics" and method in {"GET", "HEAD"}:
+            body = render_prometheus_metrics().encode("utf-8")
+            await send(
+                {
+                    "type": "http.response.start",
+                    "status": 200,
+                    "headers": [
+                        (b"content-type", b"text/plain; version=0.0.4; charset=utf-8"),
+                        (b"content-length", str(len(body)).encode("ascii")),
+                    ],
+                }
+            )
+            await send(
+                {
+                    "type": "http.response.body",
+                    "body": b"" if method == "HEAD" else body,
+                }
+            )
+            return
+
         if path == "/healthz" and method in {"GET", "HEAD"}:
             body = json.dumps(
                 {

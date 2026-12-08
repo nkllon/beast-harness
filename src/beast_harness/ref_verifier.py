@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import base64
+import contextlib
+import fcntl
 import hashlib
 import os
 import re
@@ -10,10 +12,17 @@ import shutil
 import stat
 import subprocess
 import threading
+import time
+from collections.abc import Iterator, Sequence
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlunsplit
 
-from beast_harness.secrets import ChainedSecretProvider, ensure_chained_secret_provider
+from beast_harness.secrets import (
+    ChainedSecretProvider,
+    ensure_chained_secret_provider,
+    scrub_driver_env,
+)
+from beast_harness.telemetry import METRICS, get_current_trace_id, start_span
 from beast_harness.types import (
     RefVerificationError,
     SecretProvider,
@@ -24,6 +33,31 @@ from beast_harness.types import (
 _HEX40_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 _SAFE_SESSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _CONTROL_OR_SPACE_RE = re.compile(r"[\s\x00-\x1f\x7f]")
+_AUTH_HEADER_RE = re.compile(r"(?i)(authorization\s*:\s*(?:basic|bearer)\s+)[^\s\"']+")
+_URL_USERINFO_RE = re.compile(r"(https?://)([^/@\s]+@)")
+_MAX_STDERR_CHARS = 1500
+
+_STALE_GIT_LOCK_NAMES: tuple[str, ...] = (
+    "shallow.lock",
+    "FETCH_HEAD.lock",
+    "config.lock",
+    "packed-refs.lock",
+    "HEAD.lock",
+)
+
+_RECOVERABLE_CACHE_MARKERS: tuple[str, ...] = (
+    "corrupt",
+    "bad object",
+    "shallow file has changed",
+    "unable to create",
+    ".lock",
+    "not a git repository",
+    "missing blob",
+    "missing tree",
+    "missing commit",
+    "did not send all necessary objects",
+    "index file corrupt",
+)
 
 _cache_locks: dict[str, threading.Lock] = {}
 _locks_guard = threading.Lock()
@@ -37,6 +71,36 @@ def _lock_for_cache(cache_dir: Path) -> threading.Lock:
             lock = threading.Lock()
             _cache_locks[key] = lock
         return lock
+
+
+@contextlib.contextmanager
+def _cache_flock(cache_dir: Path) -> Iterator[None]:
+    """Acquire both in-process threading.Lock and cross-process fcntl.flock for a bare cache."""
+    ensure_directory(cache_dir.parent)
+    lock_file = cache_dir.parent / f"{cache_dir.name}.lock"
+    tlock = _lock_for_cache(cache_dir)
+    with tlock, open(lock_file, "a+b") as fh:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            with contextlib.suppress(OSError):
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
+def _normalize_repo_cache_key(repo_url: str) -> str:
+    """Normalize HTTPS repo URLs so `.git` and non-`.git` variants share one bare cache."""
+    cleaned = repo_url.strip()
+    if "://" not in cleaned:
+        return cleaned.rstrip("/")
+    parsed = urlsplit(cleaned)
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    netloc = f"{host}:{parsed.port}" if parsed.port is not None else host
+    path = parsed.path.rstrip("/")
+    if path.lower().endswith(".git"):
+        path = path[:-4]
+    return urlunsplit((scheme, netloc, path, "", ""))
 
 
 def _validate_safe_git_token(value: str, *, field_name: str) -> str:
@@ -63,6 +127,74 @@ def _validate_safe_repo_url(repo_url: str) -> str:
     return cleaned
 
 
+def _sanitize_git_stderr(raw: str | bytes | None, secret_values: Sequence[str] = ()) -> str:
+    if raw is None:
+        return ""
+    text = raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else str(raw)
+    cleaned = text.strip()
+    if not cleaned:
+        return ""
+    for secret in sorted((s for s in secret_values if s), key=len, reverse=True):
+        cleaned = cleaned.replace(secret, "[REDACTED]")
+    cleaned = _AUTH_HEADER_RE.sub(r"\1[REDACTED]", cleaned)
+    cleaned = _URL_USERINFO_RE.sub(r"\1[REDACTED]@", cleaned)
+    if len(cleaned) > _MAX_STDERR_CHARS:
+        cleaned = f"...{cleaned[-_MAX_STDERR_CHARS:]}"
+    return cleaned
+
+
+def _classify_git_error(stderr: str, *, timed_out: bool = False) -> str:
+    if timed_out:
+        return "timeout"
+    lowered = stderr.lower()
+    if any(
+        tok in lowered
+        for tok in (
+            "authentication failed",
+            "could not read username",
+            "could not read password",
+            "invalid username or token",
+            "permission denied",
+            "terminal prompts disabled",
+            "401",
+            "403",
+        )
+    ):
+        return "auth_failed"
+    if any(
+        tok in lowered
+        for tok in (
+            "couldn't find remote ref",
+            "not our ref",
+            "remote ref does not exist",
+            "no such ref",
+            "repository not found",
+        )
+    ):
+        return "ref_not_found"
+    if ".lock" in lowered or "unable to create" in lowered or "shallow file has changed" in lowered:
+        return "lock_contention"
+    if any(
+        tok in lowered
+        for tok in (
+            "corrupt",
+            "bad object",
+            "not a git repository",
+            "missing blob",
+            "missing tree",
+            "missing commit",
+            "did not send all necessary objects",
+        )
+    ):
+        return "corrupt_cache"
+    return "git_error"
+
+
+def _is_recoverable_cache_error(stderr: str) -> bool:
+    lowered = stderr.lower()
+    return any(marker in lowered for marker in _RECOVERABLE_CACHE_MARKERS)
+
+
 class PublishedRefVerifier:
     def __init__(
         self,
@@ -77,70 +209,158 @@ class PublishedRefVerifier:
         self.worktree_root = Path(worktree_root) if worktree_root is not None else default_root
         self._secrets = ensure_chained_secret_provider(secrets) if secrets is not None else None
 
-    def _git_env(self) -> dict[str, str]:
-        env = {
-            k: v
-            for k, v in os.environ.items()
-            if k
-            not in {
-                "OP_SERVICE_ACCOUNT_TOKEN",
-                "OP_SERVICE_ACCOUNT_TOKEN_FILE",
-                "BEAST_HARNESS_MCP_AUTH_TOKEN",
-                "BEAST_HARNESS_MCP_AUTH_TOKEN_FILE",
-            }
-        }
+    def _git_env_and_secrets(self) -> tuple[dict[str, str], tuple[str, ...]]:
+        env = scrub_driver_env(os.environ)
         env["GIT_TERMINAL_PROMPT"] = "0"
         gh_token: str | None = None
         if self._secrets is not None and self._secrets.has_secret("GITHUB_TOKEN"):
             gh_token = self._secrets.get_secret("GITHUB_TOKEN")
         if not gh_token:
-            gh_token = env.get("GITHUB_TOKEN", "").strip() or None
-        if gh_token and "GIT_CONFIG_COUNT" not in env:
-            basic = base64.b64encode(f"x-access-token:{gh_token}".encode()).decode("ascii")
-            env["GIT_CONFIG_COUNT"] = "1"
-            env["GIT_CONFIG_KEY_0"] = "http.https://github.com/.extraheader"
-            env["GIT_CONFIG_VALUE_0"] = f"AUTHORIZATION: basic {basic}"
+            gh_token = os.environ.get("GITHUB_TOKEN", "").strip() or None
+        secret_values: list[str] = []
+        if gh_token:
+            secret_values.append(gh_token)
+            if "GIT_CONFIG_COUNT" not in env:
+                basic = base64.b64encode(f"x-access-token:{gh_token}".encode()).decode("ascii")
+                secret_values.append(basic)
+                env["GIT_CONFIG_COUNT"] = "1"
+                env["GIT_CONFIG_KEY_0"] = "http.https://github.com/.extraheader"
+                env["GIT_CONFIG_VALUE_0"] = f"AUTHORIZATION: basic {basic}"
+        return env, tuple(secret_values)
+
+    def _git_env(self) -> dict[str, str]:
+        env, _ = self._git_env_and_secrets()
         return env
 
+    def _bare_cache_path(self, repo_url: str) -> Path:
+        normalized = _normalize_repo_cache_key(repo_url)
+        slug = hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:20]
+        return ensure_directory(self.worktree_root / ".bare-cache") / f"{slug}.git"
+
+    def _clean_stale_locks(self, cache_dir: Path) -> None:
+        if not cache_dir.exists():
+            return
+        for name in _STALE_GIT_LOCK_NAMES:
+            lock_path = cache_dir / name
+            if lock_path.exists():
+                with contextlib.suppress(OSError):
+                    lock_path.unlink()
+
+    def _ensure_bare_cache_locked(self, cache_dir: Path, env: dict[str, str]) -> None:
+        if (
+            cache_dir.exists()
+            and (cache_dir / "HEAD").exists()
+            and (cache_dir / "objects").exists()
+        ):
+            return
+        if cache_dir.exists():
+            shutil.rmtree(cache_dir, ignore_errors=True)
+        subprocess.run(
+            ["git", "init", "--bare", "--", str(cache_dir)],
+            check=True,
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+
     def _bare_cache_dir(self, repo_url: str) -> Path:
-        slug = hashlib.sha256(repo_url.encode("utf-8")).hexdigest()[:20]
-        cache_dir = ensure_directory(self.worktree_root / ".bare-cache") / f"{slug}.git"
-        with _lock_for_cache(cache_dir):
-            if not cache_dir.exists():
-                subprocess.run(
-                    ["git", "init", "--bare", "--", str(cache_dir)],
-                    check=True,
-                    capture_output=True,
-                    text=True,
-                    env=self._git_env(),
-                )
+        cache_dir = self._bare_cache_path(repo_url)
+        env, _ = self._git_env_and_secrets()
+        with _cache_flock(cache_dir):
+            self._ensure_bare_cache_locked(cache_dir, env)
         return cache_dir
 
-    def _has_commit(self, cache_dir: Path, sha: str) -> bool:
+    def _has_live_worktrees_locked(self, cache_dir: Path, env: dict[str, str]) -> bool:
+        proc = subprocess.run(
+            ["git", "--git-dir", str(cache_dir), "worktree", "list", "--porcelain"],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=10.0,
+            env=env,
+        )
+        if proc.returncode != 0:
+            return False
+        resolved_cache = cache_dir.resolve()
+        for line in proc.stdout.splitlines():
+            if line.startswith("worktree "):
+                wt_raw = line[len("worktree ") :].strip()
+                if not wt_raw:
+                    continue
+                wt_path = Path(wt_raw)
+                if wt_path.exists() and wt_path.resolve() != resolved_cache:
+                    return True
+        return False
+
+    def _attempt_cache_recovery_locked(self, cache_dir: Path, env: dict[str, str]) -> bool:
+        """Clean stale locks and rebuild a corrupt bare cache if no live worktrees depend on it."""
+        self._clean_stale_locks(cache_dir)
+        subprocess.run(
+            ["git", "--git-dir", str(cache_dir), "worktree", "prune"],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=15.0,
+            env=env,
+        )
+        if self._has_live_worktrees_locked(cache_dir, env):
+            return True
+        shutil.rmtree(cache_dir, ignore_errors=True)
+        self._ensure_bare_cache_locked(cache_dir, env)
+        return True
+
+    def _has_commit(self, cache_dir: Path, sha: str, env: dict[str, str] | None = None) -> bool:
         proc = subprocess.run(
             ["git", "--git-dir", str(cache_dir), "cat-file", "-e", f"{sha}^{{commit}}"],
             check=False,
             capture_output=True,
             text=True,
             timeout=10.0,
-            env=self._git_env(),
+            env=env if env is not None else self._git_env(),
         )
         return proc.returncode == 0
 
     def _ls_remote(self, cleaned_url: str) -> tuple[dict[str, str], set[str]]:
-        try:
-            proc = subprocess.run(
-                ["git", "ls-remote", "--", cleaned_url],
-                check=True,
-                capture_output=True,
-                text=True,
-                timeout=30.0,
-                env=self._git_env(),
-            )
-        except (subprocess.SubprocessError, OSError) as exc:
-            raise RefVerificationError(
-                f"Failed to query remote refs for {cleaned_url!r}: {exc}"
-            ) from exc
+        env, secret_values = self._git_env_and_secrets()
+        with start_span("git_ls_remote", attributes={"repo_url": cleaned_url}) as span:
+            try:
+                proc = subprocess.run(
+                    ["git", "-c", "protocol.version=2", "ls-remote", "--", cleaned_url],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                    timeout=30.0,
+                    env=env,
+                )
+                span.set_attribute("exit_code", proc.returncode)
+            except subprocess.TimeoutExpired as exc:
+                stderr = _sanitize_git_stderr(exc.stderr, secret_values)
+                span.set_error("RefVerificationError", "timeout")
+                raise RefVerificationError(
+                    f"Timed out querying remote refs for {cleaned_url!r}"
+                    + (f" | stderr: {stderr}" if stderr else ""),
+                    trace_id=get_current_trace_id(),
+                    error_reason="timeout",
+                ) from None
+            except subprocess.CalledProcessError as exc:
+                stderr = _sanitize_git_stderr(exc.stderr, secret_values)
+                reason = _classify_git_error(stderr)
+                span.set_attribute("exit_code", exc.returncode)
+                span.set_error("RefVerificationError", reason)
+                raise RefVerificationError(
+                    f"Failed to query remote refs for {cleaned_url!r} "
+                    f"(exit {exc.returncode}, reason={reason})"
+                    + (f" | stderr: {stderr}" if stderr else ""),
+                    trace_id=get_current_trace_id(),
+                    error_reason=reason,
+                ) from None
+            except OSError as exc:
+                span.set_error("RefVerificationError", "os_error")
+                raise RefVerificationError(
+                    f"Failed to query remote refs for {cleaned_url!r}: {exc}",
+                    trace_id=get_current_trace_id(),
+                    error_reason="os_error",
+                ) from None
 
         refs_map: dict[str, str] = {}
         advertised_shas: set[str] = set()
@@ -151,6 +371,116 @@ class PublishedRefVerifier:
                 refs_map[refname] = sha
                 advertised_shas.add(sha)
         return refs_map, advertised_shas
+
+    def _fetch_sha_locked(
+        self,
+        cache_dir: Path,
+        cleaned_url: str,
+        sha: str,
+        *,
+        env: dict[str, str],
+        secret_values: Sequence[str],
+        timeout: float = 120.0,
+    ) -> None:
+        started = time.monotonic()
+        with start_span(
+            "git_fetch",
+            attributes={"repo_url": cleaned_url, "ref": sha, "commit_sha": sha},
+        ) as span:
+            if self._has_commit(cache_dir, sha, env=env):
+                span.set_attribute("cache_hit", True)
+                span.set_attribute("exit_code", 0)
+                METRICS.inc_worktree_fetch(
+                    result="cache_hit",
+                    reason="ok",
+                    duration_seconds=time.monotonic() - started,
+                )
+                return
+
+            self._clean_stale_locks(cache_dir)
+            cmd = [
+                "git",
+                "-c",
+                "protocol.version=2",
+                "--git-dir",
+                str(cache_dir),
+                "fetch",
+                "--depth=1",
+                "--",
+                cleaned_url,
+                sha,
+            ]
+            recovered = False
+            for attempt in range(2):
+                try:
+                    proc = subprocess.run(
+                        cmd,
+                        check=False,
+                        capture_output=True,
+                        text=True,
+                        timeout=timeout,
+                        env=env,
+                    )
+                except subprocess.TimeoutExpired as exc:
+                    stderr = _sanitize_git_stderr(exc.stderr, secret_values)
+                    METRICS.inc_worktree_fetch(
+                        result="error",
+                        reason="timeout",
+                        duration_seconds=time.monotonic() - started,
+                    )
+                    span.set_error("RefVerificationError", "timeout")
+                    raise RefVerificationError(
+                        f"Timed out fetching published commit {sha} from {cleaned_url!r} "
+                        f"after {timeout:.0f}s" + (f" | stderr: {stderr}" if stderr else ""),
+                        trace_id=get_current_trace_id(),
+                        error_reason="timeout",
+                    ) from None
+                except OSError as exc:
+                    METRICS.inc_worktree_fetch(
+                        result="error",
+                        reason="os_error",
+                        duration_seconds=time.monotonic() - started,
+                    )
+                    span.set_error("RefVerificationError", "os_error")
+                    raise RefVerificationError(
+                        f"Failed to execute git fetch for {sha}: {exc}",
+                        trace_id=get_current_trace_id(),
+                        error_reason="os_error",
+                    ) from None
+
+                if proc.returncode == 0:
+                    span.set_attribute("exit_code", 0)
+                    span.set_attribute("cache_hit", False)
+                    if recovered:
+                        span.set_attribute("recovered", True)
+                    METRICS.inc_worktree_fetch(
+                        result="recovered" if recovered else "success",
+                        reason="ok",
+                        duration_seconds=time.monotonic() - started,
+                    )
+                    return
+
+                stderr = _sanitize_git_stderr(proc.stderr, secret_values)
+                reason = _classify_git_error(stderr)
+                if attempt == 0 and _is_recoverable_cache_error(stderr):
+                    self._attempt_cache_recovery_locked(cache_dir, env)
+                    recovered = True
+                    continue
+
+                span.set_attribute("exit_code", proc.returncode)
+                span.set_error("RefVerificationError", reason)
+                METRICS.inc_worktree_fetch(
+                    result="error",
+                    reason=reason,
+                    duration_seconds=time.monotonic() - started,
+                )
+                raise RefVerificationError(
+                    f"Failed to fetch published commit {sha} from {cleaned_url!r} "
+                    f"(exit {proc.returncode}, reason={reason})"
+                    + (f" | stderr: {stderr}" if stderr else ""),
+                    trace_id=get_current_trace_id(),
+                    error_reason=reason,
+                )
 
     def _resolve_remote_sha(
         self,
@@ -181,32 +511,23 @@ class PublishedRefVerifier:
             if target_sha in advertised_shas:
                 return target_sha
             cache_dir = self._bare_cache_dir(cleaned_url)
-            with _lock_for_cache(cache_dir):
-                fetch = subprocess.run(
-                    [
-                        "git",
-                        "--git-dir",
-                        str(cache_dir),
-                        "fetch",
-                        "--depth=1",
-                        "--",
-                        cleaned_url,
-                        target_sha,
-                    ],
-                    check=False,
-                    capture_output=True,
-                    text=True,
+            env, secret_values = self._git_env_and_secrets()
+            with _cache_flock(cache_dir):
+                self._ensure_bare_cache_locked(cache_dir, env)
+                self._fetch_sha_locked(
+                    cache_dir,
+                    cleaned_url,
+                    target_sha,
+                    env=env,
+                    secret_values=secret_values,
                     timeout=90.0,
-                    env=self._git_env(),
                 )
-            if fetch.returncode == 0:
-                return target_sha
-            raise RefVerificationError(
-                f"Commit {target_sha} is not published or reachable on remote {cleaned_url!r}."
-            )
+            return target_sha
 
         raise RefVerificationError(
-            f"Reference {cleaned_ref!r} was not found on remote {cleaned_url!r}."
+            f"Reference {cleaned_ref!r} was not found on remote {cleaned_url!r}.",
+            trace_id=get_current_trace_id(),
+            error_reason="ref_not_found",
         )
 
     def verify_published_ref(
@@ -244,7 +565,11 @@ class PublishedRefVerifier:
         writable: bool = False,
     ) -> VerifiedRepoRef:
         if session_id in {".", ".."} or not _SAFE_SESSION_RE.match(session_id):
-            raise RefVerificationError(f"Unsafe session_id for worktree path: {session_id!r}")
+            raise RefVerificationError(
+                f"Unsafe session_id for worktree path: {session_id!r}",
+                trace_id=get_current_trace_id(),
+                error_reason="invalid_session_id",
+            )
 
         cleaned_url = _validate_safe_repo_url(verified_ref.repo_url)
         cache_dir = self._bare_cache_dir(cleaned_url)
@@ -255,66 +580,97 @@ class PublishedRefVerifier:
 
         for sha in shas_to_fetch:
             if not _HEX40_RE.match(sha):
-                raise RefVerificationError(f"Verified commit SHA is invalid: {sha!r}")
+                raise RefVerificationError(
+                    f"Verified commit SHA is invalid: {sha!r}",
+                    trace_id=get_current_trace_id(),
+                    error_reason="invalid_sha",
+                )
 
         wt_parent = ensure_directory(self.worktree_root / "sessions").resolve()
         wt_dir = (wt_parent / session_id).resolve()
         if wt_dir.parent != wt_parent:
             raise RefVerificationError(
-                f"Resolved worktree path {wt_dir} escaped sessions root {wt_parent}."
+                f"Resolved worktree path {wt_dir} escaped sessions root {wt_parent}.",
+                trace_id=get_current_trace_id(),
+                error_reason="path_escape",
             )
         if wt_dir.exists():
             self.cleanup_worktree(wt_dir)
 
-        with _lock_for_cache(cache_dir):
-            for sha in shas_to_fetch:
-                if self._has_commit(cache_dir, sha):
-                    continue
-                try:
-                    subprocess.run(
-                        [
-                            "git",
-                            "--git-dir",
-                            str(cache_dir),
-                            "fetch",
-                            "--depth=1",
-                            "--",
-                            cleaned_url,
-                            sha,
-                        ],
-                        check=True,
-                        capture_output=True,
-                        text=True,
+        env, secret_values = self._git_env_and_secrets()
+        with start_span(
+            "worktree_prepare",
+            attributes={
+                "session_id": session_id,
+                "repo_url": cleaned_url,
+                "commit_sha": verified_ref.commit_sha,
+                "base_sha": verified_ref.base_sha,
+            },
+        ) as span:
+            with _cache_flock(cache_dir):
+                self._ensure_bare_cache_locked(cache_dir, env)
+                for sha in shas_to_fetch:
+                    self._fetch_sha_locked(
+                        cache_dir,
+                        cleaned_url,
+                        sha,
+                        env=env,
+                        secret_values=secret_values,
                         timeout=120.0,
-                        env=self._git_env(),
                     )
-                except subprocess.SubprocessError as exc:
-                    raise RefVerificationError(
-                        f"Failed to fetch published commit {sha}: {exc}"
-                    ) from exc
 
-            try:
-                subprocess.run(
-                    [
-                        "git",
-                        "--git-dir",
-                        str(cache_dir),
-                        "worktree",
-                        "add",
-                        "--detach",
-                        str(wt_dir),
-                        verified_ref.commit_sha,
-                    ],
-                    check=True,
+                wt_cmd = [
+                    "git",
+                    "--git-dir",
+                    str(cache_dir),
+                    "worktree",
+                    "add",
+                    "--detach",
+                    str(wt_dir),
+                    verified_ref.commit_sha,
+                ]
+                proc = subprocess.run(
+                    wt_cmd,
+                    check=False,
                     capture_output=True,
                     text=True,
                     timeout=120.0,
-                    env=self._git_env(),
+                    env=env,
                 )
-            except subprocess.SubprocessError as exc:
-                raise RefVerificationError(
-                    f"Failed to materialize detached worktree for {verified_ref.commit_sha}: {exc}"
-                ) from exc
+                if proc.returncode != 0:
+                    stderr = _sanitize_git_stderr(proc.stderr, secret_values)
+                    if _is_recoverable_cache_error(stderr):
+                        self._attempt_cache_recovery_locked(cache_dir, env)
+                        for sha in shas_to_fetch:
+                            self._fetch_sha_locked(
+                                cache_dir,
+                                cleaned_url,
+                                sha,
+                                env=env,
+                                secret_values=secret_values,
+                                timeout=120.0,
+                            )
+                        proc = subprocess.run(
+                            wt_cmd,
+                            check=False,
+                            capture_output=True,
+                            text=True,
+                            timeout=120.0,
+                            env=env,
+                        )
+                if proc.returncode != 0:
+                    stderr = _sanitize_git_stderr(proc.stderr, secret_values)
+                    reason = _classify_git_error(stderr)
+                    span.set_attribute("exit_code", proc.returncode)
+                    span.set_error("RefVerificationError", reason)
+                    raise RefVerificationError(
+                        f"Failed to materialize detached worktree for {verified_ref.commit_sha} "
+                        f"(exit {proc.returncode}, reason={reason})"
+                        + (f" | stderr: {stderr}" if stderr else ""),
+                        trace_id=get_current_trace_id(),
+                        error_reason=reason,
+                    )
+                span.set_attribute("exit_code", 0)
 
         if not writable:
             write_bits = stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH
@@ -347,7 +703,9 @@ class PublishedRefVerifier:
         expected_parent = (self.worktree_root / "sessions").resolve()
         if wt_dir.parent != expected_parent:
             raise RefVerificationError(
-                f"Refusing to delete path {wt_dir} outside sessions root {expected_parent}."
+                f"Refusing to delete path {wt_dir} outside sessions root {expected_parent}.",
+                trace_id=get_current_trace_id(),
+                error_reason="path_escape",
             )
         if not wt_dir.exists():
             return
@@ -368,11 +726,12 @@ class PublishedRefVerifier:
 
         bare_cache_root = self.worktree_root / ".bare-cache"
         if bare_cache_root.exists():
+            env = self._git_env()
             for cache_repo in bare_cache_root.glob("*.git"):
-                with _lock_for_cache(cache_repo):
+                with _cache_flock(cache_repo):
                     subprocess.run(
                         ["git", "--git-dir", str(cache_repo), "worktree", "prune"],
                         check=False,
                         capture_output=True,
-                        env=self._git_env(),
+                        env=env,
                     )
