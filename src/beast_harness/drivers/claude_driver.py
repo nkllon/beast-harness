@@ -1365,6 +1365,19 @@ class ClaudeSdkDriver:
                 "turn_timeout_seconds": timeout_s,
             },
         ) as span:
+
+            async def _run_bounded_cleanup(coro: Any, *, timeout: float = 5.0) -> None:
+                cleanup_task = asyncio.create_task(coro)
+                c_done, _ = await asyncio.wait({cleanup_task}, timeout=timeout)
+                if not c_done:
+                    cleanup_task.cancel()
+                    with contextlib.suppress(Exception):
+                        await asyncio.wait({cleanup_task}, timeout=1.0)
+                else:
+                    with contextlib.suppress(Exception):
+                        cleanup_task.result()
+
+            stream_task: asyncio.Task[None] | None = None
             try:
                 stream_task = asyncio.create_task(_consume_stream())
                 done, _ = await asyncio.wait({stream_task}, timeout=timeout_s)
@@ -1372,7 +1385,7 @@ class ClaudeSdkDriver:
                     stream_task.cancel()
                     if transport is not None and hasattr(transport, "close"):
                         with contextlib.suppress(Exception):
-                            await asyncio.wait_for(transport.close(), timeout=5.0)
+                            await _run_bounded_cleanup(transport.close(), timeout=5.0)
                     with contextlib.suppress(Exception):
                         await asyncio.wait({stream_task}, timeout=3.0)
                     raise TimeoutError
@@ -1396,9 +1409,13 @@ class ClaudeSdkDriver:
                     secret_values,
                 )
             except asyncio.CancelledError:
+                if stream_task is not None and not stream_task.done():
+                    stream_task.cancel()
+                    with contextlib.suppress(Exception):
+                        await asyncio.wait({stream_task}, timeout=2.0)
                 if transport is not None and hasattr(transport, "close"):
                     with contextlib.suppress(Exception):
-                        await asyncio.wait_for(transport.close(), timeout=5.0)
+                        await _run_bounded_cleanup(transport.close(), timeout=5.0)
                 if active_state is not None:
                     active_state.phase = "cancelled"
                 METRICS.observe_driver_turn(

@@ -103,25 +103,35 @@ class _CodexJsonRpcConnection:
             return
         max_line_bytes = 16384
         buf = bytearray()
+        dropping = False
         try:
             while True:
                 chunk = await self.proc.stderr.read(4096)
                 if not chunk:
                     break
-                buf.extend(chunk)
-                while b"\n" in buf:
-                    nl = buf.index(b"\n")
-                    raw_line = bytes(buf[:nl])
-                    del buf[: nl + 1]
-                    stripped = raw_line.decode("utf-8", errors="replace").strip()
-                    if stripped:
-                        self.stderr_tail.append(self._redact(stripped)[:512])
-                if len(buf) > max_line_bytes:
-                    raw_line = bytes(buf)
+                start = 0
+                while start < len(chunk):
+                    nl = chunk.find(b"\n", start)
+                    if nl == -1:
+                        part = chunk[start:]
+                        if not dropping:
+                            room = max_line_bytes - len(buf)
+                            if room > 0:
+                                buf.extend(part[:room])
+                            if len(part) > room:
+                                dropping = True
+                        break
+                    part = chunk[start:nl]
+                    if not dropping:
+                        room = max_line_bytes - len(buf)
+                        if room > 0:
+                            buf.extend(part[:room])
+                    stripped = bytes(buf).decode("utf-8", errors="replace").strip()
                     buf.clear()
-                    stripped = raw_line.decode("utf-8", errors="replace").strip()
+                    dropping = False
                     if stripped:
                         self.stderr_tail.append(self._redact(stripped)[:512])
+                    start = nl + 1
             if buf:
                 stripped = bytes(buf).decode("utf-8", errors="replace").strip()
                 if stripped:
@@ -154,24 +164,30 @@ class _CodexJsonRpcConnection:
         msg: dict[str, Any] = {"id": req_id, "method": method}
         if params is not None:
             msg["params"] = params
-        deadline = time.monotonic() + max(0.1, timeout)
+        deadline = time.monotonic() + max(0.05, timeout)
         try:
-            await asyncio.wait_for(
-                self._send_json(msg),
-                timeout=max(0.1, deadline - time.monotonic()),
-            )
-            return await asyncio.wait_for(
-                fut,
-                timeout=max(0.1, deadline - time.monotonic()),
-            )
+            rem_send = deadline - time.monotonic()
+            if rem_send <= 0:
+                raise TimeoutError
+            await asyncio.wait_for(self._send_json(msg), timeout=rem_send)
+            rem_wait = deadline - time.monotonic()
+            if rem_wait <= 0:
+                raise TimeoutError
+            return await asyncio.wait_for(fut, timeout=rem_wait)
         finally:
             self._pending.pop(req_id, None)
 
-    async def notify(self, method: str, params: dict[str, Any] | None = None) -> None:
+    async def notify(
+        self,
+        method: str,
+        params: dict[str, Any] | None = None,
+        *,
+        timeout: float = 15.0,
+    ) -> None:
         msg: dict[str, Any] = {"method": method}
         if params is not None:
             msg["params"] = params
-        await self._send_json(msg)
+        await asyncio.wait_for(self._send_json(msg), timeout=max(0.05, timeout))
 
     async def _handle_server_request(self, msg: dict[str, Any]) -> None:
         req_id = msg["id"]
@@ -292,7 +308,9 @@ class _CodexJsonRpcConnection:
                         if "error" in msg and msg["error"] is not None:
                             err = msg["error"]
                             detail = err.get("message") if isinstance(err, dict) else str(err)
-                            fut.set_exception(HarnessError(f"Codex JSON-RPC error: {detail}"))
+                            fut.set_exception(
+                                HarnessError(f"Codex JSON-RPC error: {self._redact(str(detail))}")
+                            )
                         else:
                             res = msg.get("result")
                             fut.set_result(res if isinstance(res, dict) else {"value": res})
@@ -414,30 +432,29 @@ class _CodexJsonRpcConnection:
         if self.proc.stdin is not None:
             with contextlib.suppress(Exception):
                 self.proc.stdin.close()
+        if os.name == "posix" and self.proc.pid:
+            with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                os.killpg(self.proc.pid, signal.SIGTERM)
         if self.proc.returncode is None:
-            if os.name == "posix" and self.proc.pid:
-                try:
-                    os.killpg(self.proc.pid, signal.SIGTERM)
-                except (ProcessLookupError, PermissionError, OSError):
-                    with contextlib.suppress(ProcessLookupError):
-                        self.proc.terminate()
-            else:
+            if os.name != "posix":
                 with contextlib.suppress(ProcessLookupError):
                     self.proc.terminate()
             try:
                 await asyncio.wait_for(self.proc.wait(), timeout=3.0)
             except TimeoutError:
-                if os.name == "posix" and self.proc.pid:
-                    try:
-                        os.killpg(self.proc.pid, signal.SIGKILL)
-                    except (ProcessLookupError, PermissionError, OSError):
-                        with contextlib.suppress(ProcessLookupError):
-                            self.proc.kill()
-                else:
+                if os.name != "posix":
                     with contextlib.suppress(ProcessLookupError):
                         self.proc.kill()
-                with contextlib.suppress(TimeoutError, Exception):
-                    await asyncio.wait_for(self.proc.wait(), timeout=3.0)
+        if os.name == "posix" and self.proc.pid:
+            with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                os.killpg(self.proc.pid, signal.SIGKILL)
+        if self.proc.returncode is None:
+            with contextlib.suppress(TimeoutError, Exception):
+                await asyncio.wait_for(self.proc.wait(), timeout=3.0)
+        transport = getattr(self.proc, "_transport", None)
+        if transport is not None:
+            with contextlib.suppress(Exception):
+                transport.close()
         if self._scratch_dir is not None:
             with contextlib.suppress(Exception):
                 self._scratch_dir.cleanup()

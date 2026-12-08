@@ -551,8 +551,33 @@ class AntigravitySdkDriver:
                                 holder[0].real_conv_id = real_cid.strip()
                             return text, structured, native_id
 
+                    async def _run_bounded_cleanup(coro: Any, *, timeout: float = 5.0) -> None:
+                        cleanup_task = asyncio.create_task(coro)
+                        c_done, _ = await asyncio.wait({cleanup_task}, timeout=timeout)
+                        if not c_done:
+                            cleanup_task.cancel()
+                            with contextlib.suppress(Exception):
+                                await asyncio.wait({cleanup_task}, timeout=1.0)
+                        else:
+                            with contextlib.suppress(Exception):
+                                cleanup_task.result()
+
                     chat_task = asyncio.create_task(_execute_chat())
-                    done, _ = await asyncio.wait({chat_task}, timeout=timeout_s)
+                    try:
+                        done, _ = await asyncio.wait({chat_task}, timeout=timeout_s)
+                    except asyncio.CancelledError:
+                        if not chat_task.done():
+                            chat_task.cancel()
+                            with contextlib.suppress(Exception):
+                                await asyncio.wait({chat_task}, timeout=2.0)
+                        if (
+                            holder
+                            and holder[0].response is not None
+                            and hasattr(holder[0].response, "cancel")
+                        ):
+                            with contextlib.suppress(Exception):
+                                await _run_bounded_cleanup(holder[0].response.cancel(), timeout=5.0)
+                        raise
                     if not done:
                         chat_task.cancel()
                         if (
@@ -561,7 +586,7 @@ class AntigravitySdkDriver:
                             and hasattr(holder[0].response, "cancel")
                         ):
                             with contextlib.suppress(Exception):
-                                await asyncio.wait_for(holder[0].response.cancel(), timeout=5.0)
+                                await _run_bounded_cleanup(holder[0].response.cancel(), timeout=5.0)
                         with contextlib.suppress(Exception):
                             await asyncio.wait({chat_task}, timeout=3.0)
                         raise TimeoutError
@@ -713,8 +738,15 @@ class AntigravitySdkDriver:
         if not active.task.done():
             active.task.cancel()
         if active.response is not None and hasattr(active.response, "cancel"):
-            with contextlib.suppress(Exception):
-                await asyncio.wait_for(active.response.cancel(), timeout=5.0)
+            cancel_task = asyncio.create_task(active.response.cancel())
+            c_done, _ = await asyncio.wait({cancel_task}, timeout=5.0)
+            if not c_done:
+                cancel_task.cancel()
+                with contextlib.suppress(Exception):
+                    await asyncio.wait({cancel_task}, timeout=1.0)
+            else:
+                with contextlib.suppress(Exception):
+                    cancel_task.result()
         with contextlib.suppress(asyncio.CancelledError, Exception):
             await asyncio.wait({active.task}, timeout=5.0)
         active.closed = True

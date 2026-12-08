@@ -105,25 +105,35 @@ class _KiroStreamProcess:
             return
         max_line_bytes = 16384
         buf = bytearray()
+        dropping = False
         try:
             while True:
                 chunk = await self.proc.stderr.read(4096)
                 if not chunk:
                     break
-                buf.extend(chunk)
-                while b"\n" in buf:
-                    nl = buf.index(b"\n")
-                    raw_line = bytes(buf[:nl])
-                    del buf[: nl + 1]
-                    stripped = raw_line.decode("utf-8", errors="replace").strip()
-                    if stripped:
-                        self.stderr_tail.append(self._redact(stripped)[:512])
-                if len(buf) > max_line_bytes:
-                    raw_line = bytes(buf)
+                start = 0
+                while start < len(chunk):
+                    nl = chunk.find(b"\n", start)
+                    if nl == -1:
+                        part = chunk[start:]
+                        if not dropping:
+                            room = max_line_bytes - len(buf)
+                            if room > 0:
+                                buf.extend(part[:room])
+                            if len(part) > room:
+                                dropping = True
+                        break
+                    part = chunk[start:nl]
+                    if not dropping:
+                        room = max_line_bytes - len(buf)
+                        if room > 0:
+                            buf.extend(part[:room])
+                    stripped = bytes(buf).decode("utf-8", errors="replace").strip()
                     buf.clear()
-                    stripped = raw_line.decode("utf-8", errors="replace").strip()
+                    dropping = False
                     if stripped:
                         self.stderr_tail.append(self._redact(stripped)[:512])
+                    start = nl + 1
             if buf:
                 stripped = bytes(buf).decode("utf-8", errors="replace").strip()
                 if stripped:
@@ -328,30 +338,29 @@ class _KiroStreamProcess:
             await asyncio.wait({self._reader_task, self._stderr_task}, timeout=2.0)
         if terminate:
             self.cancelled = True
-            if self.proc.returncode is None:
-                if os.name == "posix" and self.proc.pid:
-                    try:
-                        os.killpg(self.proc.pid, signal.SIGTERM)
-                    except (ProcessLookupError, PermissionError, OSError):
-                        with contextlib.suppress(ProcessLookupError):
-                            self.proc.terminate()
-                else:
+        if os.name == "posix" and self.proc.pid:
+            with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                os.killpg(self.proc.pid, signal.SIGTERM)
+        if terminate and self.proc.returncode is None:
+            if os.name != "posix":
+                with contextlib.suppress(ProcessLookupError):
+                    self.proc.terminate()
+            try:
+                await asyncio.wait_for(self.proc.wait(), timeout=3.0)
+            except TimeoutError:
+                if os.name != "posix":
                     with contextlib.suppress(ProcessLookupError):
-                        self.proc.terminate()
-                try:
-                    await asyncio.wait_for(self.proc.wait(), timeout=3.0)
-                except TimeoutError:
-                    if os.name == "posix" and self.proc.pid:
-                        try:
-                            os.killpg(self.proc.pid, signal.SIGKILL)
-                        except (ProcessLookupError, PermissionError, OSError):
-                            with contextlib.suppress(ProcessLookupError):
-                                self.proc.kill()
-                    else:
-                        with contextlib.suppress(ProcessLookupError):
-                            self.proc.kill()
-                    with contextlib.suppress(TimeoutError, Exception):
-                        await asyncio.wait_for(self.proc.wait(), timeout=3.0)
+                        self.proc.kill()
+        if os.name == "posix" and self.proc.pid:
+            with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                os.killpg(self.proc.pid, signal.SIGKILL)
+        if terminate and self.proc.returncode is None:
+            with contextlib.suppress(TimeoutError, Exception):
+                await asyncio.wait_for(self.proc.wait(), timeout=3.0)
+        transport = getattr(self.proc, "_transport", None)
+        if transport is not None:
+            with contextlib.suppress(Exception):
+                transport.close()
         if self._scratch_dir is not None:
             with contextlib.suppress(Exception):
                 self._scratch_dir.cleanup()

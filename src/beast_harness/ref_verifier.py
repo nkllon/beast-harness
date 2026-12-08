@@ -258,8 +258,10 @@ class PublishedRefVerifier:
     def _has_registered_worktree_dirs_locked(self, cache_dir: Path) -> bool:
         """Inspect `<cache_dir>/worktrees/*` directly without relying on `git`."""
         wt_admin_dir = cache_dir / "worktrees"
-        if not wt_admin_dir.exists() or not wt_admin_dir.is_dir():
+        if not wt_admin_dir.exists():
             return False
+        if not wt_admin_dir.is_dir():
+            return True
         try:
             entries = list(wt_admin_dir.iterdir())
         except OSError:
@@ -275,8 +277,10 @@ class PublishedRefVerifier:
                 return True
             if not raw_gitdir:
                 return True
-            target_dir = Path(raw_gitdir).parent
-            if target_dir.exists():
+            gitdir_path = Path(raw_gitdir)
+            if not gitdir_path.is_absolute():
+                gitdir_path = (entry / gitdir_path).resolve()
+            if gitdir_path.parent.exists():
                 return True
         return False
 
