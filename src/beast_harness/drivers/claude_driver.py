@@ -320,22 +320,25 @@ def _build_isolated_claude_transport(
 
             proc = self._process
             if proc is not None:
+                if os.name == "posix" and proc.pid:
+                    try:
+                        os.killpg(proc.pid, signal.SIGTERM)
+                    except (ProcessLookupError, PermissionError, OSError):
+                        if proc.returncode is None:
+                            with contextlib.suppress(ProcessLookupError, OSError):
+                                proc.terminate()
+                elif proc.returncode is None:
+                    with contextlib.suppress(ProcessLookupError, OSError):
+                        proc.terminate()
                 if proc.returncode is None:
-                    if os.name == "posix" and proc.pid:
-                        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
-                            os.killpg(proc.pid, signal.SIGTERM)
-                    else:
-                        with contextlib.suppress(ProcessLookupError, OSError):
-                            proc.terminate()
                     with contextlib.suppress(Exception), anyio.move_on_after(2.0):
                         await proc.wait()
+                if os.name == "posix" and proc.pid:
+                    with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                        os.killpg(proc.pid, signal.SIGKILL)
                 if proc.returncode is None:
-                    if os.name == "posix" and proc.pid:
-                        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
-                            os.killpg(proc.pid, signal.SIGKILL)
-                    else:
-                        with contextlib.suppress(ProcessLookupError, OSError):
-                            proc.kill()
+                    with contextlib.suppress(ProcessLookupError, OSError):
+                        proc.kill()
                     with contextlib.suppress(Exception), anyio.move_on_after(2.0):
                         await proc.wait()
                 if proc.returncode is not None:
@@ -1073,6 +1076,7 @@ class ClaudeSdkDriver:
         self._default_effort = default_effort.strip() or _DEFAULT_CLAUDE_SDK_EFFORT
         self._runs: dict[str, DriverRunResult] = {}
         self._active_runs: dict[str, _ActiveClaudeRun] = {}
+        self._resolved_session_ids: dict[str, str] = {}
 
     def _which_cli(self) -> str | None:
         if self._base_env is not None and "PATH" in self._base_env:
@@ -1425,6 +1429,7 @@ class ClaudeSdkDriver:
         else:
             cas, query_kwargs, resolved_session_id, stderr_lines, secret_values = prepared
 
+        initial_session_id = resolved_session_id
         transport = query_kwargs.get("transport")
         if active_state is not None:
             active_state.transport = transport
@@ -1471,6 +1476,8 @@ class ClaudeSdkDriver:
                 elif isinstance(msg, cas.ResultMessage):
                     if msg.session_id:
                         resolved_session_id = str(msg.session_id)
+                        if initial_session_id and resolved_session_id != initial_session_id:
+                            self._resolved_session_ids[initial_session_id] = resolved_session_id
                     if msg.result:
                         final_result_text = str(msg.result)
                     if isinstance(msg.structured_output, dict):
@@ -1806,6 +1813,29 @@ class ClaudeSdkDriver:
         prompt: str,
         facets: dict[str, Any],
     ) -> DriverRunResult:
+        active = self._active_runs.get(session.latest_run_id)
+        if active is not None:
+            if not active.done.is_set():
+                raise HarnessError(
+                    "Cannot send follow-up while an active Claude run is still executing; "
+                    "wait for completion or cancel the active run first."
+                )
+            self._active_runs.pop(session.latest_run_id, None)
+            if active.result is not None and active.result.native_agent_id:
+                self._resolved_session_ids[session.native_agent_id] = active.result.native_agent_id
+
+        completed = self._runs.get(session.latest_run_id)
+        if (
+            completed is not None
+            and completed.native_agent_id
+            and completed.native_agent_id != session.native_agent_id
+        ):
+            self._resolved_session_ids[session.native_agent_id] = completed.native_agent_id
+
+        resume_id = self._resolved_session_ids.get(
+            session.native_agent_id,
+            session.native_agent_id,
+        )
         merged_facets = {**session.facets, **facets}
         effective_prompt = (
             f"{prompt}{_OBSERVE_GUARDRAIL}"
@@ -1817,7 +1847,7 @@ class ClaudeSdkDriver:
             posture=session.posture,
             facets=merged_facets,
             prompt=effective_prompt,
-            resume_session_id=session.native_agent_id,
+            resume_session_id=resume_id,
         )
 
     async def poll_run(self, *, session: SessionRecord) -> DriverRunResult:

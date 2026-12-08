@@ -165,10 +165,8 @@ def _classify_git_error(stderr: str, *, timed_out: bool = False) -> str:
             "invalid username or token",
             "permission denied",
             "terminal prompts disabled",
-            "401",
-            "403",
         )
-    ):
+    ) or re.search(r"\b(?:401|403)\b", lowered):
         return "auth_failed"
     if any(
         tok in lowered
@@ -805,9 +803,11 @@ class PublishedRefVerifier:
             env = self._git_env()
             for cache_repo in bare_cache_root.glob("*.git"):
                 with _cache_flock(cache_repo):
-                    subprocess.run(
-                        ["git", "--git-dir", str(cache_repo), "worktree", "prune"],
-                        check=False,
-                        capture_output=True,
-                        env=env,
-                    )
+                    with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+                        subprocess.run(
+                            ["git", "--git-dir", str(cache_repo), "worktree", "prune"],
+                            check=False,
+                            capture_output=True,
+                            timeout=15.0,
+                            env=env,
+                        )

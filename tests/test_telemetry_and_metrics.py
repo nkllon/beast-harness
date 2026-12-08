@@ -783,3 +783,70 @@ async def test_claude_isolated_transport_force_close_reaps_subprocess_and_timeou
     assert res.state == RunState.ERROR
     assert res.driver_phase == "timed_out"
     assert calls == ["force_close"]
+
+
+@pytest.mark.asyncio
+async def test_claude_force_close_kills_surviving_descendant_after_leader_exits(
+    tmp_path: Path,
+) -> None:
+    """Verify force_close() kills surviving process-group descendants even after leader exits."""
+    if os.name != "posix":
+        pytest.skip("POSIX process-group killpg test")
+    import sys
+    import time
+
+    import anyio
+
+    from beast_harness.drivers.claude_driver import _build_isolated_claude_transport
+
+    drv = ClaudeSdkDriver(
+        secrets=EnvSecretProvider({"ANTHROPIC_API_KEY": "sk-ant-descendant"}),
+        state_root=tmp_path / "claude_desc",
+        base_env={"PATH": os.environ.get("PATH", "/usr/bin:/bin")},
+    )
+    opts = drv.build_agent_options(
+        workspace_path=None,
+        posture=ExecutionPosture.OBSERVE_ONLY,
+        facets={},
+        api_key="sk-ant-descendant",
+    )
+    transport = _build_isolated_claude_transport(
+        "descendant test",
+        opts,
+        base_env={"PATH": os.environ.get("PATH", "/usr/bin:/bin")},
+    )
+    pid_file = tmp_path / "child.pid"
+    leader_script = (
+        "import pathlib, subprocess, sys; "
+        f"p = subprocess.Popen([sys.executable, '-c', 'import signal, time; "
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)']); "
+        f"pathlib.Path({str(pid_file)!r}).write_text(str(p.pid)); "
+        "sys.exit(0)"
+    )
+    proc = await anyio.open_process(
+        [sys.executable, "-c", leader_script],
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        start_new_session=True,
+    )
+    await proc.wait()
+    assert proc.returncode == 0
+    child_pid = int(pid_file.read_text().strip())
+    # Confirm descendant is still alive after leader exited
+    os.kill(child_pid, 0)
+
+    transport._process = proc
+    await transport.force_close()
+
+    # Wait briefly for kernel to reap SIGKILLed descendant
+    deadline = time.monotonic() + 2.0
+    alive = True
+    while time.monotonic() < deadline:
+        try:
+            os.kill(child_pid, 0)
+        except ProcessLookupError:
+            alive = False
+            break
+        await asyncio.sleep(0.05)
+    assert alive is False, f"Descendant PID {child_pid} survived force_close()"

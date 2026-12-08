@@ -625,10 +625,28 @@ class CodexAppServerDriver:
             with contextlib.suppress(OSError):
                 codex_home.chmod(0o700)
             auth_path = codex_home / "auth.json"
-            auth_path.write_text(
-                json.dumps({"OPENAI_API_KEY": secret_val}),
-                encoding="utf-8",
-            )
+            tmp_auth = codex_home / f".auth.{uuid.uuid4().hex[:8]}.tmp"
+            payload = json.dumps({"OPENAI_API_KEY": secret_val})
+            try:
+                fd = os.open(
+                    tmp_auth,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                    0o600,
+                )
+                try:
+                    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                        fh.write(payload)
+                except BaseException:
+                    with contextlib.suppress(OSError):
+                        os.close(fd)
+                    raise
+                with contextlib.suppress(OSError):
+                    tmp_auth.chmod(0o600)
+                os.replace(tmp_auth, auth_path)
+            except BaseException:
+                with contextlib.suppress(OSError):
+                    tmp_auth.unlink(missing_ok=True)
+                raise
             with contextlib.suppress(OSError):
                 auth_path.chmod(0o600)
             env["CODEX_HOME"] = str(codex_home)
