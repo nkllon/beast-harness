@@ -1245,8 +1245,13 @@ async def test_claude_sdk_tool_confinement_disables_skills_and_defaults_effort(
     import claude_agent_sdk as cas
     from claude_agent_sdk.types import _configure_can_use_tool
 
-    from beast_harness.drivers.claude_driver import ClaudeSdkDriver
+    from beast_harness.drivers.claude_driver import (
+        _DEFAULT_CLAUDE_TURN_TIMEOUT_SECONDS,
+        ClaudeSdkDriver,
+    )
     from beast_harness.secrets import ChainedSecretProvider, EnvSecretProvider
+
+    assert _DEFAULT_CLAUDE_TURN_TIMEOUT_SECONDS == 600.0
 
     ws_dir = tmp_path / "pinned_wt"
     ws_dir.mkdir()
