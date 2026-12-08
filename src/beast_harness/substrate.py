@@ -33,6 +33,7 @@ from beast_harness.secrets import (
     ensure_chained_secret_provider,
     scrub_driver_env,
 )
+from beast_harness.telemetry import METRICS, bind_trace_context, ensure_trace_id, start_span
 from beast_harness.types import (
     BH_NS,
     CapabilityValidationError,
@@ -92,6 +93,9 @@ class HarnessSubstrate:
                 normalized_admitted[str(ep_id)] = frozenset(cleaned)
         self._admitted_digests = normalized_admitted
         self._caller_inbox_notifier = caller_inbox_notifier
+        self._active_tracked_sessions: dict[str, str] = {}
+        for drv_id in self._drivers_by_id:
+            METRICS.register_endpoint(drv_id)
 
     async def _all_endpoints(self) -> list[EndpointDescriptor]:
         endpoints_by_id: dict[str, EndpointDescriptor] = {}
@@ -221,75 +225,116 @@ class HarnessSubstrate:
             facets_dict["extra_repos"] = verified_extras
 
         session_id = f"bh-{uuid.uuid4().hex[:12]}"
-        verified_ref: VerifiedRepoRef | None = None
-        if repo_url is not None:
-            verified_ref = await asyncio.to_thread(
-                self._ref_verifier.verify_published_ref,
-                repo_url,
-                ref,
-                base_ref=base_ref,
-            )
-            needs_local_wt = (
-                f"{BH_NS}LocalDetachedWorktree" in endpoint.capabilities
+        trace_id = ensure_trace_id()
+        worktree_mode = (
+            "local_detached_worktree"
+            if (
+                repo_url is not None
+                and f"{BH_NS}LocalDetachedWorktree" in endpoint.capabilities
                 and f"{BH_NS}RemoteGitShaMount" not in endpoint.capabilities
             )
-            if needs_local_wt:
-                writable_wt = (
-                    resolved_posture == ExecutionPosture.PROPOSE_DIFF and not independent_review
-                )
-                verified_ref = await asyncio.to_thread(
-                    self._ref_verifier.materialize_worktree,
-                    verified_ref,
-                    session_id=session_id,
-                    writable=writable_wt,
-                )
-        else:
-            supports_repo_free = f"{BH_NS}RepoFreePrompt" in endpoint.capabilities or bool(
-                endpoint.legacy_capability_tags
-            )
-            if not supports_repo_free:
-                raise CapabilityValidationError(
-                    f"Endpoint {endpoint.endpoint_id!r} requires a published repo_url/ref."
-                )
+            else ("remote_git_sha_mount" if repo_url is not None else "repo_free_prompt")
+        )
+        prompt_bytes = len(prompt.encode("utf-8"))
+        with start_span(
+            "harness_start",
+            trace_id=trace_id,
+            attributes={
+                "session_id": session_id,
+                "endpoint_id": endpoint.endpoint_id,
+                "driver_id": endpoint.driver_id,
+                "repo_url": repo_url,
+                "prompt_bytes": prompt_bytes,
+                "estimated_tokens": max(1, prompt_bytes // 4),
+                "worktree_mode": worktree_mode,
+            },
+        ) as span:
+            verified_ref: VerifiedRepoRef | None = None
+            try:
+                if repo_url is not None:
+                    verified_ref = await asyncio.to_thread(
+                        self._ref_verifier.verify_published_ref,
+                        repo_url,
+                        ref,
+                        base_ref=base_ref,
+                    )
+                    span.set_attribute("commit_sha", verified_ref.commit_sha)
+                    if verified_ref.base_sha:
+                        span.set_attribute("base_sha", verified_ref.base_sha)
+                    needs_local_wt = (
+                        f"{BH_NS}LocalDetachedWorktree" in endpoint.capabilities
+                        and f"{BH_NS}RemoteGitShaMount" not in endpoint.capabilities
+                    )
+                    if needs_local_wt:
+                        writable_wt = (
+                            resolved_posture == ExecutionPosture.PROPOSE_DIFF
+                            and not independent_review
+                        )
+                        verified_ref = await asyncio.to_thread(
+                            self._ref_verifier.materialize_worktree,
+                            verified_ref,
+                            session_id=session_id,
+                            writable=writable_wt,
+                        )
+                else:
+                    supports_repo_free = f"{BH_NS}RepoFreePrompt" in endpoint.capabilities or bool(
+                        endpoint.legacy_capability_tags
+                    )
+                    if not supports_repo_free:
+                        raise CapabilityValidationError(
+                            f"Endpoint {endpoint.endpoint_id!r} requires a published repo_url/ref.",
+                            trace_id=trace_id,
+                        )
 
-        driver = self._resolve_driver(endpoint.driver_id)
-        try:
-            initial = await driver.start_run(
-                endpoint=endpoint,
-                prompt=prompt,
+                driver = self._resolve_driver(endpoint.driver_id)
+                try:
+                    initial = await driver.start_run(
+                        endpoint=endpoint,
+                        prompt=prompt,
+                        repo_ref=verified_ref,
+                        posture=resolved_posture,
+                        facets=facets_dict,
+                        independent_review=independent_review,
+                    )
+                except BaseException:
+                    if verified_ref and verified_ref.local_worktree_path:
+                        await asyncio.to_thread(
+                            self._ref_verifier.cleanup_worktree,
+                            verified_ref.local_worktree_path,
+                        )
+                    raise
+            except HarnessError as exc:
+                if not exc.trace_id:
+                    exc.trace_id = trace_id
+                span.set_error(type(exc).__name__, exc.error_reason or type(exc).__name__)
+                raise
+
+            record = self._ledger.create_session(
+                session_id=session_id,
+                endpoint_id=endpoint.endpoint_id,
+                driver_id=endpoint.driver_id,
                 repo_ref=verified_ref,
                 posture=resolved_posture,
-                facets=facets_dict,
                 independent_review=independent_review,
+                facets=facets_dict,
+                initial_run=initial,
+                trace_id=trace_id,
             )
-        except BaseException:
-            if verified_ref and verified_ref.local_worktree_path:
-                await asyncio.to_thread(
-                    self._ref_verifier.cleanup_worktree,
-                    verified_ref.local_worktree_path,
+            METRICS.register_endpoint(endpoint.endpoint_id)
+            if not initial.state.is_terminal:
+                self._active_tracked_sessions[session_id] = endpoint.endpoint_id
+                METRICS.inc_sessions_active(endpoint.endpoint_id)
+            span.set_attribute("status", record.status.value)
+            if record.status.is_terminal:
+                should_release_wt = (
+                    independent_review or f"{BH_NS}FollowUpRunQueue" not in endpoint.capabilities
                 )
-            raise
-
-        record = self._ledger.create_session(
-            session_id=session_id,
-            endpoint_id=endpoint.endpoint_id,
-            driver_id=endpoint.driver_id,
-            repo_ref=verified_ref,
-            posture=resolved_posture,
-            independent_review=independent_review,
-            facets=facets_dict,
-            initial_run=initial,
-        )
-        if record.status.is_terminal:
-            should_release_wt = (
-                independent_review or f"{BH_NS}FollowUpRunQueue" not in endpoint.capabilities
-            )
-            record = await self._finalize_terminal_session(
-                record,
-                initial,
-                release_worktree=should_release_wt,
-            )
-        return record
+                record = await self._finalize_terminal_session(
+                    record,
+                    initial,
+                    release_worktree=should_release_wt,
+                )
+            return record
 
     async def _should_release_worktree_on_turn_end(self, session: SessionRecord) -> bool:
         if session.independent_review:
@@ -307,6 +352,9 @@ class HarnessSubstrate:
         *,
         release_worktree: bool = True,
     ) -> SessionRecord:
+        tracked_ep = self._active_tracked_sessions.pop(session.session_id, None)
+        if tracked_ep is not None:
+            METRICS.dec_sessions_active(tracked_ep)
         clear_wt = False
         if release_worktree and session.worktree_path:
             await asyncio.to_thread(self._ref_verifier.cleanup_worktree, session.worktree_path)
@@ -348,7 +396,8 @@ class HarnessSubstrate:
             facets_dict["extra_repos"] = verified_extras
 
         driver = self._resolve_driver(session.driver_id)
-        res = await driver.send_followup(session=session, prompt=prompt, facets=facets_dict)
+        with bind_trace_context(session.trace_id):
+            res = await driver.send_followup(session=session, prompt=prompt, facets=facets_dict)
         if res.state.is_terminal:
             release = await self._should_release_worktree_on_turn_end(session)
             return await self._finalize_terminal_session(
@@ -356,6 +405,9 @@ class HarnessSubstrate:
                 res,
                 release_worktree=release,
             )
+        if session.session_id not in self._active_tracked_sessions:
+            self._active_tracked_sessions[session.session_id] = session.endpoint_id
+            METRICS.inc_sessions_active(session.endpoint_id)
         return self._ledger.update_from_driver_result(session_id, res)
 
     async def status(self, session_id: str) -> SessionRecord:

@@ -7,7 +7,9 @@ import contextlib
 import json
 import os
 import shutil
+import signal
 import tempfile
+import time
 import uuid
 from collections import deque
 from collections.abc import Mapping, Sequence
@@ -20,6 +22,7 @@ from beast_harness.secrets import (
     ensure_chained_secret_provider,
     scrub_driver_env,
 )
+from beast_harness.telemetry import METRICS, get_current_trace_id, redact_secrets, start_span
 from beast_harness.types import (
     BH_NS,
     DriverRunResult,
@@ -71,10 +74,12 @@ class _CodexJsonRpcConnection:
         *,
         posture: ExecutionPosture,
         scratch_dir: tempfile.TemporaryDirectory[str] | None = None,
+        secret_values: Sequence[str] = (),
     ) -> None:
         self.proc = proc
         self.posture = posture
         self._scratch_dir = scratch_dir
+        self._secret_values: tuple[str, ...] = tuple(s for s in secret_values if s)
         self._next_id = 1
         self._write_lock = asyncio.Lock()
         self._pending: dict[int | str, asyncio.Future[dict[str, Any]]] = {}
@@ -85,21 +90,52 @@ class _CodexJsonRpcConnection:
         self.audit_events: list[dict[str, Any]] = []
         self.stderr_tail: deque[str] = deque(maxlen=64)
         self.protocol_error: str | None = None
+        self.started_monotonic: float = time.monotonic()
+        self.last_event_monotonic: float = self.started_monotonic
         self._stderr_task = asyncio.create_task(self._stderr_drain_loop())
         self._reader_task = asyncio.create_task(self._read_loop())
+
+    def _redact(self, text: str) -> str:
+        return redact_secrets(text, self._secret_values)
 
     async def _stderr_drain_loop(self) -> None:
         if self.proc.stderr is None:
             return
+        max_line_bytes = 16384
+        buf = bytearray()
+        dropping = False
         try:
             while True:
                 chunk = await self.proc.stderr.read(4096)
                 if not chunk:
                     break
-                for line in chunk.decode("utf-8", errors="replace").splitlines():
-                    stripped = line.strip()
+                start = 0
+                while start < len(chunk):
+                    nl = chunk.find(b"\n", start)
+                    if nl == -1:
+                        part = chunk[start:]
+                        if not dropping:
+                            room = max_line_bytes - len(buf)
+                            if room > 0:
+                                buf.extend(part[:room])
+                            if len(part) > room:
+                                dropping = True
+                        break
+                    part = chunk[start:nl]
+                    if not dropping:
+                        room = max_line_bytes - len(buf)
+                        if room > 0:
+                            buf.extend(part[:room])
+                    stripped = bytes(buf).decode("utf-8", errors="replace").strip()
+                    buf.clear()
+                    dropping = False
                     if stripped:
-                        self.stderr_tail.append(stripped[:512])
+                        self.stderr_tail.append(self._redact(stripped)[:512])
+                    start = nl + 1
+            if buf:
+                stripped = bytes(buf).decode("utf-8", errors="replace").strip()
+                if stripped:
+                    self.stderr_tail.append(self._redact(stripped)[:512])
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -128,17 +164,30 @@ class _CodexJsonRpcConnection:
         msg: dict[str, Any] = {"id": req_id, "method": method}
         if params is not None:
             msg["params"] = params
+        deadline = time.monotonic() + max(0.05, timeout)
         try:
-            await self._send_json(msg)
-            return await asyncio.wait_for(fut, timeout=timeout)
+            rem_send = deadline - time.monotonic()
+            if rem_send <= 0:
+                raise TimeoutError
+            await asyncio.wait_for(self._send_json(msg), timeout=rem_send)
+            rem_wait = deadline - time.monotonic()
+            if rem_wait <= 0:
+                raise TimeoutError
+            return await asyncio.wait_for(fut, timeout=rem_wait)
         finally:
             self._pending.pop(req_id, None)
 
-    async def notify(self, method: str, params: dict[str, Any] | None = None) -> None:
+    async def notify(
+        self,
+        method: str,
+        params: dict[str, Any] | None = None,
+        *,
+        timeout: float = 15.0,
+    ) -> None:
         msg: dict[str, Any] = {"method": method}
         if params is not None:
             msg["params"] = params
-        await self._send_json(msg)
+        await asyncio.wait_for(self._send_json(msg), timeout=max(0.05, timeout))
 
     async def _handle_server_request(self, msg: dict[str, Any]) -> None:
         req_id = msg["id"]
@@ -188,6 +237,7 @@ class _CodexJsonRpcConnection:
     def _handle_notification(self, msg: dict[str, Any]) -> None:
         method = str(msg.get("method") or "")
         params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+        self.last_event_monotonic = time.monotonic()
 
         if method == "item/agentMessage/delta":
             item_id = str(params.get("itemId") or "default")
@@ -226,9 +276,11 @@ class _CodexJsonRpcConnection:
         elif method == "error":
             err_obj = params.get("error")
             if isinstance(err_obj, dict):
-                self.protocol_error = str(err_obj.get("message") or err_obj)
+                self.protocol_error = self._redact(str(err_obj.get("message") or err_obj))
             else:
-                self.protocol_error = str(err_obj or params or "Codex app-server error")
+                self.protocol_error = self._redact(
+                    str(err_obj or params or "Codex app-server error")
+                )
 
     async def _read_loop(self) -> None:
         assert self.proc.stdout is not None
@@ -256,7 +308,9 @@ class _CodexJsonRpcConnection:
                         if "error" in msg and msg["error"] is not None:
                             err = msg["error"]
                             detail = err.get("message") if isinstance(err, dict) else str(err)
-                            fut.set_exception(HarnessError(f"Codex JSON-RPC error: {detail}"))
+                            fut.set_exception(
+                                HarnessError(f"Codex JSON-RPC error: {self._redact(str(detail))}")
+                            )
                         else:
                             res = msg.get("result")
                             fut.set_result(res if isinstance(res, dict) else {"value": res})
@@ -284,30 +338,54 @@ class _CodexJsonRpcConnection:
                     }
                 self.turn_done.set()
 
+    def build_diagnostics(
+        self, *, phase: str, turn_timeout_seconds: float | None = None
+    ) -> dict[str, Any]:
+        now = time.monotonic()
+        return {
+            "phase": phase,
+            "elapsed_seconds": round(max(0.0, now - self.started_monotonic), 2),
+            "last_activity_seconds_ago": round(max(0.0, now - self.last_event_monotonic), 2),
+            "turn_timeout_seconds": turn_timeout_seconds,
+            "tool_call_count": len(self.audit_events),
+            "stderr_tail": [line[:256] for line in list(self.stderr_tail)[-10:]],
+        }
+
     def build_result(
         self,
         *,
         thread_id: str,
         turn_id: str,
         expect_structured: bool,
+        turn_timeout_seconds: float | None = None,
+        trace_id: str | None = None,
     ) -> DriverRunResult:
         if not self.turn_done.is_set():
+            phase = (
+                "streaming" if (self.delta_chunks or self.completed_messages) else "awaiting_model"
+            )
             return DriverRunResult(
                 native_agent_id=thread_id,
                 run_id=turn_id,
                 state=RunState.RUNNING,
                 audit_events=list(self.audit_events),
+                trace_id=trace_id,
+                driver_phase=phase,
+                driver_diagnostics=self.build_diagnostics(
+                    phase=phase,
+                    turn_timeout_seconds=turn_timeout_seconds,
+                ),
             )
 
         turn = self.final_turn or {"status": "completed"}
         state = _map_codex_turn_status(str(turn.get("status") or "completed"))
         err_detail: str | None = None
         if isinstance(turn.get("error"), dict):
-            err_detail = str(turn["error"].get("message") or turn["error"])
+            err_detail = self._redact(str(turn["error"].get("message") or turn["error"]))
         elif turn.get("error"):
-            err_detail = str(turn["error"])
+            err_detail = self._redact(str(turn["error"]))
         elif self.protocol_error and state == RunState.ERROR:
-            err_detail = self.protocol_error
+            err_detail = self._redact(self.protocol_error)
 
         if self.completed_messages:
             answer: str | None = "\n".join(self.completed_messages).strip()
@@ -329,6 +407,7 @@ class _CodexJsonRpcConnection:
                         structured = parsed
                         break
 
+        final_phase = "completed" if state == RunState.FINISHED else state.value
         return DriverRunResult(
             native_agent_id=thread_id,
             run_id=turn_id,
@@ -337,28 +416,45 @@ class _CodexJsonRpcConnection:
             structured_output=structured,
             audit_events=list(self.audit_events),
             error_detail=err_detail,
+            trace_id=trace_id,
+            driver_phase=final_phase,
+            driver_diagnostics=self.build_diagnostics(
+                phase=final_phase,
+                turn_timeout_seconds=turn_timeout_seconds,
+            ),
         )
 
     async def close(self) -> None:
         self._reader_task.cancel()
         self._stderr_task.cancel()
         with contextlib.suppress(asyncio.CancelledError, Exception):
-            await self._reader_task
-        with contextlib.suppress(asyncio.CancelledError, Exception):
-            await self._stderr_task
+            await asyncio.wait({self._reader_task, self._stderr_task}, timeout=2.0)
         if self.proc.stdin is not None:
             with contextlib.suppress(Exception):
                 self.proc.stdin.close()
+        if os.name == "posix" and self.proc.pid:
+            with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                os.killpg(self.proc.pid, signal.SIGTERM)
         if self.proc.returncode is None:
-            with contextlib.suppress(ProcessLookupError):
-                self.proc.terminate()
+            if os.name != "posix":
+                with contextlib.suppress(ProcessLookupError):
+                    self.proc.terminate()
             try:
                 await asyncio.wait_for(self.proc.wait(), timeout=3.0)
             except TimeoutError:
-                with contextlib.suppress(ProcessLookupError):
-                    self.proc.kill()
-                with contextlib.suppress(Exception):
-                    await self.proc.wait()
+                if os.name != "posix":
+                    with contextlib.suppress(ProcessLookupError):
+                        self.proc.kill()
+        if os.name == "posix" and self.proc.pid:
+            with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                os.killpg(self.proc.pid, signal.SIGKILL)
+        if self.proc.returncode is None:
+            with contextlib.suppress(TimeoutError, Exception):
+                await asyncio.wait_for(self.proc.wait(), timeout=3.0)
+        transport = getattr(self.proc, "_transport", None)
+        if transport is not None:
+            with contextlib.suppress(Exception):
+                transport.close()
         if self._scratch_dir is not None:
             with contextlib.suppress(Exception):
                 self._scratch_dir.cleanup()
@@ -372,6 +468,12 @@ class _ActiveCodexTurn:
     conn: _CodexJsonRpcConnection
     expect_structured: bool
     closed: bool = field(default=False)
+    turn_timeout_seconds: float = 300.0
+    trace_id: str | None = None
+    model: str | None = None
+    prompt_bytes: int = 0
+    watchdog_task: asyncio.Task[None] | None = None
+    timed_out: bool = False
 
 
 class CodexAppServerDriver:
@@ -512,8 +614,10 @@ class CodexAppServerDriver:
             if self._base_env is not None
             else scrub_driver_env(os.environ)
         )
+        secret_values: list[str] = []
         if self._secrets.has_secret(self._secret_key_name):
             secret_val = self._secrets.require_secret(self._secret_key_name)
+            secret_values.append(secret_val)
             env[self._secret_key_name] = secret_val
             env["OPENAI_API_KEY"] = secret_val
             env["CODEX_API_KEY"] = secret_val
@@ -521,10 +625,28 @@ class CodexAppServerDriver:
             with contextlib.suppress(OSError):
                 codex_home.chmod(0o700)
             auth_path = codex_home / "auth.json"
-            auth_path.write_text(
-                json.dumps({"OPENAI_API_KEY": secret_val}),
-                encoding="utf-8",
-            )
+            tmp_auth = codex_home / f".auth.{uuid.uuid4().hex[:8]}.tmp"
+            payload = json.dumps({"OPENAI_API_KEY": secret_val})
+            try:
+                fd = os.open(
+                    tmp_auth,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                    0o600,
+                )
+                try:
+                    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                        fh.write(payload)
+                except BaseException:
+                    with contextlib.suppress(OSError):
+                        os.close(fd)
+                    raise
+                with contextlib.suppress(OSError):
+                    tmp_auth.chmod(0o600)
+                os.replace(tmp_auth, auth_path)
+            except BaseException:
+                with contextlib.suppress(OSError):
+                    tmp_auth.unlink(missing_ok=True)
+                raise
             with contextlib.suppress(OSError):
                 auth_path.chmod(0o600)
             env["CODEX_HOME"] = str(codex_home)
@@ -557,13 +679,19 @@ class CodexAppServerDriver:
                 cwd=effective_cwd,
                 env=env,
                 limit=8 * 1024 * 1024,
+                start_new_session=(os.name == "posix"),
             )
         except Exception as exc:
             if scratch is not None:
                 scratch.cleanup()
             raise HarnessError(f"Failed to launch codex app-server: {exc}") from exc
 
-        conn = _CodexJsonRpcConnection(proc, posture=posture, scratch_dir=scratch)
+        conn = _CodexJsonRpcConnection(
+            proc,
+            posture=posture,
+            scratch_dir=scratch,
+            secret_values=secret_values,
+        )
         try:
             await conn.request(
                 "initialize",
@@ -578,8 +706,9 @@ class CodexAppServerDriver:
                 timeout=30.0,
             )
             await conn.notify("initialized")
-        except Exception:
-            await conn.close()
+        except BaseException:
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(asyncio.shield(conn.close()), timeout=5.0)
             raise
         return conn, effective_cwd
 
@@ -599,11 +728,81 @@ class CodexAppServerDriver:
             },
         )
 
+    def _start_timeout_watchdog(self, active: _ActiveCodexTurn) -> None:
+        async def _watch() -> None:
+            with start_span(
+                "driver_turn",
+                trace_id=active.trace_id,
+                attributes={
+                    "endpoint_id": "codex-app-server",
+                    "driver_id": "codex-app-server",
+                    "model": active.model or "codex-default",
+                    "prompt_bytes": active.prompt_bytes,
+                    "estimated_tokens": max(1, active.prompt_bytes // 4),
+                    "turn_timeout_seconds": active.turn_timeout_seconds,
+                },
+            ) as span:
+                try:
+                    await asyncio.wait_for(
+                        active.conn.turn_done.wait(),
+                        timeout=active.turn_timeout_seconds,
+                    )
+                    res = await self._finalize_active_turn(active)
+                    elapsed = time.monotonic() - active.conn.started_monotonic
+                    span.set_attribute("status", res.state.value)
+                    span.set_attribute("duration_seconds", round(elapsed, 2))
+                    span.set_attribute("tool_call_count", len(res.audit_events))
+                    METRICS.observe_driver_turn(
+                        endpoint="codex-app-server",
+                        status=res.state.value,
+                        duration_seconds=elapsed,
+                    )
+                except TimeoutError:
+                    active.timed_out = True
+                    elapsed = round(max(0.0, time.monotonic() - active.conn.started_monotonic), 2)
+                    METRICS.inc_driver_retry(endpoint="codex-app-server", reason="timeout")
+                    METRICS.observe_driver_turn(
+                        endpoint="codex-app-server",
+                        status=RunState.ERROR.value,
+                        duration_seconds=elapsed,
+                    )
+                    span.add_event(
+                        "driver_timeout",
+                        {"duration_seconds": elapsed, "retry_reason": "timeout"},
+                    )
+                    span.set_error("TimeoutError", "timeout")
+                    timed_out_res = DriverRunResult(
+                        native_agent_id=active.thread_id,
+                        run_id=active.turn_id,
+                        state=RunState.ERROR,
+                        audit_events=list(active.conn.audit_events),
+                        error_detail=(
+                            f"Codex turn {active.turn_id!r} timed out after "
+                            f"{active.turn_timeout_seconds:.1f}s (elapsed={elapsed}s)."
+                        ),
+                        trace_id=active.trace_id,
+                        driver_phase="timed_out",
+                        driver_diagnostics=active.conn.build_diagnostics(
+                            phase="timed_out",
+                            turn_timeout_seconds=active.turn_timeout_seconds,
+                        ),
+                    )
+                    self._completed_runs[active.turn_id] = timed_out_res
+                    await self._interrupt_and_close(active)
+                except asyncio.CancelledError:
+                    raise
+
+        active.watchdog_task = asyncio.create_task(_watch())
+
     async def _finalize_active_turn(self, active: _ActiveCodexTurn) -> DriverRunResult:
+        if active.timed_out and active.turn_id in self._completed_runs:
+            return self._completed_runs[active.turn_id]
         res = active.conn.build_result(
             thread_id=active.thread_id,
             turn_id=active.turn_id,
             expect_structured=active.expect_structured,
+            turn_timeout_seconds=active.turn_timeout_seconds,
+            trace_id=active.trace_id,
         )
         if res.state.is_terminal and not active.closed:
             active.closed = True
@@ -634,6 +833,8 @@ class CodexAppServerDriver:
         sandbox_mode, sandbox_policy = self._sandbox_params(posture, effective_cwd)
         expect_structured = isinstance(facets.get("structured_output_schema"), dict)
 
+        timeout_s = float(facets.get("turn_timeout_seconds") or 300.0)
+        turn_started = time.monotonic()
         try:
             thread_params: dict[str, Any] = {
                 "cwd": effective_cwd,
@@ -665,34 +866,48 @@ class CodexAppServerDriver:
             if expect_structured:
                 turn_params["outputSchema"] = facets["structured_output_schema"]
 
-            turn_resp = await conn.request("turn/start", turn_params, timeout=30.0)
+            turn_started = time.monotonic()
+            turn_resp = await conn.request("turn/start", turn_params, timeout=min(30.0, timeout_s))
             turn_obj = turn_resp.get("turn") if isinstance(turn_resp, dict) else None
             turn_id = str(
                 (turn_obj.get("id") if isinstance(turn_obj, dict) else None)
                 or f"{thread_id}-turn-1"
             )
-        except Exception:
-            await conn.close()
+        except BaseException:
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(asyncio.shield(conn.close()), timeout=5.0)
             raise
 
+        remaining_timeout = max(0.1, timeout_s - (time.monotonic() - turn_started))
+        trace_id = get_current_trace_id()
         active = _ActiveCodexTurn(
             thread_id=thread_id,
             turn_id=turn_id,
             conn=conn,
             expect_structured=expect_structured,
+            turn_timeout_seconds=remaining_timeout,
+            trace_id=trace_id,
+            model=str(facets.get("model") or "") or None,
+            prompt_bytes=len(effective_prompt.encode("utf-8")),
         )
         self._active_turns[thread_id] = active
+        self._start_timeout_watchdog(active)
 
         if facets.get("background", True) is not False:
             return DriverRunResult(
                 native_agent_id=thread_id,
                 run_id=turn_id,
                 state=RunState.RUNNING,
+                trace_id=trace_id,
+                driver_phase="awaiting_model",
+                driver_diagnostics=conn.build_diagnostics(
+                    phase="awaiting_model",
+                    turn_timeout_seconds=timeout_s,
+                ),
             )
 
-        timeout_s = float(facets.get("turn_timeout_seconds") or 300.0)
         try:
-            await asyncio.wait_for(conn.turn_done.wait(), timeout=timeout_s)
+            await asyncio.wait_for(conn.turn_done.wait(), timeout=remaining_timeout)
         except TimeoutError as exc:
             await self._interrupt_and_close(active)
             raise HarnessError(f"Codex turn {turn_id!r} timed out after {timeout_s}s.") from exc
@@ -740,6 +955,8 @@ class CodexAppServerDriver:
         sandbox_mode, sandbox_policy = self._sandbox_params(session.posture, effective_cwd)
         expect_structured = isinstance(merged_facets.get("structured_output_schema"), dict)
 
+        timeout_s = float(merged_facets.get("turn_timeout_seconds") or 300.0)
+        turn_started = time.monotonic()
         try:
             resume_params: dict[str, Any] = {
                 "threadId": session.native_agent_id,
@@ -765,34 +982,48 @@ class CodexAppServerDriver:
             if expect_structured:
                 turn_params["outputSchema"] = merged_facets["structured_output_schema"]
 
-            turn_resp = await conn.request("turn/start", turn_params, timeout=30.0)
+            turn_started = time.monotonic()
+            turn_resp = await conn.request("turn/start", turn_params, timeout=min(30.0, timeout_s))
             turn_obj = turn_resp.get("turn") if isinstance(turn_resp, dict) else None
             turn_id = str(
                 (turn_obj.get("id") if isinstance(turn_obj, dict) else None)
                 or f"{session.native_agent_id}-turn-{uuid.uuid4().hex[:6]}"
             )
-        except Exception:
-            await conn.close()
+        except BaseException:
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(asyncio.shield(conn.close()), timeout=5.0)
             raise
 
+        remaining_timeout = max(0.1, timeout_s - (time.monotonic() - turn_started))
+        trace_id = get_current_trace_id() or session.trace_id
         new_active = _ActiveCodexTurn(
             thread_id=session.native_agent_id,
             turn_id=turn_id,
             conn=conn,
             expect_structured=expect_structured,
+            turn_timeout_seconds=remaining_timeout,
+            trace_id=trace_id,
+            model=str(merged_facets.get("model") or "") or None,
+            prompt_bytes=len(effective_prompt.encode("utf-8")),
         )
         self._active_turns[session.native_agent_id] = new_active
+        self._start_timeout_watchdog(new_active)
 
         if merged_facets.get("background", True) is not False:
             return DriverRunResult(
                 native_agent_id=session.native_agent_id,
                 run_id=turn_id,
                 state=RunState.RUNNING,
+                trace_id=trace_id,
+                driver_phase="awaiting_model",
+                driver_diagnostics=conn.build_diagnostics(
+                    phase="awaiting_model",
+                    turn_timeout_seconds=timeout_s,
+                ),
             )
 
-        timeout_s = float(merged_facets.get("turn_timeout_seconds") or 300.0)
         try:
-            await asyncio.wait_for(conn.turn_done.wait(), timeout=timeout_s)
+            await asyncio.wait_for(conn.turn_done.wait(), timeout=remaining_timeout)
         except TimeoutError as exc:
             await self._interrupt_and_close(new_active)
             raise HarnessError(
@@ -807,6 +1038,19 @@ class CodexAppServerDriver:
             return await self._finalize_active_turn(active)
         if session.latest_run_id in self._completed_runs:
             return self._completed_runs[session.latest_run_id]
+        if not session.status.is_terminal:
+            return DriverRunResult(
+                native_agent_id=session.native_agent_id,
+                run_id=session.latest_run_id,
+                state=RunState.ERROR,
+                error_detail=(
+                    "Local codex-app-server process was lost "
+                    "(daemon restarted while run was in progress)."
+                ),
+                trace_id=session.trace_id,
+                driver_phase="orphaned",
+                driver_diagnostics={"phase": "orphaned"},
+            )
         return DriverRunResult(
             native_agent_id=session.native_agent_id,
             run_id=session.latest_run_id,
@@ -814,6 +1058,9 @@ class CodexAppServerDriver:
             answer=session.answer,
             structured_output=session.structured_output,
             error_detail=session.error_detail,
+            trace_id=session.trace_id,
+            driver_phase=session.driver_phase,
+            driver_diagnostics=dict(session.driver_diagnostics),
         )
 
     async def wait_run(
@@ -841,10 +1088,14 @@ class CodexAppServerDriver:
                         "threadId": active.thread_id,
                         "turnId": active.turn_id,
                     },
-                    timeout=5.0,
+                    timeout=3.0,
                 )
         active.closed = True
         self._active_turns.pop(active.thread_id, None)
+        if active.watchdog_task is not None and not active.watchdog_task.done():
+            current = asyncio.current_task()
+            if active.watchdog_task is not current:
+                active.watchdog_task.cancel()
         await active.conn.close()
 
     async def cancel_run(self, *, session: SessionRecord) -> DriverRunResult:

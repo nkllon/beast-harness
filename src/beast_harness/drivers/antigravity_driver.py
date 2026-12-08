@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import importlib.util
 import json
+import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -14,6 +15,7 @@ from typing import Any
 from pydantic import BaseModel, create_model
 
 from beast_harness.secrets import ChainedSecretProvider, ensure_chained_secret_provider
+from beast_harness.telemetry import METRICS, get_current_trace_id, start_span
 from beast_harness.types import (
     BH_NS,
     CapabilityValidationError,
@@ -34,6 +36,27 @@ _OBSERVE_GUARDRAIL = (
 )
 
 _DEFAULT_ANTIGRAVITY_MODEL = "gemini-3.8-flash"
+_DEFAULT_ANTIGRAVITY_TURN_TIMEOUT_SECONDS = 300.0
+
+
+def _redact_api_key(text: str, api_key: str | None) -> str:
+    if api_key and api_key.strip():
+        return text.replace(api_key.strip(), "[REDACTED]")
+    return text
+
+
+def _classify_agy_error(text: str) -> tuple[str | None, int | None]:
+    lowered = text.lower()
+    if (
+        "429" in lowered
+        or "resource_exhausted" in lowered
+        or "rate limit" in lowered
+        or "quota" in lowered
+    ):
+        return ("rate_limit_429", 429)
+    if "529" in lowered or "503" in lowered or "overloaded" in lowered or "unavailable" in lowered:
+        return ("overloaded_529", 529)
+    return (None, None)
 
 
 def _format_repo_context_suffix(repo_ref: VerifiedRepoRef | None) -> str:
@@ -106,6 +129,35 @@ class _ActiveAgyRun:
     cancelled: bool = False
     result: DriverRunResult | None = None
     closed: bool = field(default=False)
+    started_monotonic: float = field(default_factory=time.monotonic)
+    last_event_monotonic: float = field(default_factory=time.monotonic)
+    phase: str = "starting"
+    model: str = _DEFAULT_ANTIGRAVITY_MODEL
+    prompt_bytes: int = 0
+    turn_timeout_seconds: float = _DEFAULT_ANTIGRAVITY_TURN_TIMEOUT_SECONDS
+    step_count: int = 0
+    tool_call_count: int = 0
+    audit_events: list[dict[str, Any]] = field(default_factory=list)
+    retry_count: int = 0
+    last_retry_reason: str | None = None
+    last_http_status: int | None = None
+    trace_id: str | None = None
+
+    def build_diagnostics(self) -> dict[str, Any]:
+        now = time.monotonic()
+        return {
+            "phase": self.phase,
+            "elapsed_seconds": round(max(0.0, now - self.started_monotonic), 2),
+            "last_activity_seconds_ago": round(max(0.0, now - self.last_event_monotonic), 2),
+            "prompt_bytes": self.prompt_bytes,
+            "turn_timeout_seconds": self.turn_timeout_seconds,
+            "model": self.model,
+            "step_count": self.step_count,
+            "tool_call_count": self.tool_call_count,
+            "retry_count": self.retry_count,
+            "last_retry_reason": self.last_retry_reason,
+            "last_http_status": self.last_http_status,
+        }
 
 
 class AntigravitySdkDriver:
@@ -227,7 +279,13 @@ class AntigravitySdkDriver:
         )
         workspaces = [workspace_path] if workspace_path else []
 
-        if posture == ExecutionPosture.OBSERVE_ONLY:
+        if not workspace_path:
+            enabled_tools = [agy.BuiltinTools.FINISH]
+            policies = [
+                agy_policy.deny_all(),
+                agy_policy.allow(agy.BuiltinTools.FINISH),
+            ]
+        elif posture == ExecutionPosture.OBSERVE_ONLY:
             enabled_tools = [
                 agy.BuiltinTools.LIST_DIR,
                 agy.BuiltinTools.SEARCH_DIR,
@@ -249,11 +307,7 @@ class AntigravitySdkDriver:
                 agy.BuiltinTools.EDIT_FILE,
                 agy.BuiltinTools.FINISH,
             ]
-            policies = (
-                [agy_policy.workspace_only(workspace_path)]
-                if workspace_path
-                else [agy_policy.safe_defaults()]
-            )
+            policies = [agy_policy.workspace_only(workspace_path)]
 
         capabilities = agy.CapabilitiesConfig(
             enable_subagents=False,
@@ -318,6 +372,10 @@ class AntigravitySdkDriver:
                 native_agent_id=active.real_conv_id or active.provisional_id,
                 run_id=active.run_id,
                 state=RunState.RUNNING,
+                audit_events=list(active.audit_events),
+                trace_id=active.trace_id,
+                driver_phase=active.phase,
+                driver_diagnostics=active.build_diagnostics(),
             )
 
         if active.result is not None:
@@ -330,13 +388,21 @@ class AntigravitySdkDriver:
                     native_agent_id=active.real_conv_id or active.provisional_id,
                     run_id=active.run_id,
                     state=RunState.CANCELLED,
+                    audit_events=list(active.audit_events),
+                    trace_id=active.trace_id,
+                    driver_phase="cancelled",
+                    driver_diagnostics=active.build_diagnostics(),
                 )
             except Exception as exc:
                 res = DriverRunResult(
                     native_agent_id=active.real_conv_id or active.provisional_id,
                     run_id=active.run_id,
                     state=RunState.ERROR,
+                    audit_events=list(active.audit_events),
                     error_detail=f"AntigravitySdkDriver execution failed: {exc}",
+                    trace_id=active.trace_id,
+                    driver_phase="error",
+                    driver_diagnostics=active.build_diagnostics(),
                 )
             active.result = res
 
@@ -363,6 +429,13 @@ class AntigravitySdkDriver:
         prompt: str,
     ) -> _ActiveAgyRun:
         holder: list[_ActiveAgyRun] = []
+        trace_id = get_current_trace_id()
+        timeout_s = float(
+            facets.get("turn_timeout_seconds") or _DEFAULT_ANTIGRAVITY_TURN_TIMEOUT_SECONDS
+        )
+        model_name = str(facets.get("model") or _DEFAULT_ANTIGRAVITY_MODEL)
+        prompt_bytes = len(prompt.encode("utf-8"))
+        started = time.monotonic()
 
         async def _run_turn() -> DriverRunResult:
             try:
@@ -373,73 +446,275 @@ class AntigravitySdkDriver:
                     run_id=run_id,
                     state=RunState.ERROR,
                     error_detail=f"google-antigravity extra is not installed: {exc}",
+                    trace_id=trace_id,
+                    driver_phase="error",
                 )
 
-            try:
-                # Single secret lookup per turn (preserves single-use credential brokers).
-                api_key = self._secrets.require_secret(self._secret_key_name)
-                resolved_save = ensure_directory(save_dir).resolve()
-                app_data_dir = ensure_directory(self._state_root / "app_data").resolve()
-                cfg = self.build_local_agent_config(
-                    workspace_path=workspace_path,
-                    posture=posture,
-                    facets=facets,
-                    conversation_id=resume_conv_id,
-                    save_dir=str(resolved_save),
-                    app_data_dir=str(app_data_dir),
-                    api_key=api_key,
-                )
-
-                async with agy.Agent(config=cfg) as agent:
-                    response = await agent.chat(prompt)
-                    if holder:
-                        holder[0].response = response
-                    raw_text = await response.text()
-                    text = str(raw_text).strip() if raw_text is not None else ""
-
-                    structured: dict[str, Any] | None = None
-                    if cfg.response_schema is not None and hasattr(response, "structured_output"):
-                        parsed = await response.structured_output()
-                        if isinstance(parsed, BaseModel):
-                            structured = parsed.model_dump()
-                        elif isinstance(parsed, dict):
-                            structured = parsed
-
-                    real_cid = getattr(agent, "conversation_id", None)
-                    native_id = (
-                        real_cid.strip()
-                        if isinstance(real_cid, str) and real_cid.strip()
-                        else (resume_conv_id or provisional_id)
+            api_key: str | None = None
+            with start_span(
+                "driver_turn",
+                trace_id=trace_id,
+                attributes={
+                    "endpoint_id": "antigravity-sdk",
+                    "driver_id": "antigravity-sdk",
+                    "model": model_name,
+                    "prompt_bytes": prompt_bytes,
+                    "estimated_tokens": max(1, prompt_bytes // 4),
+                    "turn_timeout_seconds": timeout_s,
+                },
+            ) as span:
+                try:
+                    # Single secret lookup per turn (preserves single-use credential brokers).
+                    api_key = self._secrets.require_secret(self._secret_key_name)
+                    resolved_save = ensure_directory(save_dir).resolve()
+                    app_data_dir = ensure_directory(self._state_root / "app_data").resolve()
+                    cfg = self.build_local_agent_config(
+                        workspace_path=workspace_path,
+                        posture=posture,
+                        facets=facets,
+                        conversation_id=resume_conv_id,
+                        save_dir=str(resolved_save),
+                        app_data_dir=str(app_data_dir),
+                        api_key=api_key,
                     )
-                    if holder and isinstance(real_cid, str) and real_cid.strip():
-                        holder[0].real_conv_id = real_cid.strip()
 
-                return DriverRunResult(
-                    native_agent_id=native_id,
-                    run_id=run_id,
-                    state=RunState.FINISHED,
-                    answer=text or None,
-                    structured_output=structured,
-                )
-            except asyncio.CancelledError:
-                native_id = (
-                    (holder[0].real_conv_id if holder else None) or resume_conv_id or provisional_id
-                )
-                return DriverRunResult(
-                    native_agent_id=native_id,
-                    run_id=run_id,
-                    state=RunState.CANCELLED,
-                )
-            except Exception as exc:
-                native_id = (
-                    (holder[0].real_conv_id if holder else None) or resume_conv_id or provisional_id
-                )
-                return DriverRunResult(
-                    native_agent_id=native_id,
-                    run_id=run_id,
-                    state=RunState.ERROR,
-                    error_detail=f"AntigravitySdkDriver execution failed: {exc}",
-                )
+                    async def _execute_chat() -> tuple[str, dict[str, Any] | None, str]:
+                        async with agy.Agent(config=cfg) as agent:
+                            if holder:
+                                holder[0].phase = "awaiting_model"
+                                holder[0].last_event_monotonic = time.monotonic()
+                            response = await agent.chat(prompt)
+                            if holder:
+                                holder[0].response = response
+
+                            text_parts: list[str] = []
+                            chunks_iter = getattr(response, "chunks", None)
+                            if chunks_iter is not None and hasattr(chunks_iter, "__aiter__"):
+                                async for chunk in chunks_iter:
+                                    if holder:
+                                        holder[0].last_event_monotonic = time.monotonic()
+                                        holder[0].step_count += 1
+                                    chunk_type = type(chunk).__name__
+                                    if chunk_type == "ToolCall" or hasattr(chunk, "tool_name"):
+                                        tname = getattr(chunk, "name", None) or getattr(
+                                            chunk, "tool_name", chunk_type
+                                        )
+                                        if holder:
+                                            holder[0].phase = "tool_use"
+                                            holder[0].tool_call_count += 1
+                                            holder[0].audit_events.append(
+                                                {
+                                                    "type": "tool_call",
+                                                    "name": str(tname),
+                                                }
+                                            )
+                                    else:
+                                        is_thought = bool(getattr(chunk, "is_thought", False))
+                                        if holder:
+                                            holder[0].phase = (
+                                                "thinking" if is_thought else "streaming"
+                                            )
+                                        delta_text = getattr(chunk, "text", None)
+                                        if (
+                                            isinstance(delta_text, str)
+                                            and delta_text
+                                            and not is_thought
+                                        ):
+                                            text_parts.append(delta_text)
+                                raw_text = await response.text()
+                                text = (
+                                    str(raw_text).strip()
+                                    if raw_text is not None and str(raw_text).strip()
+                                    else "".join(text_parts).strip()
+                                )
+                            else:
+                                raw_text = await response.text()
+                                text = str(raw_text).strip() if raw_text is not None else ""
+
+                            structured: dict[str, Any] | None = None
+                            if cfg.response_schema is not None and hasattr(
+                                response, "structured_output"
+                            ):
+                                parsed = await response.structured_output()
+                                if isinstance(parsed, BaseModel):
+                                    structured = parsed.model_dump()
+                                elif isinstance(parsed, dict):
+                                    structured = parsed
+
+                            real_cid = getattr(agent, "conversation_id", None)
+                            native_id = (
+                                real_cid.strip()
+                                if isinstance(real_cid, str) and real_cid.strip()
+                                else (resume_conv_id or provisional_id)
+                            )
+                            if holder and isinstance(real_cid, str) and real_cid.strip():
+                                holder[0].real_conv_id = real_cid.strip()
+                            return text, structured, native_id
+
+                    async def _run_bounded_cleanup(coro: Any, *, timeout: float = 5.0) -> None:
+                        cleanup_task = asyncio.create_task(coro)
+                        c_done, _ = await asyncio.wait({cleanup_task}, timeout=timeout)
+                        if not c_done:
+                            cleanup_task.cancel()
+                            with contextlib.suppress(Exception):
+                                await asyncio.wait({cleanup_task}, timeout=1.0)
+                        else:
+                            with contextlib.suppress(Exception):
+                                cleanup_task.result()
+
+                    chat_task = asyncio.create_task(_execute_chat())
+                    try:
+                        done, _ = await asyncio.wait({chat_task}, timeout=timeout_s)
+                    except asyncio.CancelledError:
+                        if not chat_task.done():
+                            chat_task.cancel()
+                            with contextlib.suppress(Exception):
+                                await asyncio.wait({chat_task}, timeout=2.0)
+                        if (
+                            holder
+                            and holder[0].response is not None
+                            and hasattr(holder[0].response, "cancel")
+                        ):
+                            with contextlib.suppress(Exception):
+                                await _run_bounded_cleanup(holder[0].response.cancel(), timeout=5.0)
+                        raise
+                    if not done:
+                        chat_task.cancel()
+                        if (
+                            holder
+                            and holder[0].response is not None
+                            and hasattr(holder[0].response, "cancel")
+                        ):
+                            with contextlib.suppress(Exception):
+                                await _run_bounded_cleanup(holder[0].response.cancel(), timeout=5.0)
+                        with contextlib.suppress(Exception):
+                            await asyncio.wait({chat_task}, timeout=3.0)
+                        raise TimeoutError
+                    text, structured, native_id = chat_task.result()
+                    elapsed = time.monotonic() - started
+                    if holder:
+                        holder[0].phase = "completed"
+                    span.set_attribute("status", RunState.FINISHED.value)
+                    span.set_attribute("phase", "completed")
+                    span.set_attribute("duration_seconds", round(elapsed, 2))
+                    if holder:
+                        span.set_attribute("step_count", holder[0].step_count)
+                        span.set_attribute("tool_call_count", holder[0].tool_call_count)
+                    METRICS.observe_driver_turn(
+                        endpoint="antigravity-sdk",
+                        status=RunState.FINISHED.value,
+                        duration_seconds=elapsed,
+                    )
+                    return DriverRunResult(
+                        native_agent_id=native_id,
+                        run_id=run_id,
+                        state=RunState.FINISHED,
+                        answer=text or None,
+                        structured_output=structured,
+                        audit_events=list(holder[0].audit_events) if holder else [],
+                        trace_id=trace_id,
+                        driver_phase="completed",
+                        driver_diagnostics=holder[0].build_diagnostics() if holder else {},
+                    )
+                except TimeoutError:
+                    elapsed = round(max(0.0, time.monotonic() - started), 2)
+                    if holder:
+                        holder[0].phase = "timed_out"
+                        holder[0].retry_count += 1
+                        holder[0].last_retry_reason = "timeout"
+                    METRICS.inc_driver_retry(endpoint="antigravity-sdk", reason="timeout")
+                    METRICS.observe_driver_turn(
+                        endpoint="antigravity-sdk",
+                        status=RunState.ERROR.value,
+                        duration_seconds=elapsed,
+                    )
+                    span.add_event(
+                        "driver_timeout",
+                        {"duration_seconds": elapsed, "retry_reason": "timeout"},
+                    )
+                    span.set_error("TimeoutError", "timeout")
+                    native_id = (
+                        (holder[0].real_conv_id if holder else None)
+                        or resume_conv_id
+                        or provisional_id
+                    )
+                    diag = holder[0].build_diagnostics() if holder else {}
+                    return DriverRunResult(
+                        native_agent_id=native_id,
+                        run_id=run_id,
+                        state=RunState.ERROR,
+                        audit_events=list(holder[0].audit_events) if holder else [],
+                        error_detail=(
+                            f"AntigravitySdkDriver turn {run_id!r} timed out after "
+                            f"{timeout_s:.1f}s (elapsed={elapsed}s, "
+                            f"steps={diag.get('step_count', 0)}, "
+                            f"tool_calls={diag.get('tool_call_count', 0)})."
+                        ),
+                        trace_id=trace_id,
+                        driver_phase="timed_out",
+                        driver_diagnostics=diag,
+                    )
+                except asyncio.CancelledError:
+                    elapsed = time.monotonic() - started
+                    if holder:
+                        holder[0].phase = "cancelled"
+                    METRICS.observe_driver_turn(
+                        endpoint="antigravity-sdk",
+                        status=RunState.CANCELLED.value,
+                        duration_seconds=elapsed,
+                    )
+                    span.set_attribute("status", RunState.CANCELLED.value)
+                    native_id = (
+                        (holder[0].real_conv_id if holder else None)
+                        or resume_conv_id
+                        or provisional_id
+                    )
+                    return DriverRunResult(
+                        native_agent_id=native_id,
+                        run_id=run_id,
+                        state=RunState.CANCELLED,
+                        audit_events=list(holder[0].audit_events) if holder else [],
+                        trace_id=trace_id,
+                        driver_phase="cancelled",
+                        driver_diagnostics=holder[0].build_diagnostics() if holder else {},
+                    )
+                except Exception as exc:
+                    elapsed = time.monotonic() - started
+                    redacted_exc = _redact_api_key(str(exc), api_key)
+                    retry_reason, http_status = _classify_agy_error(redacted_exc)
+                    if retry_reason:
+                        METRICS.inc_driver_retry(endpoint="antigravity-sdk", reason=retry_reason)
+                        if holder:
+                            holder[0].retry_count += 1
+                            holder[0].last_retry_reason = retry_reason
+                            holder[0].last_http_status = http_status
+                        span.add_event(
+                            "driver_error_classified",
+                            {"retry_reason": retry_reason, "http_status": http_status},
+                        )
+                    if holder:
+                        holder[0].phase = "error"
+                    METRICS.observe_driver_turn(
+                        endpoint="antigravity-sdk",
+                        status=RunState.ERROR.value,
+                        duration_seconds=elapsed,
+                    )
+                    span.set_error(type(exc).__name__, retry_reason or "driver_error")
+                    native_id = (
+                        (holder[0].real_conv_id if holder else None)
+                        or resume_conv_id
+                        or provisional_id
+                    )
+                    return DriverRunResult(
+                        native_agent_id=native_id,
+                        run_id=run_id,
+                        state=RunState.ERROR,
+                        audit_events=list(holder[0].audit_events) if holder else [],
+                        error_detail=f"AntigravitySdkDriver execution failed: {redacted_exc}",
+                        trace_id=trace_id,
+                        driver_phase="error",
+                        driver_diagnostics=holder[0].build_diagnostics() if holder else {},
+                    )
 
         task = asyncio.create_task(_run_turn())
         active = _ActiveAgyRun(
@@ -447,6 +722,12 @@ class AntigravitySdkDriver:
             run_id=run_id,
             save_dir=save_dir,
             task=task,
+            started_monotonic=started,
+            last_event_monotonic=started,
+            model=model_name,
+            prompt_bytes=prompt_bytes,
+            turn_timeout_seconds=timeout_s,
+            trace_id=trace_id,
         )
         holder.append(active)
         self._active_runs[provisional_id] = active
@@ -454,13 +735,20 @@ class AntigravitySdkDriver:
 
     async def _cancel_active(self, active: _ActiveAgyRun) -> None:
         active.cancelled = True
-        if active.response is not None and hasattr(active.response, "cancel"):
-            with contextlib.suppress(Exception):
-                await active.response.cancel()
         if not active.task.done():
             active.task.cancel()
+        if active.response is not None and hasattr(active.response, "cancel"):
+            cancel_task = asyncio.create_task(active.response.cancel())
+            c_done, _ = await asyncio.wait({cancel_task}, timeout=5.0)
+            if not c_done:
+                cancel_task.cancel()
+                with contextlib.suppress(Exception):
+                    await asyncio.wait({cancel_task}, timeout=1.0)
+            else:
+                with contextlib.suppress(Exception):
+                    cancel_task.result()
         with contextlib.suppress(asyncio.CancelledError, Exception):
-            await active.task
+            await asyncio.wait({active.task}, timeout=5.0)
         active.closed = True
         self._active_runs.pop(active.provisional_id, None)
 
@@ -498,11 +786,16 @@ class AntigravitySdkDriver:
                 native_agent_id=provisional_id,
                 run_id=run_id,
                 state=RunState.RUNNING,
+                trace_id=active.trace_id,
+                driver_phase=active.phase,
+                driver_diagnostics=active.build_diagnostics(),
             )
 
-        timeout_s = float(facets.get("turn_timeout_seconds") or 300.0)
+        timeout_s = float(
+            facets.get("turn_timeout_seconds") or _DEFAULT_ANTIGRAVITY_TURN_TIMEOUT_SECONDS
+        )
         try:
-            await asyncio.wait_for(asyncio.shield(active.task), timeout=timeout_s)
+            await asyncio.wait_for(asyncio.shield(active.task), timeout=timeout_s + 5.0)
         except TimeoutError as exc:
             await self._cancel_active(active)
             raise HarnessError(f"Antigravity run {run_id!r} timed out after {timeout_s}s.") from exc
@@ -557,11 +850,16 @@ class AntigravitySdkDriver:
                 native_agent_id=resume_conv_id,
                 run_id=run_id,
                 state=RunState.RUNNING,
+                trace_id=new_active.trace_id,
+                driver_phase=new_active.phase,
+                driver_diagnostics=new_active.build_diagnostics(),
             )
 
-        timeout_s = float(merged_facets.get("turn_timeout_seconds") or 300.0)
+        timeout_s = float(
+            merged_facets.get("turn_timeout_seconds") or _DEFAULT_ANTIGRAVITY_TURN_TIMEOUT_SECONDS
+        )
         try:
-            await asyncio.wait_for(asyncio.shield(new_active.task), timeout=timeout_s)
+            await asyncio.wait_for(asyncio.shield(new_active.task), timeout=timeout_s + 5.0)
         except TimeoutError as exc:
             await self._cancel_active(new_active)
             raise HarnessError(
@@ -580,6 +878,19 @@ class AntigravitySdkDriver:
             session.native_agent_id,
             session.native_agent_id,
         )
+        if not session.status.is_terminal:
+            return DriverRunResult(
+                native_agent_id=resolved_id,
+                run_id=session.latest_run_id,
+                state=RunState.ERROR,
+                error_detail=(
+                    "Local antigravity-sdk process was lost "
+                    "(daemon restarted while run was in progress)."
+                ),
+                trace_id=session.trace_id,
+                driver_phase="orphaned",
+                driver_diagnostics={"phase": "orphaned"},
+            )
         return DriverRunResult(
             native_agent_id=resolved_id,
             run_id=session.latest_run_id,
@@ -587,6 +898,9 @@ class AntigravitySdkDriver:
             answer=session.answer,
             structured_output=session.structured_output,
             error_detail=session.error_detail,
+            trace_id=session.trace_id,
+            driver_phase=session.driver_phase,
+            driver_diagnostics=dict(session.driver_diagnostics),
         )
 
     async def wait_run(

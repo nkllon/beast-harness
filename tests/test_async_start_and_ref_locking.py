@@ -503,7 +503,7 @@ def test_claude_sdk_defaults_to_announced_model_and_honors_override(
     assert len(eps) == 1
     assert (
         eps[0].capability_graph_digest
-        == "7e034d3850700019c3ab593c65bb110d6f39b48ba4fab6680045367dd90b822f"
+        == "a538312b3ec1345724d8b975d7281e2f8257c9a1dc50270d0b75794b127c015d"
     )
 
     escaped_driver = ClaudeSdkDriver(

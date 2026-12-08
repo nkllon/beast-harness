@@ -42,36 +42,68 @@ class SessionLedger:
         return conn
 
     def _init_schema(self) -> None:
-        with contextlib.closing(self._connect()) as conn, conn:
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS harness_sessions (
-                    session_id TEXT PRIMARY KEY,
-                    endpoint_id TEXT NOT NULL,
-                    driver_id TEXT NOT NULL,
-                    native_agent_id TEXT NOT NULL,
-                    latest_run_id TEXT NOT NULL,
-                    repo_url TEXT,
-                    commit_sha TEXT,
-                    base_sha TEXT,
-                    worktree_path TEXT,
-                    posture TEXT NOT NULL,
-                    independent_review INTEGER NOT NULL,
-                    facets_json TEXT NOT NULL,
-                    status TEXT NOT NULL,
-                    answer TEXT,
-                    structured_output_json TEXT,
-                    audit_events_json TEXT NOT NULL,
-                    audit_digest TEXT,
-                    error_detail TEXT,
-                    created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
+        conn = sqlite3.connect(str(self.db_path), timeout=15.0, isolation_level=None)
+        conn.row_factory = sqlite3.Row
+        with contextlib.closing(conn):
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS harness_sessions (
+                        session_id TEXT PRIMARY KEY,
+                        endpoint_id TEXT NOT NULL,
+                        driver_id TEXT NOT NULL,
+                        native_agent_id TEXT NOT NULL,
+                        latest_run_id TEXT NOT NULL,
+                        repo_url TEXT,
+                        commit_sha TEXT,
+                        base_sha TEXT,
+                        worktree_path TEXT,
+                        posture TEXT NOT NULL,
+                        independent_review INTEGER NOT NULL,
+                        facets_json TEXT NOT NULL,
+                        status TEXT NOT NULL,
+                        answer TEXT,
+                        structured_output_json TEXT,
+                        audit_events_json TEXT NOT NULL,
+                        audit_digest TEXT,
+                        error_detail TEXT,
+                        trace_id TEXT,
+                        driver_phase TEXT,
+                        driver_diagnostics_json TEXT,
+                        created_at TEXT NOT NULL,
+                        updated_at TEXT NOT NULL
+                    )
+                    """
                 )
-                """
-            )
+                existing_cols = {
+                    str(row[1])
+                    for row in conn.execute("PRAGMA table_info(harness_sessions)").fetchall()
+                }
+                for col_name, col_type in (
+                    ("trace_id", "TEXT"),
+                    ("driver_phase", "TEXT"),
+                    ("driver_diagnostics_json", "TEXT"),
+                ):
+                    if col_name not in existing_cols:
+                        try:
+                            conn.execute(
+                                f"ALTER TABLE harness_sessions ADD COLUMN {col_name} {col_type}"
+                            )
+                        except sqlite3.OperationalError as exc:
+                            if "duplicate column name" not in str(exc).lower():
+                                raise
+                conn.execute("COMMIT")
+            except BaseException:
+                with contextlib.suppress(sqlite3.Error):
+                    conn.execute("ROLLBACK")
+                raise
 
     def _row_to_record(self, row: sqlite3.Row) -> SessionRecord:
         structured_raw = row["structured_output_json"]
+        keys = set(row.keys())
+        diag_raw = row["driver_diagnostics_json"] if "driver_diagnostics_json" in keys else None
         return SessionRecord(
             session_id=row["session_id"],
             endpoint_id=row["endpoint_id"],
@@ -91,6 +123,9 @@ class SessionLedger:
             audit_events=json.loads(row["audit_events_json"]),
             audit_digest=row["audit_digest"],
             error_detail=row["error_detail"],
+            trace_id=row["trace_id"] if "trace_id" in keys else None,
+            driver_phase=row["driver_phase"] if "driver_phase" in keys else None,
+            driver_diagnostics=json.loads(diag_raw) if diag_raw else {},
             created_at=datetime.fromisoformat(row["created_at"]),
             updated_at=datetime.fromisoformat(row["created_at"])
             if row["updated_at"] is None
@@ -108,9 +143,11 @@ class SessionLedger:
         independent_review: bool,
         facets: dict[str, Any],
         initial_run: DriverRunResult,
+        trace_id: str | None = None,
     ) -> SessionRecord:
         now = datetime.now(UTC)
         audit_digest = _compute_audit_digest(initial_run.audit_events, initial_run.state)
+        effective_trace_id = trace_id or initial_run.trace_id
         record = SessionRecord(
             session_id=session_id,
             endpoint_id=endpoint_id,
@@ -130,6 +167,9 @@ class SessionLedger:
             audit_events=list(initial_run.audit_events),
             audit_digest=audit_digest,
             error_detail=initial_run.error_detail,
+            trace_id=effective_trace_id,
+            driver_phase=initial_run.driver_phase,
+            driver_diagnostics=dict(initial_run.driver_diagnostics),
             created_at=now,
             updated_at=now,
         )
@@ -141,8 +181,9 @@ class SessionLedger:
                     repo_url, commit_sha, base_sha, worktree_path, posture,
                     independent_review, facets_json, status, answer,
                     structured_output_json, audit_events_json, audit_digest,
-                    error_detail, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    error_detail, trace_id, driver_phase, driver_diagnostics_json,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     record.session_id,
@@ -165,6 +206,11 @@ class SessionLedger:
                     json.dumps(record.audit_events, sort_keys=True),
                     record.audit_digest,
                     record.error_detail,
+                    record.trace_id,
+                    record.driver_phase,
+                    json.dumps(record.driver_diagnostics, sort_keys=True)
+                    if record.driver_diagnostics
+                    else None,
                     record.created_at.isoformat(),
                     record.updated_at.isoformat(),
                 ),
@@ -208,6 +254,13 @@ class SessionLedger:
         )
         worktree_path = None if clear_worktree else existing.worktree_path
         audit_digest = _compute_audit_digest(merged_events, result.state) or existing.audit_digest
+        trace_id = result.trace_id or existing.trace_id
+        driver_phase = result.driver_phase or existing.driver_phase
+        driver_diagnostics = (
+            dict(result.driver_diagnostics)
+            if result.driver_diagnostics
+            else dict(existing.driver_diagnostics)
+        )
         now = datetime.now(UTC)
 
         with contextlib.closing(self._connect()) as conn, conn:
@@ -223,6 +276,9 @@ class SessionLedger:
                     audit_events_json = ?,
                     audit_digest = ?,
                     error_detail = ?,
+                    trace_id = ?,
+                    driver_phase = ?,
+                    driver_diagnostics_json = ?,
                     updated_at = ?
                 WHERE session_id = ?
                 """,
@@ -236,6 +292,9 @@ class SessionLedger:
                     json.dumps(merged_events, sort_keys=True),
                     audit_digest,
                     result.error_detail,
+                    trace_id,
+                    driver_phase,
+                    json.dumps(driver_diagnostics, sort_keys=True) if driver_diagnostics else None,
                     now.isoformat(),
                     session_id,
                 ),

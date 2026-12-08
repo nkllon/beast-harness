@@ -121,6 +121,56 @@ def test_published_ref_verifier_accepts_remote_sha_and_rejects_unpushed_commit(
     assert not prop_path.exists()
 
 
+def test_verify_published_ref_rejects_cached_unpushed_propose_diff_commit(
+    tmp_path: Path,
+    real_git_remote_and_clone: tuple[Path, Path, str, str],
+) -> None:
+    remote, clone, published_sha, _unpushed_sha = real_git_remote_and_clone
+    # Allow fetching reachable unadvertised SHAs on remote (matching GitHub upload-pack behavior).
+    _git(["config", "uploadpack.allowAnySHA1InWant", "true"], remote)
+
+    verifier = PublishedRefVerifier(worktree_root=tmp_path / "worktrees")
+    verified = verifier.verify_published_ref(str(remote), "main")
+    assert verified.commit_sha == published_sha
+
+    # Materialize a writable ProposeDiff worktree and create an unpushed local commit inside it.
+    prop_wt = verifier.materialize_worktree(
+        verified,
+        session_id="sess-prop-unpushed",
+        writable=True,
+    )
+    prop_path = Path(prop_wt.local_worktree_path or "")
+    try:
+        _git(["config", "user.email", "propose@energration.com"], prop_path)
+        _git(["config", "user.name", "ProposeDiff Agent"], prop_path)
+        (prop_path / "module.py").write_text("def add(a: int, b: int) -> int:\n    return a * b\n")
+        _git(["add", "module.py"], prop_path)
+        _git(["commit", "-m", "unpushed propose-diff worktree commit"], prop_path)
+        local_wt_sha = _git(["rev-parse", "HEAD"], prop_path)
+
+        # The unpushed commit object now exists in the shared bare cache.
+        cache_dir = verifier._bare_cache_dir(str(remote))
+        assert verifier._has_commit(cache_dir, local_wt_sha) is True
+
+        # verify_published_ref MUST still verify remote publication and fail closed.
+        with pytest.raises(RefVerificationError) as exc_head:
+            verifier.verify_published_ref(str(remote), local_wt_sha)
+        assert exc_head.value.error_reason == "ref_not_found"
+
+        with pytest.raises(RefVerificationError) as exc_base:
+            verifier.verify_published_ref(str(remote), "main", base_ref=local_wt_sha)
+        assert exc_base.value.error_reason == "ref_not_found"
+
+        # Pushing a newer commit makes published_sha an unadvertised ancestor that IS on remote
+        # and ALREADY in cache_dir: verify_published_ref must still accept it.
+        _git(["push", "origin", "main"], clone)
+        verified_ancestor = verifier.verify_published_ref(str(remote), published_sha)
+        assert verified_ancestor.commit_sha == published_sha
+    finally:
+        verifier.cleanup_worktree(prop_path)
+        assert not prop_path.exists()
+
+
 def test_chained_secret_provider_priority_and_redaction():
     secret_val = "crsr_super_secret_token_999"
     chain = ChainedSecretProvider(

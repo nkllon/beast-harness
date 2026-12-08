@@ -1235,3 +1235,249 @@ def test_driver_env_isolation_and_consumer_oauth_rejection(tmp_path: Path) -> No
     )
     with pytest.raises(HarnessError, match="CLI login fallback is disabled"):
         kiro_no_key._build_env()
+
+
+@pytest.mark.asyncio
+async def test_claude_sdk_tool_confinement_disables_skills_and_defaults_effort(
+    tmp_path: Path,
+) -> None:
+    """Verify ClaudeSdkDriver disables skills/subagents, confines paths, and defaults effort."""
+    import claude_agent_sdk as cas
+    from claude_agent_sdk.types import _configure_can_use_tool
+
+    from beast_harness.drivers.claude_driver import (
+        _DEFAULT_CLAUDE_TURN_TIMEOUT_SECONDS,
+        ClaudeSdkDriver,
+    )
+    from beast_harness.secrets import ChainedSecretProvider, EnvSecretProvider
+
+    assert _DEFAULT_CLAUDE_TURN_TIMEOUT_SECONDS == 600.0
+
+    ws_dir = tmp_path / "pinned_wt"
+    ws_dir.mkdir()
+    driver = ClaudeSdkDriver(
+        secrets=ChainedSecretProvider([EnvSecretProvider({"ANTHROPIC_API_KEY": "sk-ant-test"})]),
+        state_root=tmp_path / "claude_state",
+        allow_cli_login=False,
+        base_env={"PATH": "/usr/bin:/bin"},
+    )
+
+    # 1. ObserveOnly with workspace_path
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        obs_opts = driver.build_agent_options(
+            workspace_path=str(ws_dir),
+            posture=ExecutionPosture.OBSERVE_ONLY,
+            facets={},
+            api_key="sk-ant-test",
+        )
+        _configure_can_use_tool(obs_opts)
+
+    assert len(caught) == 0, f"Unexpected SDK warnings: {[str(w.message) for w in caught]}"
+    assert obs_opts.tools == ["Read", "Glob", "Grep"]
+    assert "disable-slash-commands" in obs_opts.extra_args
+    assert obs_opts.extra_args["disable-slash-commands"] is None
+    for forbidden in ("Skill", "Agent", "ToolSearch", "EnterWorktree"):
+        assert forbidden in obs_opts.disallowed_tools
+    assert obs_opts.effort == "medium"
+    assert obs_opts.env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] == "1"
+    assert obs_opts.env["DISABLE_AUTOUPDATER"] == "1"
+
+    assert obs_opts.can_use_tool is not None
+    assert isinstance(
+        await obs_opts.can_use_tool("Read", {"file_path": "module.py"}, None),
+        cas.PermissionResultAllow,
+    )
+    assert isinstance(
+        await obs_opts.can_use_tool("Read", {"file_path": "/etc/passwd"}, None),
+        cas.PermissionResultDeny,
+    )
+    assert isinstance(
+        await obs_opts.can_use_tool("Read", {"file_path": "../outside.txt"}, None),
+        cas.PermissionResultDeny,
+    )
+    for denied_tool in ("Skill", "ToolSearch", "EnterWorktree"):
+        assert isinstance(
+            await obs_opts.can_use_tool(denied_tool, {}, None),
+            cas.PermissionResultDeny,
+        )
+
+    # Explicit thinking_effort facet overrides default medium
+    high_opts = driver.build_agent_options(
+        workspace_path=str(ws_dir),
+        posture=ExecutionPosture.OBSERVE_ONLY,
+        facets={"thinking_effort": "high"},
+        api_key="sk-ant-test",
+    )
+    assert high_opts.effort == "high"
+
+    # 2. RepoFreePrompt (workspace_path=None): disable built-in tools, allow only StructuredOutput
+    free_opts = driver.build_agent_options(
+        workspace_path=None,
+        posture=ExecutionPosture.OBSERVE_ONLY,
+        facets={},
+        api_key="sk-ant-test",
+    )
+    assert free_opts.tools == []
+    assert free_opts.can_use_tool is not None
+    assert isinstance(
+        await free_opts.can_use_tool("Read", {"file_path": "/app/pyproject.toml"}, None),
+        cas.PermissionResultDeny,
+    )
+    assert isinstance(
+        await free_opts.can_use_tool("StructuredOutput", {"verdict": "PASS"}, None),
+        cas.PermissionResultAllow,
+    )
+
+    # 3. ProposeDiff with workspace_path
+    prop_opts = driver.build_agent_options(
+        workspace_path=str(ws_dir),
+        posture=ExecutionPosture.PROPOSE_DIFF,
+        facets={},
+        api_key="sk-ant-test",
+    )
+    assert prop_opts.tools == [
+        "Read",
+        "Glob",
+        "Grep",
+        "Write",
+        "Edit",
+        "MultiEdit",
+        "NotebookEdit",
+    ]
+    for forbidden in ("Skill", "ToolSearch", "Agent"):
+        assert forbidden in prop_opts.disallowed_tools
+    assert "disable-slash-commands" in prop_opts.extra_args
+    assert prop_opts.extra_args["disable-slash-commands"] is None
+
+
+@pytest.mark.asyncio
+async def test_claude_send_followup_guards_active_run_and_resolves_session_id(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify send_followup rejects concurrent active runs and resolves real session_id."""
+    import asyncio
+    import sys
+    import types
+    from datetime import UTC, datetime
+
+    from beast_harness.drivers.claude_driver import ClaudeSdkDriver
+    from beast_harness.secrets import EnvSecretProvider
+    from beast_harness.types import HarnessError, SessionRecord
+
+    gate = asyncio.Event()
+    seen_resumes: list[str | None] = []
+
+    class _ResultMessage:
+        def __init__(self, session_id: str, result: str) -> None:
+            self.session_id = session_id
+            self.result = result
+            self.structured_output = None
+            self.is_error = False
+
+    class _FakeOptions:
+        def __init__(self, **kwargs: Any) -> None:
+            self.env = kwargs.get("env", {})
+            self.stderr = kwargs.get("stderr")
+            self.resume = kwargs.get("resume")
+
+    async def _fake_query(*, prompt: str, options: Any) -> Any:
+        seen_resumes.append(options.resume)
+        if options.resume is None:
+            await gate.wait()
+            yield _ResultMessage("real-claude-sess-42", "turn 1 done")
+        else:
+            yield _ResultMessage(options.resume, "turn 2 done")
+
+    fake_cas = types.SimpleNamespace(
+        AssistantMessage=type("AssistantMessage", (), {}),
+        TextBlock=type("TextBlock", (), {}),
+        ToolUseBlock=type("ToolUseBlock", (), {}),
+        ResultMessage=_ResultMessage,
+        ClaudeAgentOptions=_FakeOptions,
+        PermissionResultAllow=lambda: None,
+        PermissionResultDeny=lambda **kw: kw,
+        query=_fake_query,
+    )
+    monkeypatch.setitem(sys.modules, "claude_agent_sdk", fake_cas)
+
+    drv = ClaudeSdkDriver(
+        secrets=EnvSecretProvider({"ANTHROPIC_API_KEY": "sk-ant-followup"}),
+        state_root=tmp_path / "claude_fu",
+    )
+    drv._base_env = None
+
+    turn1 = await drv._launch_query(
+        workspace_path=None,
+        posture=ExecutionPosture.OBSERVE_ONLY,
+        facets={"background": True},
+        prompt="turn 1",
+    )
+    now = datetime.now(UTC)
+    sess = SessionRecord(
+        session_id="bh-fu-1",
+        endpoint_id="claude-sdk",
+        driver_id="claude-sdk",
+        native_agent_id=turn1.native_agent_id,
+        latest_run_id=turn1.run_id,
+        status=RunState.RUNNING,
+        created_at=now,
+        updated_at=now,
+    )
+
+    # 1. Active background turn must block concurrent send_followup
+    with pytest.raises(HarnessError, match="still executing"):
+        await drv.send_followup(session=sess, prompt="too early", facets={})
+
+    # 2. Once turn 1 finishes (even before poll_run updates ledger), send_followup resolves real ID
+    gate.set()
+    active = drv._active_runs[turn1.run_id]
+    await asyncio.wait_for(active.done.wait(), timeout=2.0)
+
+    turn2 = await drv.send_followup(
+        session=sess,
+        prompt="turn 2",
+        facets={"background": False},
+    )
+    assert turn2.state == RunState.FINISHED
+    assert turn2.native_agent_id == "real-claude-sess-42"
+    assert seen_resumes == [None, "real-claude-sess-42"]
+
+
+@pytest.mark.asyncio
+async def test_codex_auth_json_written_atomically_with_mode_0600(tmp_path: Path) -> None:
+    """Verify CodexAppServerDriver writes CODEX_HOME/auth.json atomically with 0600 permissions."""
+    import stat
+
+    from beast_harness.drivers.codex_driver import CodexAppServerDriver
+    from beast_harness.secrets import EnvSecretProvider
+
+    state_root = tmp_path / "codex_auth"
+    fake_script = tmp_path / "noop_codex.py"
+    fake_script.write_text(
+        "import json, sys\n"
+        "for line in sys.stdin:\n"
+        "    msg = json.loads(line)\n"
+        "    if 'id' in msg:\n"
+        "        print(json.dumps({'id': msg['id'], 'result': {}}), flush=True)\n"
+    )
+    drv = CodexAppServerDriver(
+        secrets=EnvSecretProvider({"OPENAI_API_KEY": "sk-openai-atomic-test"}),
+        state_root=state_root,
+        app_server_cmd=[sys.executable, str(fake_script)],
+        base_env={"PATH": os.environ.get("PATH", "/usr/bin:/bin")},
+    )
+    conn, _cwd = await drv._spawn_connection(
+        posture=ExecutionPosture.OBSERVE_ONLY, workspace_path=None
+    )
+    try:
+        codex_home = state_root / "codex_home"
+        auth_path = codex_home / "auth.json"
+        assert auth_path.is_file()
+        assert json.loads(auth_path.read_text()) == {"OPENAI_API_KEY": "sk-openai-atomic-test"}
+        if os.name == "posix":
+            assert stat.S_IMODE(auth_path.stat().st_mode) == 0o600
+        assert not list(codex_home.glob(".auth.*.tmp"))
+    finally:
+        await conn.close()
