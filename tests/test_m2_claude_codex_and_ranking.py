@@ -1522,3 +1522,58 @@ async def test_create_default_substrate_codex_allow_cli_login_env_flag(tmp_path:
         ep.endpoint_id for ep in await oauth_sub.discover(DiscoveryQuery(only_alive=True))
     }
     assert "codex-app-server" in oauth_alive
+
+
+@pytest.mark.asyncio
+async def test_codex_oauth_max_age_enforces_expiry_and_purges_tokens(tmp_path: Path) -> None:
+    """CodexAppServerDriver enforces hard OAuth max age and purges expired auth.json."""
+    import time
+
+    from beast_harness.drivers.codex_driver import CodexAppServerDriver
+    from beast_harness.secrets import ChainedSecretProvider, EnvSecretProvider
+    from beast_harness.types import HarnessError
+
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    fake_codex = fake_bin / "codex"
+    fake_codex.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_codex.chmod(0o755)
+
+    fake_home = tmp_path / "home"
+    codex_dir = fake_home / ".codex"
+    codex_dir.mkdir(parents=True)
+    auth_path = codex_dir / "auth.json"
+    marker_path = codex_dir / ".beast_oauth_started_at"
+
+    empty_secrets = ChainedSecretProvider([EnvSecretProvider({})])
+    drv = CodexAppServerDriver(
+        secrets=empty_secrets,
+        state_root=tmp_path / "state",
+        allow_cli_login=True,
+        oauth_max_age_seconds=604800,
+        base_env={"PATH": str(fake_bin), "HOME": str(fake_home)},
+    )
+
+    # 1. Missing auth.json -> unavailable and fails closed on spawn
+    assert drv.is_available() is False
+    with pytest.raises(HarnessError, match="Codex OAuth login required"):
+        await drv._spawn_connection(posture=ExecutionPosture.OBSERVE_ONLY, workspace_path=None)
+
+    # 2. Fresh auth.json -> available and stamps .beast_oauth_started_at
+    auth_path.write_text('{"auth_mode": "chatgpt"}', encoding="utf-8")
+    assert drv.is_available() is True
+    assert marker_path.is_file()
+
+    # 3. Backdate marker past 7 days -> purges auth.json & marker, unavailable & fails closed
+    marker_path.write_text(f"{time.time() - 604805:.6f}\n", encoding="utf-8")
+    assert drv.is_available() is False
+    assert not auth_path.exists()
+    assert not marker_path.exists()
+
+    # 4. Direct spawn on an expired session also purges and raises explicit expiry error
+    auth_path.write_text('{"auth_mode": "chatgpt"}', encoding="utf-8")
+    marker_path.write_text(f"{time.time() - 604805:.6f}\n", encoding="utf-8")
+    with pytest.raises(HarnessError, match="exceeded max age"):
+        await drv._spawn_connection(posture=ExecutionPosture.OBSERVE_ONLY, workspace_path=None)
+    assert not auth_path.exists()
+    assert not marker_path.exists()

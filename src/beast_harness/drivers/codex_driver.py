@@ -489,6 +489,7 @@ class CodexAppServerDriver:
         secret_key_name: str = "OPENAI_API_KEY",
         cli_binary: str = "codex",
         allow_cli_login: bool = False,
+        oauth_max_age_seconds: int | None = None,
         app_server_cmd: Sequence[str] | None = None,
         base_env: Mapping[str, str] | None = None,
     ) -> None:
@@ -501,6 +502,9 @@ class CodexAppServerDriver:
         self._secret_key_name = secret_key_name
         self._cli_binary = cli_binary
         self._allow_cli_login = allow_cli_login
+        if oauth_max_age_seconds is not None and oauth_max_age_seconds <= 0:
+            raise ValueError("oauth_max_age_seconds must be positive")
+        self._oauth_max_age_seconds = oauth_max_age_seconds
         self._app_server_cmd = tuple(app_server_cmd) if app_server_cmd is not None else None
         self._base_env = dict(base_env) if base_env is not None else None
         self._active_turns: dict[str, _ActiveCodexTurn] = {}
@@ -511,6 +515,70 @@ class CodexAppServerDriver:
             return shutil.which(self._cli_binary, path=self._base_env.get("PATH"))
         return shutil.which(self._cli_binary)
 
+    def _check_cli_oauth_session(
+        self,
+        env: Mapping[str, str],
+        *,
+        raise_on_invalid: bool,
+    ) -> bool:
+        """Enforce hard max age on CLI OAuth auth.json; purge tokens when expired."""
+        if self._oauth_max_age_seconds is None:
+            return True
+        home_raw = env.get("HOME")
+        home_dir = Path(home_raw) if home_raw else Path.home()
+        codex_dir = home_dir / ".codex"
+        auth_path = codex_dir / "auth.json"
+        marker_path = codex_dir / ".beast_oauth_started_at"
+        if not auth_path.is_file():
+            with contextlib.suppress(OSError):
+                marker_path.unlink(missing_ok=True)
+            if raise_on_invalid:
+                raise HarnessError(
+                    "Codex OAuth login required (no auth.json found). "
+                    "Re-authenticate with 'codex login --device-auth'."
+                )
+            return False
+
+        now = time.time()
+        started_at: float | None = None
+        if marker_path.is_file():
+            try:
+                started_at = float(marker_path.read_text(encoding="utf-8").strip())
+            except (OSError, ValueError):
+                started_at = 0.0
+        else:
+            try:
+                started_at = min(now, auth_path.stat().st_mtime)
+            except OSError:
+                started_at = now
+            tmp_marker = codex_dir / f".beast_oauth_started_at.{uuid.uuid4().hex[:8]}.tmp"
+            try:
+                fd = os.open(tmp_marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                try:
+                    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                        fh.write(f"{started_at:.6f}\n")
+                except BaseException:
+                    with contextlib.suppress(OSError):
+                        os.close(fd)
+                    raise
+                os.replace(tmp_marker, marker_path)
+            except OSError:
+                with contextlib.suppress(OSError):
+                    tmp_marker.unlink(missing_ok=True)
+
+        if started_at is None or (now - started_at) > self._oauth_max_age_seconds:
+            with contextlib.suppress(OSError):
+                auth_path.unlink(missing_ok=True)
+            with contextlib.suppress(OSError):
+                marker_path.unlink(missing_ok=True)
+            if raise_on_invalid:
+                raise HarnessError(
+                    f"Codex OAuth session exceeded max age ({self._oauth_max_age_seconds}s); "
+                    "tokens cleared. Re-authenticate with 'codex login --device-auth'."
+                )
+            return False
+        return True
+
     def is_available(self) -> bool:
         if self._app_server_cmd is not None:
             return True
@@ -518,7 +586,10 @@ class CodexAppServerDriver:
             return False
         if self._secrets.has_secret(self._secret_key_name):
             return True
-        return self._allow_cli_login
+        if not self._allow_cli_login:
+            return False
+        env_for_check = self._base_env if self._base_env is not None else os.environ
+        return self._check_cli_oauth_session(env_for_check, raise_on_invalid=False)
 
     def announce_capabilities_ttl(self) -> list[str]:
         effort_schema = json.dumps(
@@ -659,6 +730,8 @@ class CodexAppServerDriver:
                 f"CodexAppServerDriver requires {self._secret_key_name} "
                 "(CLI login fallback is disabled)."
             )
+        elif self._allow_cli_login and self._app_server_cmd is None:
+            self._check_cli_oauth_session(env, raise_on_invalid=True)
 
         scratch: tempfile.TemporaryDirectory[str] | None = None
         if workspace_path is not None:

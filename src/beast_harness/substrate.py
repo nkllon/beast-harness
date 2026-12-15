@@ -644,6 +644,15 @@ def create_default_substrate(
                     env_source.get("BEAST_HARNESS_CODEX_ALLOW_CLI_LOGIN", "").strip().lower()
                     in {"1", "true", "yes"}
                 ),
+                oauth_max_age_seconds=(
+                    int(raw_codex_max_age)
+                    if (
+                        raw_codex_max_age := env_source.get(
+                            "BEAST_HARNESS_CODEX_OAUTH_MAX_AGE_SECONDS", ""
+                        ).strip()
+                    )
+                    else None
+                ),
             ),
             KiroCliDriver(
                 secrets=effective_secrets,
