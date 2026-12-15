@@ -1481,3 +1481,44 @@ async def test_codex_auth_json_written_atomically_with_mode_0600(tmp_path: Path)
         assert not list(codex_home.glob(".auth.*.tmp"))
     finally:
         await conn.close()
+
+
+@pytest.mark.asyncio
+async def test_create_default_substrate_codex_allow_cli_login_env_flag(tmp_path: Path) -> None:
+    """BEAST_HARNESS_CODEX_ALLOW_CLI_LOGIN opts CodexAppServerDriver into CLI OAuth login."""
+    from beast_harness.secrets import ChainedSecretProvider, EnvSecretProvider
+    from beast_harness.substrate import create_default_substrate
+    from beast_harness.types import DiscoveryQuery
+
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    fake_codex = fake_bin / "codex"
+    fake_codex.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_codex.chmod(0o755)
+
+    empty_secrets = ChainedSecretProvider([EnvSecretProvider({})])
+
+    default_sub = create_default_substrate(
+        tmp_path / "sub_default",
+        secrets=empty_secrets,
+        base_env={"PATH": str(fake_bin)},
+        include_beast_peers=False,
+    )
+    default_alive = {
+        ep.endpoint_id for ep in await default_sub.discover(DiscoveryQuery(only_alive=True))
+    }
+    assert "codex-app-server" not in default_alive
+
+    oauth_sub = create_default_substrate(
+        tmp_path / "sub_oauth",
+        secrets=empty_secrets,
+        base_env={
+            "PATH": str(fake_bin),
+            "BEAST_HARNESS_CODEX_ALLOW_CLI_LOGIN": "true",
+        },
+        include_beast_peers=False,
+    )
+    oauth_alive = {
+        ep.endpoint_id for ep in await oauth_sub.discover(DiscoveryQuery(only_alive=True))
+    }
+    assert "codex-app-server" in oauth_alive

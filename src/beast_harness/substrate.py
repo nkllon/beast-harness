@@ -640,6 +640,10 @@ def create_default_substrate(
                 secrets=effective_secrets,
                 state_root=root / "codex",
                 base_env=driver_base_env,
+                allow_cli_login=(
+                    env_source.get("BEAST_HARNESS_CODEX_ALLOW_CLI_LOGIN", "").strip().lower()
+                    in {"1", "true", "yes"}
+                ),
             ),
             KiroCliDriver(
                 secrets=effective_secrets,
