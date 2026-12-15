@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import math
 import os
+import secrets
 import shutil
 import signal
 import tempfile
@@ -515,26 +517,71 @@ class CodexAppServerDriver:
             return shutil.which(self._cli_binary, path=self._base_env.get("PATH"))
         return shutil.which(self._cli_binary)
 
+    def _resolve_oauth_paths(self, env: Mapping[str, str]) -> tuple[Path, Path, Path] | None:
+        home_raw = env.get("HOME")
+        try:
+            home_dir = Path(home_raw) if home_raw else Path.home()
+        except RuntimeError:
+            return None
+        codex_dir = home_dir / ".codex"
+        return codex_dir, codex_dir / "auth.json", codex_dir / ".beast_oauth_started_at"
+
+    @staticmethod
+    def _is_valid_chatgpt_oauth_file(auth_path: Path) -> bool:
+        if not auth_path.is_file():
+            return False
+        try:
+            payload = json.loads(auth_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return False
+        if not isinstance(payload, dict):
+            return False
+        if payload.get("auth_mode") != "chatgpt":
+            return False
+        tokens = payload.get("tokens")
+        return isinstance(tokens, dict) and bool(tokens.get("access_token"))
+
+    def _purge_oauth_files(self, auth_path: Path, marker_path: Path) -> None:
+        """Delete auth.json first; only delete marker once auth.json is confirmed absent."""
+        try:
+            auth_path.unlink(missing_ok=True)
+        except OSError:
+            return
+        if not auth_path.exists():
+            with contextlib.suppress(OSError):
+                marker_path.unlink(missing_ok=True)
+
     def _check_cli_oauth_session(
         self,
         env: Mapping[str, str],
         *,
+        mutate: bool,
         raise_on_invalid: bool,
     ) -> bool:
-        """Enforce hard max age on CLI OAuth auth.json; purge tokens when expired."""
+        """Enforce hard max age on CLI OAuth auth.json; purge tokens when expired.
+
+        When mutate=False (used by is_available()), this method is strictly read-only.
+        When mutate=True (used before spawn), it persists the start marker fail-closed
+        and purges expired credentials in safe order (auth.json before marker).
+        """
         if self._oauth_max_age_seconds is None:
             return True
-        home_raw = env.get("HOME")
-        home_dir = Path(home_raw) if home_raw else Path.home()
-        codex_dir = home_dir / ".codex"
-        auth_path = codex_dir / "auth.json"
-        marker_path = codex_dir / ".beast_oauth_started_at"
-        if not auth_path.is_file():
-            with contextlib.suppress(OSError):
-                marker_path.unlink(missing_ok=True)
+        paths = self._resolve_oauth_paths(env)
+        if paths is None:
             if raise_on_invalid:
                 raise HarnessError(
-                    "Codex OAuth login required (no auth.json found). "
+                    "Codex OAuth session check failed: unable to resolve HOME directory."
+                )
+            return False
+        codex_dir, auth_path, marker_path = paths
+
+        if not self._is_valid_chatgpt_oauth_file(auth_path):
+            if mutate and not auth_path.exists():
+                with contextlib.suppress(OSError):
+                    marker_path.unlink(missing_ok=True)
+            if raise_on_invalid:
+                raise HarnessError(
+                    "Codex OAuth login required (missing or invalid chatgpt auth.json). "
                     "Re-authenticate with 'codex login --device-auth'."
                 )
             return False
@@ -545,36 +592,44 @@ class CodexAppServerDriver:
             try:
                 started_at = float(marker_path.read_text(encoding="utf-8").strip())
             except (OSError, ValueError):
-                started_at = 0.0
+                started_at = float("nan")
         else:
             try:
                 started_at = min(now, auth_path.stat().st_mtime)
             except OSError:
-                started_at = now
-            tmp_marker = codex_dir / f".beast_oauth_started_at.{uuid.uuid4().hex[:8]}.tmp"
-            try:
-                fd = os.open(tmp_marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                started_at = float("nan")
+            if mutate and math.isfinite(started_at):
+                tmp_marker = codex_dir / f".beast_oauth_started_at.{secrets.token_hex(8)}.tmp"
+                fd: int | None = None
                 try:
-                    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fd = os.open(tmp_marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                    fobj = os.fdopen(fd, "w", encoding="utf-8")
+                    fd = None
+                    with fobj as fh:
                         fh.write(f"{started_at:.6f}\n")
-                except BaseException:
+                    os.replace(tmp_marker, marker_path)
+                except OSError as exc:
+                    if fd is not None:
+                        with contextlib.suppress(OSError):
+                            os.close(fd)
                     with contextlib.suppress(OSError):
-                        os.close(fd)
-                    raise
-                os.replace(tmp_marker, marker_path)
-            except OSError:
-                with contextlib.suppress(OSError):
-                    tmp_marker.unlink(missing_ok=True)
+                        tmp_marker.unlink(missing_ok=True)
+                    if raise_on_invalid:
+                        raise HarnessError(
+                            f"Codex OAuth session marker could not be persisted: {exc}"
+                        ) from exc
+                    return False
 
-        if started_at is None or (now - started_at) > self._oauth_max_age_seconds:
-            with contextlib.suppress(OSError):
-                auth_path.unlink(missing_ok=True)
-            with contextlib.suppress(OSError):
-                marker_path.unlink(missing_ok=True)
+        age = (now - started_at) if (started_at is not None and math.isfinite(started_at)) else None
+        if age is None or age < 0.0 or age > self._oauth_max_age_seconds:
+            if mutate:
+                self._purge_oauth_files(auth_path, marker_path)
             if raise_on_invalid:
+                age_desc = f"{int(age)}s" if age is not None else "invalid"
                 raise HarnessError(
-                    f"Codex OAuth session exceeded max age ({self._oauth_max_age_seconds}s); "
-                    "tokens cleared. Re-authenticate with 'codex login --device-auth'."
+                    f"Codex OAuth session expired or invalid (age={age_desc}, "
+                    f"max={self._oauth_max_age_seconds}s); tokens cleared. "
+                    "Re-authenticate with 'codex login --device-auth'."
                 )
             return False
         return True
@@ -588,8 +643,14 @@ class CodexAppServerDriver:
             return True
         if not self._allow_cli_login:
             return False
-        env_for_check = self._base_env if self._base_env is not None else os.environ
-        return self._check_cli_oauth_session(env_for_check, raise_on_invalid=False)
+        env_for_check = (
+            scrub_driver_env(self._base_env)
+            if self._base_env is not None
+            else scrub_driver_env(os.environ)
+        )
+        return self._check_cli_oauth_session(
+            env_for_check, mutate=False, raise_on_invalid=False
+        )
 
     def announce_capabilities_ttl(self) -> list[str]:
         effort_schema = json.dumps(
@@ -731,7 +792,7 @@ class CodexAppServerDriver:
                 "(CLI login fallback is disabled)."
             )
         elif self._allow_cli_login and self._app_server_cmd is None:
-            self._check_cli_oauth_session(env, raise_on_invalid=True)
+            self._check_cli_oauth_session(env, mutate=True, raise_on_invalid=True)
 
         scratch: tempfile.TemporaryDirectory[str] | None = None
         if workspace_path is not None:

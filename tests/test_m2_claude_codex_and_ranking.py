@@ -1523,10 +1523,27 @@ async def test_create_default_substrate_codex_allow_cli_login_env_flag(tmp_path:
     }
     assert "codex-app-server" in oauth_alive
 
+    # Invalid BEAST_HARNESS_CODEX_OAUTH_MAX_AGE_SECONDS fails closed for Codex only
+    for bad_val in ("7d", "0", "-10"):
+        bad_sub = create_default_substrate(
+            tmp_path / f"sub_bad_{bad_val}",
+            secrets=empty_secrets,
+            base_env={
+                "PATH": str(fake_bin),
+                "BEAST_HARNESS_CODEX_ALLOW_CLI_LOGIN": "true",
+                "BEAST_HARNESS_CODEX_OAUTH_MAX_AGE_SECONDS": bad_val,
+            },
+            include_beast_peers=False,
+        )
+        bad_alive = {
+            ep.endpoint_id for ep in await bad_sub.discover(DiscoveryQuery(only_alive=True))
+        }
+        assert "codex-app-server" not in bad_alive
+
 
 @pytest.mark.asyncio
 async def test_codex_oauth_max_age_enforces_expiry_and_purges_tokens(tmp_path: Path) -> None:
-    """CodexAppServerDriver enforces hard OAuth max age and purges expired auth.json."""
+    """CodexAppServerDriver validates chatgpt auth.json, enforces hard max age, and purges safely."""
     import time
 
     from beast_harness.drivers.codex_driver import CodexAppServerDriver
@@ -1545,6 +1562,8 @@ async def test_codex_oauth_max_age_enforces_expiry_and_purges_tokens(tmp_path: P
     auth_path = codex_dir / "auth.json"
     marker_path = codex_dir / ".beast_oauth_started_at"
 
+    valid_auth = json.dumps({"auth_mode": "chatgpt", "tokens": {"access_token": "tok-test"}})
+
     empty_secrets = ChainedSecretProvider([EnvSecretProvider({})])
     drv = CodexAppServerDriver(
         secrets=empty_secrets,
@@ -1554,26 +1573,43 @@ async def test_codex_oauth_max_age_enforces_expiry_and_purges_tokens(tmp_path: P
         base_env={"PATH": str(fake_bin), "HOME": str(fake_home)},
     )
 
-    # 1. Missing auth.json -> unavailable and fails closed on spawn
+    # 1. Missing or invalid auth.json (empty, non-chatgpt, missing tokens) -> unavailable & fails closed
     assert drv.is_available() is False
     with pytest.raises(HarnessError, match="Codex OAuth login required"):
         await drv._spawn_connection(posture=ExecutionPosture.OBSERVE_ONLY, workspace_path=None)
 
-    # 2. Fresh auth.json -> available and stamps .beast_oauth_started_at
-    auth_path.write_text('{"auth_mode": "chatgpt"}', encoding="utf-8")
+    for bad_payload in ("", "{invalid", '{"OPENAI_API_KEY": "sk-123"}', '{"auth_mode": "chatgpt"}'):
+        auth_path.write_text(bad_payload, encoding="utf-8")
+        assert drv.is_available() is False
+
+    # 2. Valid chatgpt auth.json -> is_available() is True and strictly read-only (no marker written)
+    auth_path.write_text(valid_auth, encoding="utf-8")
     assert drv.is_available() is True
+    assert not marker_path.exists()
+
+    # 3. Direct mutating check persists the start marker
+    assert drv._check_cli_oauth_session(
+        {"HOME": str(fake_home)}, mutate=True, raise_on_invalid=True
+    )
     assert marker_path.is_file()
 
-    # 3. Backdate marker past 7 days -> purges auth.json & marker, unavailable & fails closed
-    marker_path.write_text(f"{time.time() - 604805:.6f}\n", encoding="utf-8")
-    assert drv.is_available() is False
-    assert not auth_path.exists()
-    assert not marker_path.exists()
-
-    # 4. Direct spawn on an expired session also purges and raises explicit expiry error
-    auth_path.write_text('{"auth_mode": "chatgpt"}', encoding="utf-8")
-    marker_path.write_text(f"{time.time() - 604805:.6f}\n", encoding="utf-8")
-    with pytest.raises(HarnessError, match="exceeded max age"):
-        await drv._spawn_connection(posture=ExecutionPosture.OBSERVE_ONLY, workspace_path=None)
-    assert not auth_path.exists()
-    assert not marker_path.exists()
+    # 4. Expired, nan, inf, and future-dated markers all fail closed; is_available() does not delete,
+    #    while spawn purges auth.json and marker and raises HarnessError.
+    for bad_marker in (
+        f"{time.time() - 604805:.6f}\n",
+        "nan\n",
+        "inf\n",
+        "-inf\n",
+        f"{time.time() + 3600:.6f}\n",
+        "not-a-float\n",
+    ):
+        auth_path.write_text(valid_auth, encoding="utf-8")
+        marker_path.write_text(bad_marker, encoding="utf-8")
+        assert drv.is_available() is False
+        # is_available() is read-only: files remain untouched until mutating enforcement runs
+        assert auth_path.is_file()
+        assert marker_path.is_file()
+        with pytest.raises(HarnessError, match="expired or invalid"):
+            await drv._spawn_connection(posture=ExecutionPosture.OBSERVE_ONLY, workspace_path=None)
+        assert not auth_path.exists()
+        assert not marker_path.exists()

@@ -625,6 +625,22 @@ def create_default_substrate(
 
     driver_base_env = _scrub_driver_base_env(env_source)
 
+    codex_allow_cli_login = (
+        env_source.get("BEAST_HARNESS_CODEX_ALLOW_CLI_LOGIN", "").strip().lower()
+        in {"1", "true", "yes"}
+    )
+    codex_oauth_max_age_seconds: int | None = None
+    raw_codex_max_age = env_source.get("BEAST_HARNESS_CODEX_OAUTH_MAX_AGE_SECONDS", "").strip()
+    if raw_codex_max_age:
+        try:
+            parsed_codex_max_age = int(raw_codex_max_age)
+            if parsed_codex_max_age <= 0:
+                raise ValueError("must be positive")
+            codex_oauth_max_age_seconds = parsed_codex_max_age
+        except ValueError:
+            # Fail closed for Codex CLI login without crashing other drivers.
+            codex_allow_cli_login = False
+
     effective_drivers: list[HarnessDriver] = (
         list(drivers)
         if drivers is not None
@@ -640,19 +656,8 @@ def create_default_substrate(
                 secrets=effective_secrets,
                 state_root=root / "codex",
                 base_env=driver_base_env,
-                allow_cli_login=(
-                    env_source.get("BEAST_HARNESS_CODEX_ALLOW_CLI_LOGIN", "").strip().lower()
-                    in {"1", "true", "yes"}
-                ),
-                oauth_max_age_seconds=(
-                    int(raw_codex_max_age)
-                    if (
-                        raw_codex_max_age := env_source.get(
-                            "BEAST_HARNESS_CODEX_OAUTH_MAX_AGE_SECONDS", ""
-                        ).strip()
-                    )
-                    else None
-                ),
+                allow_cli_login=codex_allow_cli_login,
+                oauth_max_age_seconds=codex_oauth_max_age_seconds,
             ),
             KiroCliDriver(
                 secrets=effective_secrets,
