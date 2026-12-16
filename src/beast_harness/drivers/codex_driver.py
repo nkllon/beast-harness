@@ -681,6 +681,7 @@ class CodexAppServerDriver:
         bh:LocalDetachedWorktree,
         bh:ReadOnlyPolicyHook,
         bh:AstRipgrepSearch,
+        bh:ReadOnlyShellExec,
         bh:StructuredOutputSchema,
         bh:ThinkingEffortControl,
         bh:MidRunSteering,

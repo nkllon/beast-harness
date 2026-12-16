@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -409,3 +410,67 @@ def test_kiro_driver_seeds_privacy_opt_out_settings(tmp_path: Path) -> None:
     assert merged["chat.historyMode"] == "session"
     assert merged["codeWhisperer.shareCodeWhispererContentWithAWS"] is False
     assert merged["telemetry.enabled"] is False
+
+
+# --- ObserveOnly: no shell, so the harness supplies the pinned diff -------------------------
+
+
+def _git(repo: Path, *args: str) -> str:
+    import subprocess
+
+    return subprocess.run(
+        ["git", "-C", str(repo), *args],
+        check=True,
+        capture_output=True,
+        text=True,
+        env={
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "HOME": str(repo),
+            "GIT_AUTHOR_NAME": "t",
+            "GIT_AUTHOR_EMAIL": "t@example.com",
+            "GIT_COMMITTER_NAME": "t",
+            "GIT_COMMITTER_EMAIL": "t@example.com",
+        },
+    ).stdout.strip()
+
+
+@pytest.mark.asyncio
+async def test_pinned_diff_is_written_for_reviewers_without_a_shell(tmp_path: Path) -> None:
+    from beast_harness.drivers import kiro_driver
+
+    repo = tmp_path / "wt"
+    repo.mkdir()
+    _git(repo, "init", "-q")
+    (repo / "a.txt").write_text("one\n", encoding="utf-8")
+    _git(repo, "add", "a.txt")
+    _git(repo, "commit", "-q", "-m", "base")
+    base = _git(repo, "rev-parse", "HEAD")
+    (repo / "a.txt").write_text("one\ntwo\n", encoding="utf-8")
+    _git(repo, "commit", "-q", "-am", "head")
+    head = _git(repo, "rev-parse", "HEAD")
+
+    note = await kiro_driver._materialize_pinned_diff(str(repo), base, head)
+
+    diff_path = repo / kiro_driver._PINNED_DIFF_RELPATH
+    assert "+two" in diff_path.read_text(encoding="utf-8")
+    assert kiro_driver._PINNED_DIFF_RELPATH in note
+    assert "a.txt" in note
+    assert f"{base}..{head}" in note
+
+
+@pytest.mark.asyncio
+async def test_pinned_diff_failure_degrades_to_guidance(tmp_path: Path) -> None:
+    from beast_harness.drivers import kiro_driver
+
+    note = await kiro_driver._materialize_pinned_diff(str(tmp_path), "a" * 40, "b" * 40)
+    assert "PINNED DIFF UNAVAILABLE" in note
+    assert not (tmp_path / kiro_driver._PINNED_DIFF_RELPATH).exists()
+
+
+def test_observe_guardrail_names_the_tools_and_the_missing_shell() -> None:
+    from beast_harness.drivers import kiro_driver
+
+    guard = kiro_driver._OBSERVE_GUARDRAIL
+    for tool in kiro_driver._OBSERVE_TRUST_TOOLS.split(","):
+        assert tool in guard
+    assert "not available" in guard and "execute_bash" in guard

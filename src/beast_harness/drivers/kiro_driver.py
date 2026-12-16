@@ -39,7 +39,89 @@ from beast_harness.types import (
 _OBSERVE_GUARDRAIL = (
     "\n\n[OBSERVE_ONLY GUARDRAIL: Inspect the repository at the pinned commit only. "
     "Do NOT modify files, create branches, commit changes, push refs, or open pull requests.]"
+    "\n\n[TOOLS IN THIS POSTURE: fs_read, grep and glob. Shell commands (execute_bash / "
+    "run_command, git included) are not available and will be refused; that is expected and "
+    "is not a permission problem to work around or report. Read files with fs_read and search "
+    "with grep and glob: that is the intended way to review here.]"
 )
+
+# Kiro has no shell in ObserveOnly, so it cannot run `git diff` itself: the harness writes the
+# pinned range's diff into the worktree for it to read with fs_read.
+_PINNED_DIFF_RELPATH = ".beast-review/pinned.diff"
+_PINNED_DIFF_MAX_BYTES = 4 * 1024 * 1024
+_PINNED_DIFF_STAT_MAX_CHARS = 8000
+_PINNED_DIFF_GIT_TIMEOUT_S = 60.0
+
+
+async def _run_git(ws_path: str, *args: str) -> bytes:
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": os.environ.get("HOME", "/"),
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_OPTIONAL_LOCKS": "0",
+        "LC_ALL": "C",
+    }
+    proc = await asyncio.create_subprocess_exec(
+        "git",
+        "-C",
+        ws_path,
+        "-c",
+        "core.fsmonitor=false",
+        *args,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        env=env,
+    )
+    try:
+        stdout, stderr = await asyncio.wait_for(
+            proc.communicate(), timeout=_PINNED_DIFF_GIT_TIMEOUT_S
+        )
+    except TimeoutError:
+        with contextlib.suppress(ProcessLookupError):
+            proc.kill()
+        await proc.wait()
+        raise
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"git {args[0]} exited {proc.returncode}: "
+            f"{stderr.decode('utf-8', 'replace').strip()[:200]}"
+        )
+    return stdout
+
+
+async def _materialize_pinned_diff(ws_path: str, base_sha: str, head_sha: str) -> str:
+    """Writes `git diff base..head` into the worktree; returns the prompt note pointing to it."""
+    try:
+        diff = await _run_git(
+            ws_path, "diff", "--no-color", "--no-ext-diff", "--no-textconv", base_sha, head_sha
+        )
+        stat = await _run_git(ws_path, "diff", "--no-color", "--stat=200", base_sha, head_sha)
+    except (OSError, RuntimeError, TimeoutError) as exc:
+        return (
+            "\n\n[PINNED DIFF UNAVAILABLE: the harness could not compute "
+            f"{base_sha}..{head_sha} ({type(exc).__name__}). Review the files at the pinned "
+            "commit with fs_read, grep and glob.]"
+        )
+    truncated = len(diff) > _PINNED_DIFF_MAX_BYTES
+    if truncated:
+        diff = diff[:_PINNED_DIFF_MAX_BYTES] + (
+            b"\n\n[TRUNCATED by beast-harness: the diff exceeds "
+            + str(_PINNED_DIFF_MAX_BYTES).encode()
+            + b" bytes; read the remaining changed files directly.]\n"
+        )
+    target = Path(ws_path) / _PINNED_DIFF_RELPATH
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(diff)
+    stat_text = stat.decode("utf-8", "replace").strip()
+    if len(stat_text) > _PINNED_DIFF_STAT_MAX_CHARS:
+        stat_text = stat_text[:_PINNED_DIFF_STAT_MAX_CHARS] + "\n... (stat truncated)"
+    return (
+        f"\n\n[PINNED DIFF: the harness wrote `git diff {base_sha}..{head_sha}` to "
+        f"`{_PINNED_DIFF_RELPATH}` in the workspace"
+        f"{' (truncated)' if truncated else ''}; read it with fs_read. It is a harness "
+        f"artifact, not part of the change under review. Changed files:\n{stat_text}]"
+    )
+
 
 _OBSERVE_TRUST_TOOLS = "fs_read,grep,glob"
 _PROPOSE_DIFF_TRUST_TOOLS = "fs_read,fs_write,grep,glob"
@@ -460,6 +542,7 @@ class KiroCliDriver:
         bh:LocalDetachedWorktree,
         bh:ReadOnlyPolicyHook,
         bh:AstRipgrepSearch,
+        bh:PinnedDiffArtifact,
         bh:ThinkingEffortControl,
         bh:FollowUpRunQueue,
         bh:RepoFreePrompt,
@@ -790,6 +873,15 @@ class KiroCliDriver:
         effective_prompt = f"{prompt}{_format_repo_context_suffix(repo_ref)}"
         if posture == ExecutionPosture.OBSERVE_ONLY or independent_review:
             effective_prompt = f"{effective_prompt}{_OBSERVE_GUARDRAIL}"
+            if (
+                ws_path
+                and repo_ref is not None
+                and repo_ref.base_sha
+                and repo_ref.base_sha != repo_ref.commit_sha
+            ):
+                effective_prompt += await _materialize_pinned_diff(
+                    ws_path, repo_ref.base_sha, repo_ref.commit_sha
+                )
 
         provisional_id = f"kiro-{uuid.uuid4().hex[:12]}"
         run_id = f"{provisional_id}-run-1"
