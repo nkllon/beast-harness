@@ -435,7 +435,10 @@ def _git(repo: Path, *args: str) -> str:
 
 
 @pytest.mark.asyncio
-async def test_pinned_diff_is_written_for_reviewers_without_a_shell(tmp_path: Path) -> None:
+async def test_pinned_diff_written_before_lock_is_named_in_prompt(tmp_path: Path) -> None:
+    import stat as stat_mod
+
+    from beast_harness import ref_verifier
     from beast_harness.drivers import kiro_driver
 
     repo = tmp_path / "wt"
@@ -449,22 +452,34 @@ async def test_pinned_diff_is_written_for_reviewers_without_a_shell(tmp_path: Pa
     _git(repo, "commit", "-q", "-am", "head")
     head = _git(repo, "rev-parse", "HEAD")
 
-    note = await kiro_driver._materialize_pinned_diff(str(repo), base, head)
-
-    diff_path = repo / kiro_driver._PINNED_DIFF_RELPATH
+    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(repo)}
+    assert ref_verifier.write_pinned_diff(repo, base, head, env)
+    diff_path = repo / ref_verifier.PINNED_DIFF_RELPATH
     assert "+two" in diff_path.read_text(encoding="utf-8")
+    assert _git(repo, "status", "--porcelain") == "", "artifact is excluded from git status"
+
+    # Lock the worktree read-only, as ObserveOnly does: the note still works.
+    write_bits = stat_mod.S_IWUSR | stat_mod.S_IWGRP | stat_mod.S_IWOTH
+    for p in (diff_path, diff_path.parent, repo):
+        p.chmod(p.stat().st_mode & ~write_bits)
+    try:
+        note = await kiro_driver._pinned_diff_note(str(repo), base, head)
+    finally:
+        for p in (repo, diff_path.parent, diff_path):
+            p.chmod(p.stat().st_mode | stat_mod.S_IWUSR)
     assert kiro_driver._PINNED_DIFF_RELPATH in note
     assert "a.txt" in note
     assert f"{base}..{head}" in note
 
 
 @pytest.mark.asyncio
-async def test_pinned_diff_failure_degrades_to_guidance(tmp_path: Path) -> None:
+async def test_missing_pinned_diff_degrades_to_guidance(tmp_path: Path) -> None:
+    from beast_harness import ref_verifier
     from beast_harness.drivers import kiro_driver
 
-    note = await kiro_driver._materialize_pinned_diff(str(tmp_path), "a" * 40, "b" * 40)
+    assert not ref_verifier.write_pinned_diff(tmp_path, "a" * 40, "b" * 40, dict(os.environ))
+    note = await kiro_driver._pinned_diff_note(str(tmp_path), "a" * 40, "b" * 40)
     assert "PINNED DIFF UNAVAILABLE" in note
-    assert not (tmp_path / kiro_driver._PINNED_DIFF_RELPATH).exists()
 
 
 def test_observe_guardrail_names_the_tools_and_the_missing_shell() -> None:
