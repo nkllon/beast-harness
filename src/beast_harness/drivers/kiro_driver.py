@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from beast_harness.ref_verifier import PINNED_DIFF_RELPATH
 from beast_harness.secrets import (
     ChainedSecretProvider,
     ensure_chained_secret_provider,
@@ -45,10 +46,13 @@ _OBSERVE_GUARDRAIL = (
     "with grep and glob: that is the intended way to review here.]"
 )
 
+_OBSERVE_TRUST_TOOLS = "fs_read,grep,glob"
+_PROPOSE_DIFF_TRUST_TOOLS = "fs_read,fs_write,grep,glob"
+
 # Kiro has no shell in ObserveOnly, so it cannot run `git diff` itself: the harness writes the
-# pinned range's diff into the worktree for it to read with fs_read.
-_PINNED_DIFF_RELPATH = ".beast-review/pinned.diff"
-_PINNED_DIFF_MAX_BYTES = 4 * 1024 * 1024
+# pinned range's diff into the worktree (`ref_verifier.write_pinned_diff`) before locking it, and
+# the prompt points Kiro at it.
+_PINNED_DIFF_RELPATH = PINNED_DIFF_RELPATH
 _PINNED_DIFF_STAT_MAX_CHARS = 8000
 _PINNED_DIFF_GIT_TIMEOUT_S = 60.0
 
@@ -89,42 +93,31 @@ async def _run_git(ws_path: str, *args: str) -> bytes:
     return stdout
 
 
-async def _materialize_pinned_diff(ws_path: str, base_sha: str, head_sha: str) -> str:
-    """Writes `git diff base..head` into the worktree; returns the prompt note pointing to it."""
+async def _pinned_diff_note(ws_path: str, base_sha: str, head_sha: str) -> str:
+    """Prompt note pointing at the harness-written diff, with the changed-file list.
+
+    Never raises: a missing diff or a git failure degrades to guidance, never fails the run.
+    """
+    unavailable = (
+        "\n\n[PINNED DIFF UNAVAILABLE: the harness could not provide "
+        f"{base_sha}..{head_sha}. Review the files at the pinned commit with fs_read, grep and "
+        "glob.]"
+    )
+    diff_path = Path(ws_path) / _PINNED_DIFF_RELPATH
+    if not diff_path.is_file():
+        return unavailable
     try:
-        diff = await _run_git(
-            ws_path, "diff", "--no-color", "--no-ext-diff", "--no-textconv", base_sha, head_sha
-        )
         stat = await _run_git(ws_path, "diff", "--no-color", "--stat=200", base_sha, head_sha)
-    except (OSError, RuntimeError, TimeoutError) as exc:
-        return (
-            "\n\n[PINNED DIFF UNAVAILABLE: the harness could not compute "
-            f"{base_sha}..{head_sha} ({type(exc).__name__}). Review the files at the pinned "
-            "commit with fs_read, grep and glob.]"
-        )
-    truncated = len(diff) > _PINNED_DIFF_MAX_BYTES
-    if truncated:
-        diff = diff[:_PINNED_DIFF_MAX_BYTES] + (
-            b"\n\n[TRUNCATED by beast-harness: the diff exceeds "
-            + str(_PINNED_DIFF_MAX_BYTES).encode()
-            + b" bytes; read the remaining changed files directly.]\n"
-        )
-    target = Path(ws_path) / _PINNED_DIFF_RELPATH
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_bytes(diff)
+    except (OSError, RuntimeError, TimeoutError):
+        stat = b"(changed-file list unavailable; read the diff)"
     stat_text = stat.decode("utf-8", "replace").strip()
     if len(stat_text) > _PINNED_DIFF_STAT_MAX_CHARS:
         stat_text = stat_text[:_PINNED_DIFF_STAT_MAX_CHARS] + "\n... (stat truncated)"
     return (
         f"\n\n[PINNED DIFF: the harness wrote `git diff {base_sha}..{head_sha}` to "
-        f"`{_PINNED_DIFF_RELPATH}` in the workspace"
-        f"{' (truncated)' if truncated else ''}; read it with fs_read. It is a harness "
+        f"`{_PINNED_DIFF_RELPATH}` in the workspace; read it with fs_read. It is a harness "
         f"artifact, not part of the change under review. Changed files:\n{stat_text}]"
     )
-
-
-_OBSERVE_TRUST_TOOLS = "fs_read,grep,glob"
-_PROPOSE_DIFF_TRUST_TOOLS = "fs_read,fs_write,grep,glob"
 
 
 def _format_repo_context_suffix(repo_ref: VerifiedRepoRef | None) -> str:
@@ -879,7 +872,7 @@ class KiroCliDriver:
                 and repo_ref.base_sha
                 and repo_ref.base_sha != repo_ref.commit_sha
             ):
-                effective_prompt += await _materialize_pinned_diff(
+                effective_prompt += await _pinned_diff_note(
                     ws_path, repo_ref.base_sha, repo_ref.commit_sha
                 )
 

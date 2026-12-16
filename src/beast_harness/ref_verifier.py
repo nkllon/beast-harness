@@ -37,6 +37,74 @@ from beast_harness.types import (
 )
 
 _HEX40_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+
+# Harness artifact for reviewers that cannot run git (no shell in ObserveOnly): the pinned
+# range's diff, written before the worktree is locked read-only.
+PINNED_DIFF_RELPATH = ".beast-review/pinned.diff"
+PINNED_DIFF_MAX_BYTES = 4 * 1024 * 1024
+
+
+def write_pinned_diff(wt_dir: Path, base_sha: str, head_sha: str, env: dict[str, str]) -> bool:
+    """Best effort: writes `git diff base..head` into the worktree. Returns whether it did."""
+    cmd = [
+        "git",
+        "-C",
+        str(wt_dir),
+        "-c",
+        "core.fsmonitor=false",
+        "diff",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        base_sha,
+        head_sha,
+    ]
+    try:
+        proc = subprocess.run(
+            cmd,
+            check=False,
+            capture_output=True,
+            timeout=60.0,
+            env={**env, "GIT_OPTIONAL_LOCKS": "0"},
+        )
+        if proc.returncode != 0:
+            return False
+        diff = proc.stdout
+        if len(diff) > PINNED_DIFF_MAX_BYTES:
+            diff = diff[:PINNED_DIFF_MAX_BYTES] + (
+                b"\n\n[TRUNCATED by beast-harness: the diff exceeds "
+                + str(PINNED_DIFF_MAX_BYTES).encode()
+                + b" bytes; read the remaining changed files directly.]\n"
+            )
+        target = wt_dir / PINNED_DIFF_RELPATH
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(diff)
+        # Keep it out of `git status` for reviewers that do have a shell.
+        excl = subprocess.run(
+            ["git", "-C", str(wt_dir), "rev-parse", "--git-path", "info/exclude"],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=30.0,
+            env=env,
+        )
+        if excl.returncode == 0 and excl.stdout.strip():
+            excl_path = Path(excl.stdout.strip())
+            if not excl_path.is_absolute():
+                excl_path = wt_dir / excl_path
+            line = "/.beast-review/"
+            existing = excl_path.read_text(encoding="utf-8") if excl_path.exists() else ""
+            if line not in existing.splitlines():
+                excl_path.parent.mkdir(parents=True, exist_ok=True)
+                with excl_path.open("a", encoding="utf-8") as fh:
+                    fh.write(
+                        ("" if existing.endswith("\n") or not existing else "\n") + line + "\n"
+                    )
+        return True
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 _SAFE_SESSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _CONTROL_OR_SPACE_RE = re.compile(r"[\s\x00-\x1f\x7f]")
 _AUTH_HEADER_RE = re.compile(r"(?i)(authorization\s*:\s*(?:basic|bearer)\s+)[^\s\"']+")
@@ -745,6 +813,9 @@ class PublishedRefVerifier:
                         error_reason=reason,
                     )
                 span.set_attribute("exit_code", 0)
+
+        if verified_ref.base_sha and verified_ref.base_sha != verified_ref.commit_sha:
+            write_pinned_diff(wt_dir, verified_ref.base_sha, verified_ref.commit_sha, env)
 
         if not writable:
             write_bits = stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH
