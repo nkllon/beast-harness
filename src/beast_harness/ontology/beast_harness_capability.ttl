@@ -90,6 +90,14 @@ bh:AstRipgrepSearch a bh:HarnessCapability ;
 bh:ReadOnlyPolicyHook a bh:HarnessCapability ;
     rdfs:label "Deterministic Harness-Enforced Read-Only Tool Policy Hook" .
 
+bh:ReadOnlyShellExec a bh:HarnessCapability ;
+    rdfs:label "Read-Only Shell Commands (git diff/log, test listing) in ObserveOnly" ;
+    rdfs:comment "The reviewer can run shell commands, git included, inside a read-only sandbox while in ObserveOnly. Endpoints without it read files and search only; require it when a review needs git history or commands." .
+
+bh:PinnedDiffArtifact a bh:HarnessCapability ;
+    rdfs:label "Harness-Materialized Pinned Diff File" ;
+    rdfs:comment "The harness writes git diff base_sha..commit_sha into the reviewer worktree (.beast-review/pinned.diff) and names it in the prompt, for reviewers that cannot run git themselves." .
+
 bh:IsolatedContainerExec a bh:HarnessCapability ;
     rdfs:label "Sandboxed Container Command & Test Execution" .
 
