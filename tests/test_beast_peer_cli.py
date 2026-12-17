@@ -1067,10 +1067,17 @@ def test_a_registered_state_that_lost_its_lease_is_not_re_registered(
     env: dict[str, str], tmp_path: Path
 ) -> None:
     # Damaged registrations: a family without a lease, a lease without a family.
-    for damage in ({"lease_id": ""}, {"family": None}, {"family": "nope"}, {"label": None}):
+    for damage in (
+        {"lease_id": ""},
+        {"family": None},
+        {"family": "nope"},
+        {"label": None},
+        {"cwd": "."},
+        {"cwd": "/a/../b"},
+    ):
         _seed_state(env, "shared", "codex", tmp_path)
         _patch_state(env, "shared", **damage)
-        with pytest.raises(beast_peer.PeerCliError, match="partly registered"):
+        with pytest.raises(beast_peer.PeerCliError, match="partly registered|cwd is not"):
             beast_peer.load_state("shared")  # explicit --as and the hook
         with pytest.raises(beast_peer.PeerCliError, match="pass --as"):
             beast_peer.find_states_for_cwd(str(tmp_path))  # implicit lookup
@@ -1080,3 +1087,11 @@ def test_a_deleted_state_file_keeps_the_lease_on_the_next_write() -> None:
     latest: dict[str, object] = {}
     beast_peer._merge_lease(latest, {"lease_id": "L1", "lease_generation": 1}, "L1")
     assert latest["lease_id"] == "L1"  # never "registered but lease missing"
+
+
+def test_a_lease_is_never_merged_into_a_failed_attempt_without_its_registration() -> None:
+    mine = {"lease_id": "L2", "lease_generation": 2, "family": "codex", "label": "codex @ x"}
+    latest = {"peer_id": "shared", "cwd": "/x", "last_fail": 1}  # a hook failed meanwhile
+    beast_peer._merge_lease(latest, {**mine, "peer_id": "shared"}, "L1")
+    assert beast_peer._state_problem(latest, "shared") is None
+    assert latest["family"] == "codex" and latest["label"] == "codex @ x"

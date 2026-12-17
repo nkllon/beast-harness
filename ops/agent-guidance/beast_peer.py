@@ -363,13 +363,19 @@ def _state_problem(st: Any, peer_id: str) -> str | None:
     """
     if not isinstance(st, dict) or st.get("peer_id") != peer_id:
         return "not this peer's state"
-    held = [k for k in ("family", "lease_id", "label") if st.get(k)]
+    cwd = st.get("cwd")
+    if cwd is not None and not (
+        isinstance(cwd, str) and os.path.isabs(cwd) and os.path.normpath(cwd) == cwd
+    ):
+        return "cwd is not a normalized absolute path"
+    held = [k for k in ("family", "lease_id", "label") if st.get(k) is not None]
     if not held:
         return None
     if (
         len(held) == 3
         and st["family"] in FAMILIES
         and isinstance(st["lease_id"], str)
+        and st["lease_id"]
         and isinstance(st["label"], str)
     ):
         return None
@@ -415,15 +421,16 @@ def _merge_lease(latest: dict[str, Any], mine: dict[str, Any], loaded_lease: Any
     """
     if not mine.get("lease_id") or mine["lease_id"] == latest.get("lease_id"):
         return
-    if not latest.get("lease_id"):  # e.g. the file was deleted meanwhile: keep ours
-        latest["lease_id"] = mine["lease_id"]
-        latest["lease_generation"] = mine.get("lease_generation")
+    if latest.get("lease_id") and (
+        mine["lease_id"] == loaded_lease  # nothing new from us: never push an old lease
+        or (latest["lease_id"] != loaded_lease and _gen(mine) <= _gen(latest))
+    ):
         return
-    if mine["lease_id"] == loaded_lease:
-        return  # nothing new from us: never push an old lease over someone else's
-    if latest.get("lease_id") == loaded_lease or _gen(mine) > _gen(latest):
-        latest["lease_id"] = mine["lease_id"]
-        latest["lease_generation"] = mine.get("lease_generation")
+    # Ours wins (also when the file vanished or holds only a failed attempt meanwhile):
+    # a lease is always written together with the registration it belongs to.
+    for key in ("lease_id", "lease_generation", "family", "label"):
+        if key in mine:
+            latest[key] = mine[key]
 
 
 def save_state(peer_id: str, state: dict[str, Any]) -> None:
@@ -666,7 +673,10 @@ def _hook(args: argparse.Namespace) -> None:
         return
     loaded_lease = state.get("lease_id")
     state.update({"peer_id": peer_id, "family": args.family, "cwd": real})
-    state.setdefault("label", f"{args.family} @ {os.path.basename(real)}"[:120])
+    name = "".join(
+        c for c in os.path.basename(real) if unicodedata.category(c)[0] not in "CZ" or c == " "
+    )  # the server refuses control, format and separator characters in a label
+    state.setdefault("label", f"{args.family} @ {name}"[:120])
     last_poll, last_fail = _stamp(state.get("last_poll")), _stamp(state.get("last_fail"))
     now = time.time()
     fresh = 0 <= now - last_poll < POLL_INTERVAL_SECONDS  # a future timestamp is not fresh
