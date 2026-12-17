@@ -2,9 +2,12 @@
 """Install beast-peer hooks and guidance for every interactive agent family.
 
 Dry run by default: prints every file it would change. ``--apply`` makes the changes,
-writing a unique ``.bak-beast-peer-*`` backup next to each existing file first, and
-replacing files atomically. Idempotent: re-running replaces only its own hook commands
-and its own marked guidance block; other hooks, matchers and settings are preserved.
+writing a unique private (0600) ``.bak-beast-peer-*`` backup next to each existing file
+first, and replacing files atomically. Idempotent: re-running replaces only hook commands
+that are exactly ones this installer writes, and its own marked guidance block; other
+hooks (including hand-written beast-peer ones), matchers and settings are preserved.
+It refuses, before writing anything, to replace an executable or Kiro agent it does not
+manage, or to rewrite a hooks setting whose shape it does not understand.
 
 Changes (all user-level, none in any repository):
   ~/.local/bin/beast-peer                      copy of beast_peer.py (0755)
@@ -28,7 +31,6 @@ import argparse
 import json
 import os
 import shlex
-import shutil
 import subprocess
 import tempfile
 import time
@@ -41,6 +43,8 @@ BIN = HOME / ".local" / "bin" / "beast-peer"
 BEGIN = "<!-- beast-peer:begin -->"
 END = "<!-- beast-peer:end -->"
 KIRO_MANAGED = "managed-by: beast-peer install_agent_hooks.py"
+KIRO_DESCRIPTION = f"Kiro default agent plus Beast Network doorbell hooks ({KIRO_MANAGED})"
+BIN_MARKER = '"""beast-peer: automatic Beast Network peer membership and one-call doorbells.'
 STAMP = f"{time.strftime('%Y%m%d%H%M%S')}-{os.getpid()}"
 
 
@@ -48,21 +52,37 @@ class InstallError(RuntimeError):
     pass
 
 
-def _cmd(family: str, event: str, *extra: str) -> str:
-    return " ".join(
-        shlex.quote(p) for p in [str(BIN), "hook", "--family", family, "--event", event, *extra]
-    )
+# Every hook command this installer writes; only exact matches are ever replaced.
+HOOK_SPECS: dict[str, tuple[str, str, tuple[str, ...]]] = {
+    "claude-start": ("claude-code", "session-start", ()),
+    "claude-prompt": ("claude-code", "prompt", ()),
+    "codex-start": ("codex", "session-start", ()),
+    "codex-prompt": ("codex", "prompt", ()),
+    "gemini-start": ("antigravity", "session-start", ()),
+    "gemini-prompt": ("antigravity", "prompt", ("--event-name", "BeforeAgent")),
+    "kiro-start": ("kiro", "session-start", ("--format", "plain")),
+    "kiro-prompt": ("kiro", "prompt", ("--format", "plain")),
+}
+
+
+def _argv(key: str) -> list[str]:
+    family, event, extra = HOOK_SPECS[key]
+    return [str(BIN), "hook", "--family", family, "--event", event, *extra]
+
+
+def _cmd(key: str) -> str:
+    return " ".join(shlex.quote(p) for p in _argv(key))
 
 
 def _is_ours(hook: Any) -> bool:
-    """True only for a command that runs a beast-peer executable's `hook` subcommand."""
-    if not isinstance(hook, dict):
+    """True only for a hook whose command is exactly one this installer writes."""
+    if not isinstance(hook, dict) or not isinstance(hook.get("command"), str):
         return False
     try:
-        argv = shlex.split(str(hook.get("command", "")))
+        argv = shlex.split(hook["command"])
     except ValueError:
         return False
-    return len(argv) >= 2 and os.path.basename(argv[0]) == "beast-peer" and argv[1] == "hook"
+    return any(argv == _argv(key) for key in HOOK_SPECS)
 
 
 def _merge_hooks(cfg: dict[str, Any], events: dict[str, str], timeout: int) -> dict[str, Any]:
@@ -70,8 +90,11 @@ def _merge_hooks(cfg: dict[str, Any], events: dict[str, str], timeout: int) -> d
     if not isinstance(hooks, dict):
         raise InstallError("existing 'hooks' setting is not an object")
     for event, command in events.items():
+        current = hooks.get(event)
+        if current is not None and not isinstance(current, list):
+            raise InstallError(f"existing hooks.{event} is not a list; fix it first")
         kept: list[Any] = []
-        for entry in hooks.get(event, []) or []:
+        for entry in current or []:
             if not isinstance(entry, dict) or not isinstance(entry.get("hooks"), list):
                 kept.append(entry)
                 continue
@@ -93,7 +116,7 @@ def _json_change(path: Path, events: dict[str, str], timeout: int) -> tuple[str,
         raise InstallError(f"{path} is not valid JSON; fix it first ({exc})") from exc
     if not isinstance(cfg, dict):
         raise InstallError(f"{path} is not a JSON object")
-    after = json.dumps(_merge_hooks(cfg, events, timeout), indent=2) + "\n"
+    after = json.dumps(_merge_hooks(cfg, events, timeout), indent=2, ensure_ascii=False) + "\n"
     return before, after
 
 
@@ -112,23 +135,27 @@ def _md_change(path: Path, block: str) -> tuple[str, str]:
 
 def _kiro_change() -> tuple[Path, str, str]:
     path = HOME / ".kiro" / "agents" / "beast-default.json"
+    exists = path.exists() or path.is_symlink()
     before = path.read_text(encoding="utf-8") if path.exists() else ""
-    if before and KIRO_MANAGED not in before:
-        raise InstallError(f"{path} exists and is not managed by this installer; not touching it")
+    if exists:
+        try:
+            current = json.loads(before)
+        except json.JSONDecodeError:
+            current = None
+        if not isinstance(current, dict) or current.get("description") != KIRO_DESCRIPTION:
+            raise InstallError(
+                f"{path} exists and is not managed by this installer; not touching it"
+            )
     agent = {
         "name": "beast-default",
-        "description": f"Kiro default agent plus Beast Network doorbell hooks ({KIRO_MANAGED})",
+        "description": KIRO_DESCRIPTION,
         "tools": ["*"],
         "allowedTools": [],
         "resources": ["file://~/.kiro/steering/**/*.md"],
         "useLegacyMcpJson": True,
         "hooks": {
-            "agentSpawn": [
-                {"command": _cmd("kiro", "session-start", "--format", "plain"), "timeout_ms": 30000}
-            ],
-            "userPromptSubmit": [
-                {"command": _cmd("kiro", "prompt", "--format", "plain"), "timeout_ms": 30000}
-            ],
+            "agentSpawn": [{"command": _cmd("kiro-start"), "timeout_ms": 30000}],
+            "userPromptSubmit": [{"command": _cmd("kiro-prompt"), "timeout_ms": 30000}],
         },
     }
     return path, before, json.dumps(agent, indent=2) + "\n"
@@ -137,29 +164,40 @@ def _kiro_change() -> tuple[Path, str, str]:
 def plan(*, kiro: bool) -> list[tuple[Path, str, str]]:
     changes: list[tuple[Path, str, str]] = []
     src = (HERE / "beast_peer.py").read_text(encoding="utf-8")
-    changes.append((BIN, BIN.read_text(encoding="utf-8") if BIN.exists() else "", src))
+    assert BIN_MARKER in src
+    current_bin = ""
+    if BIN.exists() or BIN.is_symlink():
+        try:
+            current_bin = BIN.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            current_bin = ""
+        if BIN_MARKER not in current_bin:
+            raise InstallError(
+                f"{BIN} exists and is not a beast-peer installed by this script; not touching it"
+            )
+    changes.append((BIN, current_bin, src))
     for path, events, timeout in (
         (
             HOME / ".claude" / "settings.json",
             {
-                "SessionStart": _cmd("claude-code", "session-start"),
-                "UserPromptSubmit": _cmd("claude-code", "prompt"),
+                "SessionStart": _cmd("claude-start"),
+                "UserPromptSubmit": _cmd("claude-prompt"),
             },
             30,
         ),
         (
             HOME / ".codex" / "hooks.json",
             {
-                "SessionStart": _cmd("codex", "session-start"),
-                "UserPromptSubmit": _cmd("codex", "prompt"),
+                "SessionStart": _cmd("codex-start"),
+                "UserPromptSubmit": _cmd("codex-prompt"),
             },
             30,
         ),
         (
             HOME / ".gemini" / "settings.json",
             {
-                "SessionStart": _cmd("antigravity", "session-start"),
-                "BeforeAgent": _cmd("antigravity", "prompt", "--event-name", "BeforeAgent"),
+                "SessionStart": _cmd("gemini-start"),
+                "BeforeAgent": _cmd("gemini-prompt"),
             },
             30000,  # Gemini CLI hook timeouts are milliseconds
         ),
@@ -182,7 +220,11 @@ def _atomic_write(path: Path, text: str, mode: int | None) -> None:
     path = path.resolve() if path.is_symlink() else path  # keep symlinked dotfiles linked
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.exists():
-        shutil.copy2(path, path.with_name(f"{path.name}.bak-beast-peer-{STAMP}"))
+        # Settings files can hold secrets: the backup is created exclusively and private.
+        backup = path.with_name(f"{path.name}.bak-beast-peer-{STAMP}")
+        bfd = os.open(backup, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(bfd, "wb") as fh:
+            fh.write(path.read_bytes())
         mode = mode if mode is not None else path.stat().st_mode & 0o777
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
     try:

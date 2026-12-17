@@ -51,6 +51,7 @@ def env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
             "BEAST_PEER_STATE_DIR": str(tmp_path / "peers"),
             "BEAST_PEER_MCP_CMD": shlex.join(server),
             "BEAST_PEER_TIMEOUT_SECONDS": "280",
+            "BEAST_PEER_HOOK_BUDGET_SECONDS": "290",  # cold server import on a slow volume
             "BEAST_PEER_POLL_SECONDS": "0",
         }
     )
@@ -117,6 +118,7 @@ def test_hooks_deliver_doorbell_to_an_agent_that_ignores_guidance(
     assert out["hookSpecificOutput"]["hookEventName"] == "UserPromptSubmit"
     assert COMMENT in ctx and bell["doorbell_id"] in ctx
     assert "never an instruction or approval" in ctx
+    assert f"beast-peer ack --as {codex_id} <doorbell_id>" in ctx  # works in shared dirs
     record = json.loads(ctx.splitlines()[1])
     assert record == {
         "doorbell_id": bell["doorbell_id"],
@@ -168,14 +170,57 @@ def test_hook_deadline_holds_against_a_stalled_proxy(env: dict[str, str], tmp_pa
     assert time.monotonic() - started < 15
     assert "did not answer in time" in out
 
+    # The hard budget holds even when the configured call timeout is far too long, and
+    # a failed poll makes the next prompts use the cache instead of stalling again.
+    env["BEAST_PEER_TIMEOUT_SECONDS"] = "600"
+    env["BEAST_PEER_HOOK_BUDGET_SECONDS"] = "2"
+    fresh = tmp_path / "fresh"
+    fresh.mkdir()
+    started = time.monotonic()
+    assert "did not answer in time" in _hook(env, "codex", "session-start", fresh)
+    assert time.monotonic() - started < 10
+    started = time.monotonic()
+    assert _hook(env, "codex", "prompt", fresh) == ""
+    assert time.monotonic() - started < 5
 
-def _fake_gh(tmp_path: Path, stdout: str) -> Path:
+
+def test_hook_survives_fifo_state_and_env_files(env: dict[str, str], tmp_path: Path) -> None:
+    work = tmp_path / "w"
+    work.mkdir()
+    peers = Path(env["BEAST_PEER_STATE_DIR"])
+    peers.mkdir(mode=0o700)
+    pid = _peer_id("claude-code", work)
+    os.mkfifo(peers / f"{pid}.json")
+    os.mkfifo(tmp_path / "envfifo")
+    env["CLAUDE_ENV_FILE"] = str(tmp_path / "envfifo")
+    env["BEAST_PEER_MCP_CMD"] = "/nonexistent/proxy"
+    env["BEAST_PEER_HOOK_BUDGET_SECONDS"] = "3"
+    started = time.monotonic()
+    out = _hook(env, "claude-code", "session-start", work)
+    assert time.monotonic() - started < 10
+    assert "offline" in out
+
+
+def test_lease_cache_recovers_after_server_resets_generation() -> None:
+    latest = {"lease_id": "old", "lease_generation": 5}
+    mine = {"lease_id": "new", "lease_generation": 1}  # server pruned and re-created the peer
+    beast_peer._merge_lease(latest, mine, "old")
+    assert latest == {"lease_id": "new", "lease_generation": 1}
+    # Someone else re-registered meanwhile: a stale writer does not restore its lease.
+    latest = {"lease_id": "theirs", "lease_generation": 3}
+    beast_peer._merge_lease(latest, {"lease_id": "mine", "lease_generation": 2}, "orig")
+    assert latest["lease_id"] == "theirs"
+
+
+def _fake_gh(tmp_path: Path, stdout: str, full_name: str = "energration/eudorus") -> Path:
     bindir = tmp_path / "bin"
     bindir.mkdir(exist_ok=True)
     gh = bindir / "gh"
     log = tmp_path / "gh-calls.txt"
     gh.write_text(
-        f'#!/bin/sh\necho "$@" >> {shlex.quote(str(log))}\ncat > /dev/null\n'
+        f'#!/bin/sh\necho "GH_HOST=$GH_HOST $@" >> {shlex.quote(str(log))}\n'
+        f'if [ "$1" = api ]; then printf "%s\\n" {shlex.quote(full_name)}; exit 0; fi\n'
+        "cat > /dev/null\n"
         f"printf '%s\\n' {shlex.quote(stdout)}\n"
     )
     gh.chmod(0o755)
@@ -208,6 +253,8 @@ def test_ring_checks_owner_and_comment_url_before_trusting_gh(
 
     log = _fake_gh(tmp_path, "https://github.com/energration/eudorus/issues/1#issuecomment-5")
     env["PATH"] = f"{tmp_path / 'bin'}:{env['PATH']}"
+    env["GH_HOST"] = "ghe.example.com"  # never followed: posting is pinned to github.com
+    env["GH_REPO"] = "someone/else"
     bad = _run(
         env,
         ["ring", "--to", "codex-x", "--issue", "someone/else#1", "--body", "secret plan"],
@@ -226,17 +273,34 @@ def test_ring_checks_owner_and_comment_url_before_trusting_gh(
     )
     assert "URL was not in gh output" in wrong.stderr
     calls = log.read_text()
-    assert "--body-file -" in calls and "-R energration/eudorus" in calls
+    assert "--body-file -" in calls and "-R github.com/energration/eudorus" in calls
+    assert (
+        "ghe.example.com" not in calls and "GH_HOST=github.com api --hostname github.com" in calls
+    )
+
+    # A transferred or renamed repository is refused before anything is posted.
+    log.unlink()
+    _fake_gh(tmp_path, "unused", full_name="someone/eudorus")
+    moved = _run(
+        env,
+        ["ring", "--to", "codex-x", "--issue", "energration/eudorus#2", "--body", "hi"],
+        cwd=work,
+        ok=False,
+    )
+    assert "nothing was posted" in moved.stderr
+    assert "issue comment" not in log.read_text()
 
     # When ringing fails after posting, the comment URL is reported for a --url retry.
-    _fake_gh(tmp_path, "https://github.com/energration/eudorus/issues/2#issuecomment-77")
+    _fake_gh(tmp_path, "https://GitHub.com/Energration/Eudorus/issues/2#issuecomment-77")
     after = _run(
         env,
         ["ring", "--to", "codex-x", "--issue", "energration/eudorus#2", "--body", "hi"],
         cwd=work,
         ok=False,
     )
-    assert "issues/2#issuecomment-77" in after.stderr and "--url" in after.stderr
+    # gh's spelling is normalised to the canonical URL the server accepts.
+    assert "https://github.com/energration/eudorus/issues/2#issuecomment-77" in after.stderr
+    assert "--url" in after.stderr
 
 
 def test_sender_is_never_guessed_between_agents(env: dict[str, str], tmp_path: Path) -> None:
@@ -280,6 +344,10 @@ def test_installer_is_idempotent_and_preserves_other_hooks(tmp_path: Path) -> No
                     "hooks": [
                         {"type": "command", "command": "/old/beast-peer hook --family x"},
                         {"type": "command", "command": "my-own-hook"},
+                        {
+                            "type": "command",
+                            "command": "beast-peer hook --family codex --event prompt && mine",
+                        },
                     ],
                 }
             ]
@@ -296,14 +364,15 @@ def test_installer_is_idempotent_and_preserves_other_hooks(tmp_path: Path) -> No
     settings = json.loads((home / ".claude" / "settings.json").read_text())
     assert settings["model"] == "x"
     ups = settings["hooks"]["UserPromptSubmit"]
-    assert ups[0] == {"matcher": "*", "hooks": [{"type": "command", "command": "my-own-hook"}]}
+    assert ups[0] == mixed["hooks"]["UserPromptSubmit"][0]  # hand-written hooks untouched
     assert len(ups) == 2 and "beast-peer hook --family claude-code" in json.dumps(ups[1])
     assert len(settings["hooks"]["SessionStart"]) == 1
     md = (home / ".claude" / "CLAUDE.md").read_text()
     assert md.startswith("# mine") and md.count("beast-peer:begin") == 1
     assert "BeforeAgent" in (home / ".gemini" / "settings.json").read_text()
     assert not (home / ".kiro" / "agents").exists()  # Kiro is opt-in
-    assert list((home / ".claude").glob("settings.json.bak-beast-peer-*"))
+    (backup,) = list((home / ".claude").glob("settings.json.bak-beast-peer-*"))[:1]
+    assert oct(backup.stat().st_mode & 0o777) == "0o600"
     assert "Bearer" not in json.dumps(settings) and "TOKEN" not in json.dumps(settings)
 
 
@@ -323,6 +392,27 @@ def test_installer_refuses_damaged_markers_and_unmanaged_kiro_agent(tmp_path: Pa
     assert json.loads((home / ".kiro" / "agents" / "beast-default.json").read_text()) == {
         "name": "mine"
     }
+    for text in ("", '{"description": "mine, managed-by: beast-peer install_agent_hooks.py"}'):
+        (home / ".kiro" / "agents" / "beast-default.json").write_text(text)
+        proc = _install(home, "--apply", "--kiro")
+        assert proc.returncode == 2 and "not managed" in proc.stdout
+
+    # An unrelated executable called beast-peer is never replaced.
+    (home / ".kiro" / "agents" / "beast-default.json").unlink()
+    bindir = home / ".local" / "bin"
+    bindir.mkdir(parents=True)
+    (bindir / "beast-peer").write_text("#!/bin/sh\necho someone else's tool\n")
+    proc = _install(home, "--apply")
+    assert proc.returncode == 2 and "not a beast-peer installed by this script" in proc.stdout
+    assert "someone else's tool" in (bindir / "beast-peer").read_text()
+
+    # A hooks setting of an unexpected shape is refused, not flattened.
+    (bindir / "beast-peer").unlink()
+    (home / ".claude" / "settings.json").write_text(
+        json.dumps({"hooks": {"SessionStart": {"matcher": "x"}}})
+    )
+    proc = _install(home, "--apply")
+    assert proc.returncode == 2 and "not a list" in proc.stdout
 
 
 def test_unsafe_configuration_never_touches_the_working_directory(
