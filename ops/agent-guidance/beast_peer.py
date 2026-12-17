@@ -589,9 +589,10 @@ def _hook(args: argparse.Namespace) -> None:
     try:
         with _locked(peer_id):
             state = load_state(peer_id)
-    except PeerCliError as exc:  # e.g. an unsafe state dir: say so once, never fail silently
+    except (PeerCliError, OSError) as exc:  # e.g. unsafe or unwritable state dir: say so
         if args.event == "session-start":
-            _emit(args.format, args.event, f"Beast Network peer offline ({_one_line(exc)}).")
+            detail = _one_line(exc) if isinstance(exc, PeerCliError) else type(exc).__name__
+            _emit(args.format, args.event, f"Beast Network peer offline ({detail}).")
         return
     if state.get("cwd") and state["cwd"] != real and not override:
         # Hash collision with another directory: fall back to a longer, distinct id.
@@ -679,7 +680,10 @@ def _note_failure(peer_id: str, state: dict[str, Any], loaded_lease: Any) -> Non
         latest = load_state(peer_id)
         if latest.get("family") not in (None, state.get("family")):
             return  # another family took this id meanwhile: never overwrite its cache
-        latest.update({k: state[k] for k in ("peer_id", "family", "cwd", "label") if k in state})
+        # Only a session holding a lease the server granted may claim the id's family; a
+        # failed registration must not lock out the family that actually won it.
+        keys = ("peer_id", "family", "cwd", "label") if state.get("lease_id") else ("peer_id",)
+        latest.update({k: state[k] for k in keys if k in state})
         _merge_lease(latest, state, loaded_lease)
         latest["last_fail"] = time.time()
         save_state(peer_id, latest)

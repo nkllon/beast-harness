@@ -30,6 +30,12 @@ beast_peer = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(beast_peer)
 
 
+@pytest.fixture(autouse=True)
+def _private_state_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # STATE_DIR is read at import: in-process calls must never reach ~/.beast-peers.
+    monkeypatch.setattr(beast_peer, "STATE_DIR", tmp_path / "peers")
+
+
 def _peer_id(family: str, cwd: Path) -> str:
     return beast_peer.default_peer_id(family, str(cwd))
 
@@ -397,7 +403,7 @@ def test_a_user_chosen_peer_id_is_honoured(env: dict[str, str], tmp_path: Path) 
     env["BEAST_PEER_MCP_CMD"] = "/nonexistent/proxy"
     _hook(env, "claude-code", "session-start", tmp_path)
     state = json.loads((Path(env["BEAST_PEER_STATE_DIR"]) / "eudorus-lead.json").read_text())
-    assert state["family"] == "claude-code"
+    assert state["peer_id"] == "eudorus-lead"  # offline: no lease, so no family claimed
 
 
 def test_installed_helper_is_lf_even_from_a_crlf_checkout(tmp_path: Path) -> None:
@@ -972,13 +978,19 @@ def test_installer_repairs_a_world_writable_helper_and_empty_kiro_reply(
 def test_a_failed_hook_never_overwrites_another_familys_cache(
     env: dict[str, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv("BEAST_PEER_STATE_DIR", env["BEAST_PEER_STATE_DIR"])
-    _seed_state(env, "shared", "codex", tmp_path)  # Codex won the race and cached its lease
+    assert beast_peer._state_dir() == Path(env["BEAST_PEER_STATE_DIR"])
+    kiro = {"peer_id": "shared", "family": "kiro", "cwd": str(tmp_path), "label": "k"}
+    # Kiro failed after Codex won the race and cached its lease: nothing is overwritten.
+    _seed_state(env, "shared", "codex", tmp_path)
     state = _patch_state(env, "shared", unread=[_bell(9)])
     before = state.read_text()
-    kiro = {"peer_id": "shared", "family": "kiro", "cwd": str(tmp_path), "label": "k"}
-    beast_peer._note_failure("shared", kiro, None)  # Kiro read empty state, then failed
+    beast_peer._note_failure("shared", kiro, None)
     assert state.read_text() == before
+    # Reverse order: Kiro's failure lands first. Holding no lease, it claims no family,
+    # so Codex's successful registration can still be cached afterwards.
+    state.unlink()
+    beast_peer._note_failure("shared", dict(kiro), None)
+    assert "family" not in json.loads(state.read_text())
 
 
 def test_explicit_sender_is_refused_from_a_writable_state_dir(
