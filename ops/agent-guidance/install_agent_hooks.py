@@ -193,7 +193,8 @@ def _kiro_change() -> tuple[Path, str | None, str]:
 
 def plan(*, kiro: bool) -> list[tuple[Path, str | None, str]]:
     changes: list[tuple[Path, str | None, str]] = []
-    src = _read(HERE / "beast_peer.py") or ""
+    # LF always: a CRLF checkout would otherwise install "#!/usr/bin/env python3\r".
+    src = (_read(HERE / "beast_peer.py") or "").replace("\r\n", "\n")
     if BIN_MARKER not in src:
         raise InstallError("run this from a beast-harness checkout (beast_peer.py not found)")
     current_bin = _read(BIN)

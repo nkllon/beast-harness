@@ -50,6 +50,7 @@ def env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
             "PYTHONPATH": str(ROOT / "src"),
             "BEAST_HARNESS_STATE_DIR": str(tmp_path / "harness"),
             "BEAST_PEER_STATE_DIR": str(tmp_path / "peers"),
+            "HOME": str(tmp_path / "home"),  # the empty-override case falls back to ~
             "BEAST_PEER_MCP_CMD": shlex.join(server),
             "BEAST_PEER_TIMEOUT_SECONDS": "280",
             "BEAST_PEER_HOOK_BUDGET_SECONDS": "290",  # cold server import on a slow volume
@@ -343,6 +344,29 @@ def test_corrupt_state_does_not_silence_the_hook(env: dict[str, str], tmp_path: 
         assert "offline" in _hook(env, "codex", "session-start", tmp_path)
 
 
+def test_an_older_poll_never_overwrites_a_newer_cached_one() -> None:
+    latest: dict[str, object] = {}
+    beast_peer._store_poll(latest, [_bell(2)], started=200.0)  # B started later, finished first
+    beast_peer._store_poll(latest, [], started=100.0)  # A's older, empty result lands after
+    assert latest["unread"] == [_bell(2)] and latest["last_poll_started"] == 200.0
+
+
+def test_installed_helper_is_lf_even_from_a_crlf_checkout(tmp_path: Path) -> None:
+    spec = importlib.util.spec_from_file_location("install_crlf", INSTALLER)
+    assert spec and spec.loader
+    inst = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(inst)
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    for name in ("beast_peer.py", "beast-peers.md"):
+        data = (INSTALLER.parent / name).read_bytes().replace(b"\n", b"\r\n")
+        (checkout / name).write_bytes(data)
+    inst.HERE, inst.HOME = checkout, tmp_path / "home"
+    inst.BIN = inst.HOME / ".local" / "bin" / "beast-peer"
+    (_, _, src) = next(c for c in inst.plan(kiro=False) if c[0] == inst.BIN)
+    assert src.startswith("#!/usr/bin/env python3\n") and "\r" not in src
+
+
 def test_lease_cache_recovers_after_server_resets_generation() -> None:
     latest = {"lease_id": "old", "lease_generation": 5}
     mine = {"lease_id": "new", "lease_generation": 1}  # server pruned and re-created the peer
@@ -456,6 +480,22 @@ def test_ring_checks_owner_and_comment_url_before_trusting_gh(
     assert bad.returncode == 2 and "owner" in bad.stderr
     assert not log.exists()  # nothing was posted
 
+    # What the server would refuse is refused before anything is posted.
+    for bad_args in (
+        ["--to", "claude-work-0000"],
+        ["--to", "codex-x", "--note", "two\nlines"],
+        ["--to", "codex-x", "--note", "rtl\u202eoverride"],
+    ):
+        proc = _run(
+            env,
+            ["ring", *bad_args, "--issue", "energration/eudorus#2", "--body", "hi"],
+            cwd=work,
+            ok=False,
+        )
+        assert proc.returncode == 2
+        assert "nothing was posted" in proc.stderr or "--note" in proc.stderr
+    assert not log.exists()
+
     # gh output naming a different issue is not trusted as our comment URL.
     wrong = _run(
         env,
@@ -508,7 +548,10 @@ def test_sender_is_never_guessed_between_agents(env: dict[str, str], tmp_path: P
     assert "several peers" not in proc.stderr  # explicit identity honoured
 
 
-def test_peer_ids_do_not_collide_across_same_named_directories(tmp_path: Path) -> None:
+def test_peer_ids_do_not_collide_across_same_named_directories(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("BEAST_PEER_ID", raising=False)  # e.g. exported by a Claude hook
     a, b = tmp_path / "a" / "repo", tmp_path / "b" / "repo"
     a.mkdir(parents=True)
     b.mkdir(parents=True)

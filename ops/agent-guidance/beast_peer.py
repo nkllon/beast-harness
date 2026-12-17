@@ -41,6 +41,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -410,6 +411,19 @@ def ensure_registered(mcp: StdioMcp, state: dict[str, Any]) -> None:
     state["lease_generation"] = reply.get("lease_generation")
 
 
+def _store_poll(latest: dict[str, Any], bells: list[dict[str, Any]], started: float) -> None:
+    """Cache a poll result unless a poll that started later has already been cached."""
+    try:
+        newer = float(latest.get("last_poll_started") or 0) > started
+    except (TypeError, ValueError):
+        newer = False
+    if newer:
+        return
+    latest["last_poll_started"] = started
+    latest["last_poll"] = time.time()
+    latest["unread"] = bells
+
+
 def poll_inbox(mcp: StdioMcp, state: dict[str, Any]) -> list[dict[str, Any]]:
     def fetch() -> dict[str, Any]:
         return mcp.call(
@@ -568,6 +582,7 @@ def _hook(args: argparse.Namespace) -> None:
     if args.event == "prompt" and (backing_off or (fresh and state.get("lease_id"))):
         bells = cached
     else:
+        poll_started = time.time()
         try:
             with _mcp(min(CALL_TIMEOUT_SECONDS, max(1.0, HOOK_BUDGET_SECONDS - 4))) as mcp:
                 bells = poll_inbox(mcp, state)
@@ -592,9 +607,8 @@ def _hook(args: argparse.Namespace) -> None:
                     {k: state[k] for k in ("peer_id", "family", "cwd", "label") if k in state}
                 )
                 _merge_lease(latest, state, loaded_lease)
-                latest["last_poll"] = time.time()
                 latest["last_fail"] = 0
-                latest["unread"] = bells
+                _store_poll(latest, bells, poll_started)
                 save_state(peer_id, latest)
         except (PeerCliError, OSError):
             pass  # still show this turn's doorbells; the next prompt polls again
@@ -789,9 +803,18 @@ def cmd_ring(args: argparse.Namespace) -> int:
     for to in args.to:
         if not PEER_ID_RE.fullmatch(to):
             raise PeerCliError(f"bad peer id {to!r}")
-    if len(args.note or "") > 200:
+    note = (args.note or "").strip()
+    if len(note) > MAX_NOTE_CHARS:
         raise PeerCliError("--note is at most 200 characters; put the substance in the comment")
+    if any(
+        unicodedata.category(c)[0] == "C" or unicodedata.category(c) in {"Zl", "Zp"} for c in note
+    ):
+        raise PeerCliError(
+            "--note must be one line of plain text (no control or format characters)"
+        )
     state = _resolve_sender(args)
+    if state.get("peer_id") in args.to:  # the server refuses this; refuse before posting
+        raise PeerCliError("a peer cannot ring its own doorbell; nothing was posted")
     if args.url:
         if not DOORBELL_URL_RE.fullmatch(args.url.strip()):
             raise PeerCliError("--url must be an energration/* or nkllon/* GitHub issue/PR URL")
@@ -822,7 +845,7 @@ def cmd_ring(args: argparse.Namespace) -> int:
                     mcp,
                     state,
                     "peer_notify",
-                    {"from_peer": state["peer_id"], "to": to, "url": url, "note": args.note or ""},
+                    {"from_peer": state["peer_id"], "to": to, "url": url, "note": note},
                 )
                 results.append(
                     {
@@ -877,13 +900,13 @@ def cmd_ack(args: argparse.Namespace) -> int:
 def cmd_inbox(args: argparse.Namespace) -> int:
     state = _resolve_sender(args)
     loaded_lease = state.get("lease_id")
+    poll_started = time.time()
     with _mcp() as mcp:
         bells = poll_inbox(mcp, state)
     with _locked(state["peer_id"]):
         latest = load_state(state["peer_id"]) or dict(state)
         _merge_lease(latest, state, loaded_lease)
-        latest["last_poll"] = time.time()
-        latest["unread"] = bells
+        _store_poll(latest, bells, poll_started)
         save_state(state["peer_id"], latest)
     pid = state["peer_id"]
     print(render_doorbells(pid, bells, None) if bells else f"{pid}: no doorbells")
