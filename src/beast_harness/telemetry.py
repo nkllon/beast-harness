@@ -14,7 +14,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
@@ -461,6 +461,20 @@ class MetricsRegistry:
         self._sessions_active: dict[str, int] = {}
         self._driver_turn_durations: dict[tuple[str, str], _HistogramSeries] = {}
         self._driver_retries: dict[tuple[str, str], int] = {}
+        self._collectors: dict[str, Callable[[], list[str]]] = {}
+
+    def register_collector(self, name: str, collector: Callable[[], list[str]]) -> None:
+        """Register a render-time collector returning Prometheus exposition lines.
+
+        Collectors compute gauges from durable state (for example the peer doorbell
+        store) at scrape time. Registering the same name again replaces the previous one.
+        """
+        with self._lock:
+            self._collectors[name] = collector
+
+    def unregister_collector(self, name: str) -> None:
+        with self._lock:
+            self._collectors.pop(name, None)
 
     def reset(self) -> None:
         with self._lock:
@@ -584,6 +598,13 @@ class MetricsRegistry:
             for (endpoint, reason), count in sorted(self._driver_retries.items()):
                 lbl = _format_labels((("endpoint", endpoint), ("reason", reason)))
                 lines.append(f"beast_harness_driver_retries_total{lbl} {count}")
+            collectors = list(self._collectors.items())
+
+        for name, collector in collectors:
+            try:
+                lines.extend(collector())
+            except Exception as exc:  # a broken collector must never break /metrics
+                logger.warning("Metrics collector %r failed: %s", name, exc)
 
         return "\n".join(lines) + "\n"
 

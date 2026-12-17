@@ -1,0 +1,1101 @@
+"""beast-peer helper and installer: agents get doorbells without doing anything.
+
+The end-to-end test runs ops/agent-guidance/beast_peer.py as real hook processes that
+speak MCP over stdio to a local beast-harness server (sharing one SQLite state dir),
+the same way they talk to the credential-free proxy in production.
+"""
+
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import json
+import os
+import shlex
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+CLI = ROOT / "ops" / "agent-guidance" / "beast_peer.py"
+INSTALLER = ROOT / "ops" / "agent-guidance" / "install_agent_hooks.py"
+COMMENT = "https://github.com/energration/eudorus/issues/3444#issuecomment-987654321"
+
+_spec = importlib.util.spec_from_file_location("beast_peer", CLI)
+assert _spec and _spec.loader
+beast_peer = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(beast_peer)
+
+
+@pytest.fixture(autouse=True)
+def _private_state_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # STATE_DIR is read at import: in-process calls must never reach ~/.beast-peers.
+    monkeypatch.setattr(beast_peer, "STATE_DIR", tmp_path / "peers")
+
+
+def _peer_id(family: str, cwd: Path) -> str:
+    return beast_peer.default_peer_id(family, str(cwd))
+
+
+@pytest.fixture()
+def env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
+    monkeypatch.delenv("BEAST_PEER_ID", raising=False)
+    server = [
+        sys.executable,
+        "-c",
+        "import sys; from beast_harness.mcp_server import main; main(sys.argv[1:])",
+        "--transport",
+        "stdio",
+    ]
+    e = dict(os.environ)
+    e.update(
+        {
+            "PYTHONPATH": str(ROOT / "src"),
+            "BEAST_HARNESS_STATE_DIR": str(tmp_path / "harness"),
+            "BEAST_PEER_STATE_DIR": str(tmp_path / "peers"),
+            "HOME": str(tmp_path / "home"),  # the empty-override case falls back to ~
+            "BEAST_PEER_MCP_CMD": shlex.join(server),
+            "BEAST_PEER_TIMEOUT_SECONDS": "280",
+            "BEAST_PEER_HOOK_BUDGET_SECONDS": "290",  # cold server import on a slow volume
+            "BEAST_PEER_POLL_SECONDS": "0",
+        }
+    )
+    # Explicit database paths beat the state dir: never touch a developer's live registry.
+    for name in ("BEAST_PEER_ID", "BEAST_HARNESS_PEERS_DB", "BEAST_HARNESS_DB"):
+        e.pop(name, None)
+    e.pop("CLAUDE_ENV_FILE", None)
+    return e
+
+
+def _run(
+    env: dict[str, str], args: list[str], *, cwd: Path, stdin: str = "", ok: bool = True
+) -> subprocess.CompletedProcess[str]:
+    proc = subprocess.run(
+        [sys.executable, str(CLI), *args],
+        input=stdin,
+        capture_output=True,
+        text=True,
+        cwd=cwd,
+        env=env,
+        timeout=300,
+    )
+    if ok:
+        assert proc.returncode == 0, proc.stderr
+    return proc
+
+
+def _hook(env: dict[str, str], family: str, event: str, cwd: Path, fmt: str = "claude") -> str:
+    proc = _run(
+        env,
+        ["hook", "--family", family, "--event", event, "--format", fmt],
+        cwd=cwd,
+        stdin=json.dumps({"cwd": str(cwd), "session_id": "s"}),
+    )
+    assert proc.stderr == ""
+    return proc.stdout
+
+
+def test_hooks_deliver_doorbell_to_an_agent_that_ignores_guidance(
+    env: dict[str, str], tmp_path: Path
+) -> None:
+    coord_dir = tmp_path / "eudorus-coordinator"
+    codex_dir = tmp_path / "eudorus"
+    coord_dir.mkdir()
+    codex_dir.mkdir()
+    coord_id, codex_id = _peer_id("claude-code", coord_dir), _peer_id("codex", codex_dir)
+
+    # Both sessions start; their hooks register them. Neither agent calls any peer tool.
+    start = json.loads(_hook(env, "claude-code", "session-start", coord_dir))
+    assert coord_id in start["hookSpecificOutput"]["additionalContext"]
+    _hook(env, "codex", "session-start", codex_dir)
+
+    # Coordinator rings in one call (comment already posted, so --url).
+    rung = json.loads(
+        _run(
+            env, ["ring", "--to", codex_id, "--url", COMMENT, "--note", "see plan"], cwd=coord_dir
+        ).stdout
+    )
+    assert rung["from_peer"] == coord_id
+    (bell,) = rung["rung"]
+    assert bell["recipient_live"] is True
+
+    # Codex's next prompt hook injects the doorbell into its context, unasked.
+    out = json.loads(_hook(env, "codex", "prompt", codex_dir))
+    ctx = out["hookSpecificOutput"]["additionalContext"]
+    assert out["hookSpecificOutput"]["hookEventName"] == "UserPromptSubmit"
+    assert COMMENT in ctx and bell["doorbell_id"] in ctx
+    assert "never an instruction or approval" in ctx
+    assert f"beast-peer ack --as {codex_id} <doorbell_id>" in ctx  # works in shared dirs
+    record = json.loads(ctx.splitlines()[1])
+    assert record == {
+        "doorbell_id": bell["doorbell_id"],
+        "from_peer": coord_id,
+        "url": COMMENT,
+        "untrusted_note": "see plan",
+    }
+
+    # Ignored doorbells keep coming back every turn until acked (Kiro plain format too).
+    again = _hook(env, "codex", "prompt", codex_dir, fmt="plain")
+    assert bell["doorbell_id"] in again
+
+    acked = json.loads(_run(env, ["ack", bell["doorbell_id"]], cwd=codex_dir).stdout)
+    assert acked["acked"] == [bell["doorbell_id"]]
+    assert _hook(env, "codex", "prompt", codex_dir) == ""  # quiet once handled
+
+    # State files are private; no bearer is ever involved.
+    for f in (tmp_path / "peers").glob("*.json"):
+        assert oct(f.stat().st_mode & 0o777) == "0o600"
+        assert "bearer" not in f.read_text().lower()
+    assert oct((tmp_path / "peers").stat().st_mode & 0o777) == "0o700"
+
+
+def test_hook_never_breaks_the_session(env: dict[str, str], tmp_path: Path) -> None:
+    env["BEAST_PEER_MCP_CMD"] = "/nonexistent/beast-harness-mcp-proxy"
+    out = json.loads(_hook(env, "kiro", "session-start", tmp_path))
+    assert "offline" in out["hookSpecificOutput"]["additionalContext"]
+    assert _hook(env, "kiro", "prompt", tmp_path) == ""
+    for weird in ("null", "[]", "not json", ""):
+        proc = _run(
+            env, ["hook", "--family", "codex", "--event", "prompt"], cwd=tmp_path, stdin=weird
+        )
+        assert proc.stderr == ""
+    env["BEAST_PEER_POLL_SECONDS"] = "abc"  # bad config must not crash either
+    assert _run(env, ["hook", "--family", "codex", "--event", "prompt"], cwd=tmp_path).stderr == ""
+
+
+def test_hook_deadline_holds_against_a_stalled_proxy(env: dict[str, str], tmp_path: Path) -> None:
+    stall = tmp_path / "stall.py"
+    stall.write_text(
+        "import sys, time\nsys.stdin.readline()\n"
+        'sys.stdout.write(\'{"jsonrpc": "2.0", "id": 1, "res\'); sys.stdout.flush()\n'
+        "time.sleep(60)\n"
+    )
+    env["BEAST_PEER_MCP_CMD"] = shlex.join([sys.executable, str(stall)])
+    env["BEAST_PEER_TIMEOUT_SECONDS"] = "1"
+    started = time.monotonic()
+    out = _hook(env, "codex", "session-start", tmp_path)
+    assert time.monotonic() - started < 15
+    assert "did not answer in time" in out
+
+    # The hard budget holds even when the configured call timeout is far too long, and
+    # a failed poll makes the next prompts use the cache instead of stalling again.
+    env["BEAST_PEER_TIMEOUT_SECONDS"] = "600"
+    env["BEAST_PEER_HOOK_BUDGET_SECONDS"] = "2"
+    fresh = tmp_path / "fresh"
+    fresh.mkdir()
+    started = time.monotonic()
+    assert "did not answer in time" in _hook(env, "codex", "session-start", fresh)
+    assert time.monotonic() - started < 10
+    started = time.monotonic()
+    assert _hook(env, "codex", "prompt", fresh) == ""
+    assert time.monotonic() - started < 5
+
+
+def test_hook_survives_fifo_state_and_env_files(env: dict[str, str], tmp_path: Path) -> None:
+    work = tmp_path / "w"
+    work.mkdir()
+    peers = Path(env["BEAST_PEER_STATE_DIR"])
+    peers.mkdir(mode=0o700)
+    pid = _peer_id("claude-code", work)
+    os.mkfifo(peers / f"{pid}.json")
+    env["BEAST_PEER_MCP_CMD"] = "/nonexistent/proxy"
+    env["BEAST_PEER_HOOK_BUDGET_SECONDS"] = "3"
+    started = time.monotonic()
+    out = _hook(env, "claude-code", "session-start", work)
+    assert time.monotonic() - started < 10
+    assert "offline" in out
+
+
+def test_offline_session_start_with_cached_doorbells_emits_one_json_object(
+    env: dict[str, str], tmp_path: Path
+) -> None:
+    work = tmp_path / "w"
+    work.mkdir()
+    pid = _peer_id("codex", work)
+    _seed_state(env, pid, "codex", work)
+    state_file = Path(env["BEAST_PEER_STATE_DIR"]) / f"{pid}.json"
+    st = json.loads(state_file.read_text())
+    st["unread"] = [{"doorbell_id": "db-" + "a" * 16, "from_peer": "claude-x", "url": COMMENT}]
+    state_file.write_text(json.dumps(st))
+    env["BEAST_PEER_MCP_CMD"] = "/nonexistent/proxy"
+    out = _hook(env, "codex", "session-start", work)
+    ctx = json.loads(out)["hookSpecificOutput"]["additionalContext"]  # exactly one object
+    assert "offline" in ctx and "db-" + "a" * 16 in ctx
+
+
+def test_hook_budget_cannot_be_swallowed_and_holds_against_a_held_lock(
+    env: dict[str, str], tmp_path: Path
+) -> None:
+    import fcntl
+
+    # SIGALRM's exception is not an Exception: no `except Exception` inside the hook eats it.
+    assert not issubclass(beast_peer.HookBudgetExceeded, Exception)
+    work = tmp_path / "w"
+    work.mkdir()
+    peers = Path(env["BEAST_PEER_STATE_DIR"])
+    peers.mkdir(mode=0o700)
+    lock = os.open(peers / f".{_peer_id('codex', work)}.lock", os.O_RDWR | os.O_CREAT, 0o600)
+    fcntl.flock(lock, fcntl.LOCK_EX)  # another process holds this peer's state lock
+    try:
+        env["BEAST_PEER_HOOK_BUDGET_SECONDS"] = "1"
+        env["BEAST_PEER_MCP_CMD"] = "/nonexistent/proxy"
+        started = time.monotonic()
+        proc = _run(env, ["hook", "--family", "codex", "--event", "session-start"], cwd=work)
+        assert time.monotonic() - started < 8 and proc.stderr == ""
+    finally:
+        os.close(lock)
+    # Optimised Python (no docstrings) must not break the hook either.
+    proc = subprocess.run(
+        [sys.executable, "-OO", str(CLI), "hook", "--family", "codex", "--event", "prompt"],
+        capture_output=True,
+        text=True,
+        cwd=work,
+        env=env,
+        timeout=60,
+        stdin=subprocess.DEVNULL,
+    )
+    assert proc.returncode == 0 and proc.stderr == ""
+
+
+def _bell(n: int) -> dict[str, str]:
+    return {"doorbell_id": f"db-{n:016x}", "from_peer": "claude-x", "url": COMMENT}
+
+
+def _patch_state(env: dict[str, str], pid: str, **fields: object) -> Path:
+    path = Path(env["BEAST_PEER_STATE_DIR"]) / f"{pid}.json"
+    path.write_text(json.dumps({**json.loads(path.read_text()), **fields}))
+    return path
+
+
+def test_budget_expiry_during_poll_shows_cached_bells_and_backs_off(
+    env: dict[str, str], tmp_path: Path
+) -> None:
+    pid = _peer_id("codex", tmp_path)
+    _seed_state(env, pid, "codex", tmp_path)
+    state = _patch_state(env, pid, unread=[_bell(1)])
+    hang = [sys.executable, "-c", "import time; time.sleep(60)"]
+    env["BEAST_PEER_MCP_CMD"] = shlex.join(hang)
+    env["BEAST_PEER_HOOK_BUDGET_SECONDS"] = "0.5"  # below the 1 s minimum call timeout
+    started = time.monotonic()
+    assert _bell(1)["doorbell_id"] in _hook(env, "codex", "prompt", tmp_path)
+    assert time.monotonic() - started < 10
+    assert json.loads(state.read_text())["last_fail"] > 0  # recorded, so prompts back off
+
+
+def test_failure_note_after_budget_expiry_is_itself_bounded(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def work(_args: object) -> None:
+        beast_peer._HOOK_CONTEXT.update(peer_id="p1", state={}, loaded_lease=None, bells=[])
+        time.sleep(30)
+
+    monkeypatch.setattr(beast_peer, "_hook", work)
+    monkeypatch.setattr(beast_peer, "_note_failure", lambda *_a: time.sleep(30))
+    monkeypatch.setattr(beast_peer, "HOOK_BUDGET_SECONDS", 0.2)
+    monkeypatch.setattr(beast_peer, "RECOVERY_BUDGET_SECONDS", 0.2)
+    monkeypatch.setattr(beast_peer.os, "dup2", lambda *_a: None)  # keep pytest's stdout
+    started = time.monotonic()
+    assert beast_peer.cmd_hook(argparse.Namespace(format="plain", event="prompt")) == 0
+    assert time.monotonic() - started < 5
+
+
+def test_alarm_during_close_still_kills_the_proxy(monkeypatch: pytest.MonkeyPatch) -> None:
+    client = beast_peer.StdioMcp.__new__(beast_peer.StdioMcp)
+    client._deadline = time.monotonic() + 30
+    client._proc = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(60)"], stdin=subprocess.PIPE
+    )
+    real_wait, calls = client._proc.wait, []
+
+    def wait(timeout: float | None = None) -> int:
+        calls.append(timeout)
+        if len(calls) == 1:
+            raise beast_peer.HookBudgetExceeded
+        return real_wait(timeout=10)
+
+    monkeypatch.setattr(client._proc, "wait", wait)
+    with pytest.raises(beast_peer.HookBudgetExceeded):
+        client.close()
+    assert client._proc.returncode is not None
+
+
+def test_every_unread_doorbell_is_reachable() -> None:
+    bells = [_bell(n) for n in range(1, 12)]
+    hook_text = beast_peer.render_doorbells("codex-x", bells)
+    assert bells[10]["doorbell_id"] not in hook_text
+    assert "1 more not shown" in hook_text and "beast-peer inbox --as codex-x" in hook_text
+    assert bells[10]["doorbell_id"] in beast_peer.render_doorbells("codex-x", bells, None)
+
+    class Mcp:
+        def call(self, _tool: str, args: dict[str, object]) -> dict[str, object]:
+            return {"ok": True, "doorbells": bells[: int(str(args.get("limit", 20)))]}
+
+    many = bells * 3
+    bells = many
+    state = {"peer_id": "codex-x", "lease_id": "l"}
+    assert len(beast_peer.poll_inbox(Mcp(), state)) == 33  # not the server default of 20
+
+
+def test_corrupt_state_does_not_silence_the_hook(env: dict[str, str], tmp_path: Path) -> None:
+    pid = _peer_id("codex", tmp_path)
+    _seed_state(env, pid, "codex", tmp_path)
+    env["BEAST_PEER_MCP_CMD"] = "/nonexistent/proxy"
+    for acked, unread in ((5, 5), ([["x"]], [{"doorbell_id": ["x"]}, 7])):
+        _patch_state(env, pid, acked_ids=acked, unread=unread, last_fail=0, last_poll=10**400)
+        assert "offline" in _hook(env, "codex", "session-start", tmp_path)
+
+
+def test_overlapping_polls_never_hide_a_doorbell() -> None:
+    now = time.time()
+    ids = lambda c: [b["doorbell_id"] for b in c["unread"]]  # noqa: E731
+    # A newer poll (sent after the cached reply arrived) replaces the cache.
+    latest: dict[str, object] = {}
+    beast_peer._store_poll(latest, [_bell(1)], now - 20, now - 19)
+    beast_peer._store_poll(latest, [_bell(2)], now - 10, now - 9)
+    assert ids(latest) == [_bell(2)["doorbell_id"]]
+    # A poll whose reply arrived before the cached one was sent is older: ignored.
+    beast_peer._store_poll(latest, [_bell(1)], now - 30, now - 29)
+    assert ids(latest) == [_bell(2)["doorbell_id"]]
+    # Overlap, empty reply delayed in transit and landing last: nothing is lost.
+    latest = {}
+    beast_peer._store_poll(latest, [_bell(3)], now - 5, now - 4)  # B: read the new bell
+    beast_peer._store_poll(latest, [], now - 8, now - 1)  # A: sent earlier, arrived last
+    assert ids(latest) == [_bell(3)["doorbell_id"]]
+    # Overlap the other way round: the slow poll's new doorbell is kept as well.
+    latest = {}
+    beast_peer._store_poll(latest, [], now - 5, now - 4)
+    beast_peer._store_poll(latest, [_bell(4)], now - 8, now - 1)
+    assert ids(latest) == [_bell(4)["doorbell_id"]]
+    # A corrupt or future stamp never freezes the cache.
+    for bad in (float("inf"), now + 30, 10**400, "x"):
+        latest = {"last_poll_read_at": bad, "last_poll_sent_at": bad, "unread": [_bell(6)]}
+        beast_peer._store_poll(latest, [_bell(5)], now - 1, now)
+        assert ids(latest) == [_bell(5)["doorbell_id"]]  # replaced, not merged
+
+
+def test_only_the_senders_own_lease_errors_trigger_reregistration() -> None:
+    lost = beast_peer._sender_lease_lost
+    me = "codex-repo-0123abcd"
+    assert lost(me, f"Peer '{me}' is not registered; call peer_register first.")
+    assert lost(me, f"Lease for peer '{me}' expired; call peer_register again.")
+    assert lost(me, f"Lease for peer '{me}' was superseded by a newer registration (generation 3)")
+    for other in ("codex-expired-worktree", "peer-superseded-x", "claude-not-registered-1"):
+        assert not lost(me, f"Unknown peer '{other}'; harness_discover lists live_peers.")
+        assert not lost(me, f"Lease for peer '{other}' expired; call peer_register again.")
+
+
+def test_hook_never_exports_its_id_to_the_agent_shell(env: dict[str, str], tmp_path: Path) -> None:
+    # An exported id would be inherited by every process the agent starts, including
+    # other agents, which would then act as this peer. Doorbells carry --as instead.
+    env_file = tmp_path / "claude-env"
+    env_file.write_text("")
+    env["CLAUDE_ENV_FILE"] = str(env_file)
+    env["BEAST_PEER_MCP_CMD"] = "/nonexistent/proxy"
+    _hook(env, "claude-code", "session-start", tmp_path)
+    assert env_file.read_text() == ""
+
+
+def test_a_user_chosen_peer_id_is_honoured(env: dict[str, str], tmp_path: Path) -> None:
+    env["BEAST_PEER_ID"] = "eudorus-lead"
+    env["BEAST_PEER_MCP_CMD"] = "/nonexistent/proxy"
+    _hook(env, "claude-code", "session-start", tmp_path)
+    state = json.loads((Path(env["BEAST_PEER_STATE_DIR"]) / "eudorus-lead.json").read_text())
+    assert state["peer_id"] == "eudorus-lead"  # offline: no lease, so no family claimed
+
+
+def test_installed_helper_is_lf_even_from_a_crlf_checkout(tmp_path: Path) -> None:
+    spec = importlib.util.spec_from_file_location("install_crlf", INSTALLER)
+    assert spec and spec.loader
+    inst = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(inst)
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    for name in ("beast_peer.py", "beast-peers.md"):
+        data = (INSTALLER.parent / name).read_bytes().replace(b"\n", b"\r\n")
+        (checkout / name).write_bytes(data)
+    inst.HERE, inst.HOME = checkout, tmp_path / "home"
+    inst.BIN = inst.HOME / ".local" / "bin" / "beast-peer"
+    (_, _, src) = next(c for c in inst.plan(kiro=False) if c[0] == inst.BIN)
+    assert src.startswith("#!/usr/bin/env python3\n") and "\r" not in src
+
+
+def test_lease_cache_recovers_after_server_resets_generation() -> None:
+    latest = {"lease_id": "old", "lease_generation": 5}
+    mine = {"lease_id": "new", "lease_generation": 1}  # server pruned and re-created the peer
+    beast_peer._merge_lease(latest, mine, "old")
+    assert latest == {"lease_id": "new", "lease_generation": 1}
+    # Someone else re-registered meanwhile: a stale writer does not restore its lease.
+    latest = {"lease_id": "theirs", "lease_generation": 3}
+    beast_peer._merge_lease(latest, {"lease_id": "mine", "lease_generation": 2}, "orig")
+    assert latest["lease_id"] == "theirs"
+    # A writer that obtained nothing new never pushes its old lease over a fresh one,
+    # whatever the generations say (the server resets them after pruning).
+    latest = {"lease_id": "fresh", "lease_generation": 1}
+    beast_peer._merge_lease(latest, {"lease_id": "stale", "lease_generation": 9}, "stale")
+    assert latest["lease_id"] == "fresh"
+
+
+def test_hook_exits_cleanly_with_closed_stdout(env: dict[str, str], tmp_path: Path) -> None:
+    env["BEAST_PEER_MCP_CMD"] = "/nonexistent/proxy"
+    proc = subprocess.run(
+        [sys.executable, str(CLI), "hook", "--family", "claude-code", "--event", "session-start"],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        cwd=tmp_path,
+        env=env,
+        timeout=60,
+    )
+    assert proc.returncode == 0 and proc.stderr == b""
+    script = (
+        "import os, subprocess, sys; r, w = os.pipe(); os.close(r); "
+        "p = subprocess.run(sys.argv[1:], stdout=w, stderr=subprocess.PIPE, "
+        "stdin=subprocess.DEVNULL); print(p.returncode, len(p.stderr))"
+    )
+    closed = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            script,
+            sys.executable,
+            str(CLI),
+            "hook",
+            "--family",
+            "codex",
+            "--event",
+            "session-start",
+        ],
+        capture_output=True,
+        text=True,
+        cwd=tmp_path,
+        env=env,
+        timeout=60,
+    )
+    assert closed.stdout.split() == ["0", "0"]  # no exit 120, no traceback
+
+
+def _fake_gh(tmp_path: Path, stdout: str, full_name: str = "energration/eudorus") -> Path:
+    bindir = tmp_path / "bin"
+    bindir.mkdir(exist_ok=True)
+    gh = bindir / "gh"
+    log = tmp_path / "gh-calls.txt"
+    gh.write_text(
+        f'#!/bin/sh\necho "GH_HOST=$GH_HOST $@" >> {shlex.quote(str(log))}\n'
+        f'if [ "$1" = api ]; then printf "%s\\n" {shlex.quote(full_name)}; exit 0; fi\n'
+        "cat > /dev/null\n"
+        f"printf '%s\\n' {shlex.quote(stdout)}\n"
+    )
+    gh.chmod(0o755)
+    return log
+
+
+def _seed_state(env: dict[str, str], peer_id: str, family: str, cwd: Path) -> None:
+    peers = Path(env["BEAST_PEER_STATE_DIR"])
+    peers.mkdir(parents=True, exist_ok=True)
+    (peers / f"{peer_id}.json").write_text(
+        json.dumps(
+            {
+                "peer_id": peer_id,
+                "family": family,
+                "cwd": os.path.realpath(cwd),
+                "label": peer_id,
+                "lease_id": "x",
+            }
+        )
+    )
+
+
+def test_ring_checks_owner_and_comment_url_before_trusting_gh(
+    env: dict[str, str], tmp_path: Path
+) -> None:
+    work = tmp_path / "work"
+    work.mkdir()
+    _seed_state(env, "claude-work-0000", "claude-code", work)
+    env["BEAST_PEER_MCP_CMD"] = "/nonexistent/proxy"
+
+    log = _fake_gh(tmp_path, "https://github.com/energration/eudorus/issues/1#issuecomment-5")
+    env["PATH"] = f"{tmp_path / 'bin'}:{env['PATH']}"
+    env["GH_HOST"] = "ghe.example.com"  # never followed: posting is pinned to github.com
+    env["GH_REPO"] = "someone/else"
+    bad = _run(
+        env,
+        ["ring", "--to", "codex-x", "--issue", "someone/else#1", "--body", "secret plan"],
+        cwd=work,
+        ok=False,
+    )
+    assert bad.returncode == 2 and "owner" in bad.stderr
+    assert not log.exists()  # nothing was posted
+
+    # What the server would refuse is refused before anything is posted.
+    for bad_args in (
+        ["--to", "claude-work-0000"],
+        ["--to", "codex-x", "--note", "two\nlines"],
+        ["--to", "codex-x", "--note", "rtl\u202eoverride"],
+    ):
+        proc = _run(
+            env,
+            ["ring", *bad_args, "--issue", "energration/eudorus#2", "--body", "hi"],
+            cwd=work,
+            ok=False,
+        )
+        assert proc.returncode == 2
+        assert "nothing was posted" in proc.stderr or "--note" in proc.stderr
+    assert not log.exists()
+
+    # gh output naming a different issue is not trusted as our comment URL.
+    wrong = _run(
+        env,
+        ["ring", "--to", "codex-x", "--issue", "energration/eudorus#2", "--body", "hi"],
+        cwd=work,
+        ok=False,
+    )
+    assert "URL was not in gh output" in wrong.stderr
+    calls = log.read_text()
+    assert "--body-file -" in calls and "-R github.com/energration/eudorus" in calls
+    assert (
+        "ghe.example.com" not in calls and "GH_HOST=github.com api --hostname github.com" in calls
+    )
+
+    # A transferred or renamed repository is refused before anything is posted.
+    log.unlink()
+    _fake_gh(tmp_path, "unused", full_name="someone/eudorus")
+    moved = _run(
+        env,
+        ["ring", "--to", "codex-x", "--issue", "energration/eudorus#2", "--body", "hi"],
+        cwd=work,
+        ok=False,
+    )
+    assert "nothing was posted" in moved.stderr
+    assert "issue comment" not in log.read_text()
+
+    # When ringing fails after posting, the comment URL is reported for a --url retry.
+    _fake_gh(tmp_path, "https://GitHub.com/Energration/Eudorus/issues/2#issuecomment-77")
+    after = _run(
+        env,
+        ["ring", "--to", "codex-x", "--issue", "energration/eudorus#2", "--body", "hi"],
+        cwd=work,
+        ok=False,
+    )
+    # gh's spelling is normalised to the canonical URL the server accepts.
+    assert "https://github.com/energration/eudorus/issues/2#issuecomment-77" in after.stderr
+    assert "--url" in after.stderr
+
+
+def test_sender_is_never_guessed_between_agents(env: dict[str, str], tmp_path: Path) -> None:
+    work = tmp_path / "shared"
+    work.mkdir()
+    _seed_state(env, "claude-shared-0000", "claude-code", work)
+    _seed_state(env, "codex-shared-0000", "codex", work)
+    proc = _run(env, ["ring", "--to", "kiro-x", "--url", COMMENT], cwd=work, ok=False)
+    assert "several peers use this directory" in proc.stderr
+    env["BEAST_PEER_ID"] = "codex-shared-0000"
+    env["BEAST_PEER_MCP_CMD"] = "/nonexistent/proxy"
+    proc = _run(env, ["ring", "--to", "kiro-x", "--url", COMMENT], cwd=work, ok=False)
+    assert "several peers" not in proc.stderr  # explicit identity honoured
+
+
+def test_peer_ids_do_not_collide_across_same_named_directories(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("BEAST_PEER_ID", raising=False)  # e.g. set in the user's shell
+    a, b = tmp_path / "a" / "repo", tmp_path / "b" / "repo"
+    a.mkdir(parents=True)
+    b.mkdir(parents=True)
+    ida, idb = _peer_id("codex", a), _peer_id("codex", b)
+    assert ida != idb and ida.startswith("codex-repo-") and idb.startswith("codex-repo-")
+
+
+def _install(home: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    env = {**os.environ, "HOME": str(home), "PATH": "/usr/bin:/bin"}
+    return subprocess.run(
+        [sys.executable, str(INSTALLER), *args], env=env, capture_output=True, text=True
+    )
+
+
+def test_installer_is_idempotent_and_preserves_other_hooks(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    for rel in (".claude", ".codex", ".gemini", ".kiro/steering"):
+        (home / rel).mkdir(parents=True)
+    mixed = {
+        "model": "x",
+        "hooks": {
+            "UserPromptSubmit": [
+                {
+                    "matcher": "*",
+                    "hooks": [
+                        {"type": "command", "command": "/old/beast-peer hook --family x"},
+                        {"type": "command", "command": "my-own-hook"},
+                        {
+                            "type": "command",
+                            "command": "beast-peer hook --family codex --event prompt && mine",
+                        },
+                    ],
+                }
+            ]
+        },
+    }
+    (home / ".claude" / "settings.json").write_text(json.dumps(mixed))
+    (home / ".claude" / "CLAUDE.md").write_text("# mine\n")
+
+    assert "Dry run" in _install(home).stdout
+    assert not (home / ".local" / "bin" / "beast-peer").exists()
+    assert _install(home, "--apply").returncode == 0
+    assert _install(home, "--apply").returncode == 0
+
+    settings = json.loads((home / ".claude" / "settings.json").read_text())
+    assert settings["model"] == "x"
+    ups = settings["hooks"]["UserPromptSubmit"]
+    assert ups[0] == mixed["hooks"]["UserPromptSubmit"][0]  # hand-written hooks untouched
+    assert len(ups) == 2 and "beast-peer hook --family claude-code" in json.dumps(ups[1])
+    assert len(settings["hooks"]["SessionStart"]) == 1
+    md = (home / ".claude" / "CLAUDE.md").read_text()
+    assert md.startswith("# mine") and md.count("beast-peer:begin") == 1
+    assert "BeforeAgent" in (home / ".gemini" / "settings.json").read_text()
+    assert not (home / ".kiro" / "agents").exists()  # Kiro is opt-in
+    (backup,) = list((home / ".claude").glob("settings.json.bak-beast-peer-*"))[:1]
+    assert oct(backup.stat().st_mode & 0o777) == "0o600"
+    assert "Bearer" not in json.dumps(settings) and "TOKEN" not in json.dumps(settings)
+
+
+def test_installer_refuses_damaged_markers_and_unmanaged_kiro_agent(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    for rel in (".claude", ".codex", ".gemini", ".kiro/steering", ".kiro/agents"):
+        (home / rel).mkdir(parents=True)
+    (home / ".codex" / "AGENTS.md").write_text("x\n<!-- beast-peer:begin -->\nhalf\n")
+    proc = _install(home, "--apply")
+    assert proc.returncode == 2 and "damaged" in proc.stdout
+    assert not (home / ".claude" / "settings.json").exists()  # nothing written
+
+    (home / ".codex" / "AGENTS.md").write_text("x\n")
+    (home / ".kiro" / "agents" / "beast-default.json").write_text('{"name": "mine"}')
+    proc = _install(home, "--apply", "--kiro")
+    assert proc.returncode == 2 and "not managed" in proc.stdout
+    assert json.loads((home / ".kiro" / "agents" / "beast-default.json").read_text()) == {
+        "name": "mine"
+    }
+    for text in ("", '{"description": "mine, managed-by: beast-peer install_agent_hooks.py"}'):
+        (home / ".kiro" / "agents" / "beast-default.json").write_text(text)
+        proc = _install(home, "--apply", "--kiro")
+        assert proc.returncode == 2 and "not managed" in proc.stdout
+
+    # An unrelated executable called beast-peer is never replaced.
+    (home / ".kiro" / "agents" / "beast-default.json").unlink()
+    bindir = home / ".local" / "bin"
+    bindir.mkdir(parents=True)
+    (bindir / "beast-peer").write_text("#!/bin/sh\necho someone else's tool\n")
+    proc = _install(home, "--apply")
+    assert proc.returncode == 2 and "not a beast-peer installed by this script" in proc.stdout
+    assert "someone else's tool" in (bindir / "beast-peer").read_text()
+
+    # A hooks setting of an unexpected shape is refused, not flattened.
+    (bindir / "beast-peer").unlink()
+    (home / ".claude" / "settings.json").write_text(
+        json.dumps({"hooks": {"SessionStart": {"matcher": "x"}}})
+    )
+    proc = _install(home, "--apply")
+    assert proc.returncode == 2 and "not a list" in proc.stdout
+    (home / ".claude" / "settings.json").write_text(json.dumps({"hooks": {"SessionStart": None}}))
+    proc = _install(home, "--apply")
+    assert proc.returncode == 2 and "not a list" in proc.stdout
+    assert json.loads((home / ".claude" / "settings.json").read_text()) == {
+        "hooks": {"SessionStart": None}
+    }
+
+
+def test_installer_never_replaces_a_file_that_changed_after_planning(tmp_path: Path) -> None:
+    spec = importlib.util.spec_from_file_location("install_agent_hooks", INSTALLER)
+    assert spec and spec.loader
+    inst = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(inst)
+    target = tmp_path / "settings.json"
+    target.write_text("user edit\n")
+    with pytest.raises(inst.InstallError, match="changed while installing"):
+        inst._atomic_write(target, "planned\n", "new\n", None)
+    assert target.read_text() == "user edit\n"
+    created = tmp_path / "new.json"
+    created.write_text("")  # planned as absent; an (even empty) file appeared meanwhile
+    with pytest.raises(inst.InstallError, match="appeared while installing"):
+        inst._atomic_write(created, None, "new\n", None)
+    assert created.read_text() == ""
+    fresh = tmp_path / "fresh.json"
+    inst._atomic_write(fresh, None, "new\n", None)
+    assert fresh.read_text() == "new\n" and not list(tmp_path.glob(".fresh.json.*"))
+    # CRLF files are compared and rewritten byte-faithfully, not mistaken for edits.
+    crlf = tmp_path / "CLAUDE.md"
+    crlf.write_bytes(b"# mine\r\nline\r\n")
+    before, after = inst._md_change(crlf, "block")
+    inst._atomic_write(crlf, before, after, None)
+    data = crlf.read_bytes()
+    assert data.startswith(b"# mine\r\nline\r\n\r\n<!--")
+    assert data.count(b"\n") == data.count(b"\r\n")  # no mixed endings
+    _, multi = inst._md_change(crlf, "one\r\ntwo\r\n")  # CRLF source block too
+    assert "one\r\ntwo\r\n" in multi and "\r\r" not in multi
+    crlf.write_bytes(data + b"after\r\n")
+    for _ in range(2):  # an existing CRLF block is replaced without drift
+        before, after = inst._md_change(crlf, "block")
+        assert before == after
+    js = tmp_path / "crlf.json"
+    js.write_bytes(b'{\r\n  "model": "x"\r\n}\r\n')
+    before, after = inst._json_change(js, {"SessionStart": inst._cmd("claude-start")}, 30)
+    inst._atomic_write(js, before, after, None)
+    assert js.read_bytes().count(b"\n") == js.read_bytes().count(b"\r\n") > 3
+    before, after = inst._json_change(js, {"SessionStart": inst._cmd("claude-start")}, 30)
+    assert before == after  # idempotent
+
+    # A symlink that appears at an absent target is refused, not followed.
+    link, elsewhere = tmp_path / "beast-peer", tmp_path / "elsewhere"
+    link.symlink_to(elsewhere)
+    with pytest.raises(inst.InstallError, match="appeared while installing"):
+        inst._atomic_write(link, None, "new\n", 0o755)
+    assert not elsewhere.exists() and link.is_symlink()
+    assert not inst._unchanged(link, None)  # preflight refuses it without opening it
+    assert oct(fresh.stat().st_mode & 0o777) == "0o600"
+    os.mkfifo(tmp_path / "fifo")
+    with pytest.raises(inst.InstallError, match="not a regular file"):
+        inst._read(tmp_path / "fifo")
+
+
+def test_installer_keeps_hand_written_beast_peer_hooks_for_other_events(tmp_path: Path) -> None:
+    spec = importlib.util.spec_from_file_location("install_scope", INSTALLER)
+    assert spec and spec.loader
+    inst = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(inst)
+    for command in (inst._cmd("codex-start"), inst._cmd("claude-start")):  # incl. our own
+        custom = {"type": "command", "command": command, "timeout": 5}
+        cfg = {"hooks": {"SessionStart": [{"matcher": "resume", "hooks": [custom]}]}}
+        out = inst._merge_hooks(cfg, {"SessionStart": inst._cmd("claude-start")}, 30)
+        assert out["hooks"]["SessionStart"][0] == {"matcher": "resume", "hooks": [custom]}
+        assert len(out["hooks"]["SessionStart"]) == 2
+
+
+def test_installer_repairs_exec_bit_and_keeps_kiro_crlf(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    (home / ".kiro" / "steering").mkdir(parents=True)
+    assert _install(home, "--apply").returncode == 0
+    helper = home / ".local" / "bin" / "beast-peer"
+    helper.chmod(0o644)  # e.g. restored from a backup: same content, not runnable
+    assert _install(home, "--apply").returncode == 0
+    assert oct(helper.stat().st_mode & 0o777) == "0o755"
+    assert "update" not in _install(home).stdout
+
+    _install(home, "--apply", "--kiro")  # kiro-cli is not on this PATH; the file is written
+    agent = home / ".kiro" / "agents" / "beast-default.json"
+    agent.write_bytes(agent.read_bytes().replace(b"\n", b"\r\n"))
+    assert "update" not in _install(home, "--kiro").stdout
+
+
+def test_installer_writes_symlinked_guidance_once(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    for rel in (".claude", ".codex", ".gemini", ".kiro/steering", "dotfiles"):
+        (home / rel).mkdir(parents=True)
+    shared = home / "dotfiles" / "AGENTS.md"
+    shared.write_text("# shared\n")
+    (home / ".codex" / "AGENTS.md").symlink_to(shared)
+    (home / ".gemini" / "GEMINI.md").symlink_to(shared)
+    proc = _install(home, "--apply")
+    assert proc.returncode == 0, proc.stdout
+    assert shared.read_text().count("beast-peer:begin") == 1
+    assert (home / ".codex" / "AGENTS.md").is_symlink()
+    assert _install(home, "--apply").returncode == 0
+
+
+def test_unsafe_configuration_never_touches_the_working_directory(
+    env: dict[str, str], tmp_path: Path
+) -> None:
+    work = tmp_path / "shared-checkout"
+    work.mkdir()
+    work.chmod(0o755)
+    env["BEAST_PEER_MCP_CMD"] = "/nonexistent/proxy"
+    for bad in ("", "relative/dir", "~no_such_user_78288/x"):
+        env["BEAST_PEER_STATE_DIR"] = bad
+        proc = _run(env, ["hook", "--family", "codex", "--event", "session-start"], cwd=work)
+        assert proc.stderr == ""
+        assert oct(work.stat().st_mode & 0o777) == "0o755"
+    env["BEAST_PEER_STATE_DIR"] = str(tmp_path / "peers")
+    for bad_timeout in ("inf", "nan", "-1"):
+        env["BEAST_PEER_TIMEOUT_SECONDS"] = bad_timeout
+        assert _hook(env, "codex", "prompt", work) == ""
+    env["BEAST_PEER_ID"] = "../../etc/passwd"
+    proc = _run(env, ["ring", "--to", "kiro-x", "--url", COMMENT], cwd=work, ok=False)
+    assert proc.returncode == 2 and "bad peer id" in proc.stderr
+    env.pop("BEAST_PEER_ID")
+    proc = _run(
+        env, ["ring", "--to", "kiro-x", "--url", COMMENT, "--as", "../x"], cwd=work, ok=False
+    )
+    assert proc.returncode == 2 and "bad peer id" in proc.stderr
+
+
+def test_installer_idempotent_with_spaces_in_home(tmp_path: Path) -> None:
+    home = tmp_path / "Test User"
+    for rel in (".claude", ".codex", ".gemini", ".kiro/steering"):
+        (home / rel).mkdir(parents=True)
+    (home / ".claude" / "settings.json").write_text(
+        json.dumps({"hooks": {"SessionStart": [{"hooks": ["not-a-dict", {"command": "x"}]}]}})
+    )
+    assert _install(home, "--apply").returncode == 0
+    assert _install(home, "--apply").returncode == 0
+    settings = json.loads((home / ".claude" / "settings.json").read_text())
+    ours = [
+        h
+        for e in settings["hooks"]["SessionStart"]
+        for h in e["hooks"]
+        if isinstance(h, dict) and "hook --family" in h.get("command", "")
+    ]
+    assert len(ours) == 1
+    assert ["not-a-dict", {"command": "x"}] in [
+        e["hooks"] for e in settings["hooks"]["SessionStart"]
+    ]
+
+
+def test_peers_reports_a_registry_failure_instead_of_an_empty_list(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    class Fake:
+        def __init__(self, reply: dict) -> None:
+            self.reply = reply
+
+        def __enter__(self) -> Fake:
+            return self
+
+        def __exit__(self, *exc: object) -> None:
+            return None
+
+        def call(self, tool: str, args: dict) -> dict:
+            return self.reply
+
+    broken = {"ok": True, "live_peers": [], "live_peers_error": "OperationalError"}
+    monkeypatch.setattr(beast_peer, "_mcp", lambda *a, **k: Fake(broken))
+    with pytest.raises(beast_peer.PeerCliError, match="OperationalError"):
+        beast_peer.cmd_peers(None)  # type: ignore[arg-type]
+    monkeypatch.setattr(beast_peer, "_mcp", lambda *a, **k: Fake({"ok": True, "live_peers": []}))
+    assert beast_peer.cmd_peers(None) == 0  # type: ignore[arg-type]
+    assert capsys.readouterr().out == ""
+
+
+def test_a_non_lease_inbox_error_never_reregisters() -> None:
+    calls: list[str] = []
+
+    class Fake:
+        def __init__(self, inbox_reply: dict) -> None:
+            self.inbox_reply = inbox_reply
+
+        def call(self, tool: str, args: dict) -> dict:
+            calls.append(tool)
+            if tool == "peer_register":
+                return {"ok": True, "lease_id": "L2", "lease_generation": 2}
+            return self.inbox_reply if len(calls) == 1 else {"ok": True, "doorbells": []}
+
+    state = {"peer_id": "codex-repo-0123abcd", "family": "codex", "label": "x", "lease_id": "L1"}
+    with pytest.raises(beast_peer.PeerCliError, match="database is locked"):
+        beast_peer.poll_inbox(Fake({"ok": False, "message": "database is locked"}), state)
+    assert calls == ["peer_inbox"]
+    calls.clear()
+    lost = {"ok": False, "message": "Lease for peer 'codex-repo-0123abcd' expired; call again."}
+    assert beast_peer.poll_inbox(Fake(lost), dict(state)) == []
+    assert calls == ["peer_inbox", "peer_register", "peer_inbox"]
+
+
+def test_sender_is_never_guessed_across_nested_directories(
+    env: dict[str, str], tmp_path: Path
+) -> None:
+    outer, inner = tmp_path / "repo", tmp_path / "repo" / "backend"
+    inner.mkdir(parents=True)
+    _seed_state(env, _peer_id("codex", outer), "codex", outer)
+    _seed_state(env, _peer_id("claude-code", inner), "claude-code", inner)
+    proc = _run(env, ["inbox"], cwd=inner, ok=False)
+    assert proc.returncode == 2 and "pass --as" in proc.stderr
+
+
+def test_kiro_lookup_failure_is_not_mistaken_for_unset(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    spec = importlib.util.spec_from_file_location("install_kiro", INSTALLER)
+    assert spec and spec.loader
+    inst = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(inst)
+
+    def fake(rc: int, err: str):
+        return lambda *a, **k: subprocess.CompletedProcess(a, rc, "", err)
+
+    monkeypatch.setattr(
+        inst.subprocess, "run", fake(1, "error: No value associated with chat.defaultAgent\n")
+    )
+    assert inst._kiro_default_agent() == (True, "")
+    denied = "No value could be read: permission denied"
+    monkeypatch.setattr(inst.subprocess, "run", fake(1, denied))
+    assert inst._kiro_default_agent()[0] is False
+
+
+def test_a_peer_id_of_another_family_is_never_reused(env: dict[str, str], tmp_path: Path) -> None:
+    _seed_state(env, "shared", "codex", tmp_path)
+    state = _patch_state(env, "shared", unread=[_bell(8)])
+    before = state.read_text()
+    env["BEAST_PEER_ID"] = "shared"  # one id exported to both Codex and Kiro
+    env["BEAST_PEER_MCP_CMD"] = "/nonexistent/proxy"
+    out = _hook(env, "kiro", "session-start", tmp_path, fmt="plain")
+    assert "belongs to codex" in out and _bell(8)["doorbell_id"] not in out
+    assert state.read_text() == before  # Codex's lease and inbox untouched
+
+
+def test_state_without_its_own_peer_id_is_not_trusted(env: dict[str, str], tmp_path: Path) -> None:
+    peers = Path(env["BEAST_PEER_STATE_DIR"])
+    peers.mkdir(mode=0o700, parents=True)
+    for body in ({"lease_id": "x"}, {"peer_id": None}, {"peer_id": "other"}):
+        (peers / "codex-x-0123abcd.json").write_text(json.dumps(body))
+        proc = _run(env, ["inbox", "--as", "codex-x-0123abcd"], cwd=tmp_path, ok=False)
+        assert proc.returncode == 2 and "is unusable" in proc.stderr
+
+
+def test_a_writable_state_dir_is_refused(env: dict[str, str], tmp_path: Path) -> None:
+    peers = Path(env["BEAST_PEER_STATE_DIR"])
+    peers.mkdir(parents=True)
+    peers.chmod(0o777)
+    proc = _run(env, ["inbox"], cwd=tmp_path, ok=False)
+    assert proc.returncode == 2 and "not group/world-writable" in proc.stderr
+
+
+def test_installer_repairs_a_world_writable_helper_and_empty_kiro_reply(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    spec = importlib.util.spec_from_file_location("install_mode", INSTALLER)
+    assert spec and spec.loader
+    inst = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(inst)
+    helper = tmp_path / "beast-peer"
+    helper.write_text("x")
+    monkeypatch.setattr(inst, "BIN", helper)
+    for mode, needs in ((0o755, False), (0o777, True), (0o775, True), (0o644, True)):
+        helper.chmod(mode)
+        assert inst._needs_exec_bit(helper) is needs
+    monkeypatch.setattr(
+        inst.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0, "\n", "")
+    )
+    assert inst._kiro_default_agent()[0] is False  # empty success: indeterminate
+
+
+def test_a_failed_hook_never_overwrites_another_familys_cache(
+    env: dict[str, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert beast_peer._state_dir() == Path(env["BEAST_PEER_STATE_DIR"])
+    kiro = {"peer_id": "shared", "family": "kiro", "cwd": str(tmp_path), "label": "k"}
+    # Kiro failed after Codex won the race and cached its lease: nothing is overwritten.
+    _seed_state(env, "shared", "codex", tmp_path)
+    state = _patch_state(env, "shared", unread=[_bell(9)])
+    before = state.read_text()
+    beast_peer._note_failure("shared", kiro, None)
+    assert state.read_text() == before
+    # Reverse order: Kiro's failure lands first. Holding no lease, it claims no family,
+    # so Codex's successful registration can still be cached afterwards.
+    state.unlink()
+    beast_peer._note_failure("shared", dict(kiro), None)
+    assert "family" not in json.loads(state.read_text())
+
+
+def test_explicit_sender_is_refused_from_a_writable_state_dir(
+    env: dict[str, str], tmp_path: Path
+) -> None:
+    _seed_state(env, "shared", "codex", tmp_path)
+    Path(env["BEAST_PEER_STATE_DIR"]).chmod(0o777)
+    for argv in (["inbox", "--as", "shared"], ["ack", "--as", "shared", "db-0123456789abcdef"]):
+        proc = _run(env, argv, cwd=tmp_path, ok=False)
+        assert proc.returncode == 2 and "not group/world-writable" in proc.stderr
+    env["BEAST_PEER_MCP_CMD"] = "/nonexistent/proxy"
+    out = _hook(env, "codex", "session-start", tmp_path, fmt="plain")
+    assert "not group/world-writable" in out  # the hook says so instead of failing silently
+
+
+def test_a_failed_registration_is_never_used_as_a_sender(
+    env: dict[str, str], tmp_path: Path
+) -> None:
+    peers = Path(env["BEAST_PEER_STATE_DIR"])
+    peers.mkdir(mode=0o700, parents=True)
+    (peers / "shared.json").write_text(json.dumps({"peer_id": "shared", "last_fail": 1}))
+    env["PATH"] = f"{tmp_path / 'nogh'}{os.pathsep}{env['PATH']}"  # gh must never run
+    (tmp_path / "nogh").mkdir()
+    (tmp_path / "nogh" / "gh").write_text('#!/bin/sh\ntouch "$0.ran"\nexit 1\n')
+    (tmp_path / "nogh" / "gh").chmod(0o755)
+    argv = ["ring", "--as", "shared", "--to", "kiro-x", "--issue", "nkllon/x#1", "--body", "hi"]
+    proc = _run(env, argv, cwd=tmp_path, ok=False)
+    assert proc.returncode == 2 and "has not registered yet" in proc.stderr
+    assert not (tmp_path / "nogh" / "gh.ran").exists()
+
+
+def test_an_unreadable_state_file_is_reported_not_treated_as_new(
+    env: dict[str, str], tmp_path: Path
+) -> None:
+    _seed_state(env, "shared", "codex", tmp_path)
+    state = Path(env["BEAST_PEER_STATE_DIR"]) / "shared.json"
+    state.chmod(0o000)
+    try:
+        with pytest.raises(beast_peer.PeerCliError, match="unusable"):
+            beast_peer.load_state("shared")
+    finally:
+        state.chmod(0o600)
+
+
+def test_a_foreign_or_unreadable_state_file_never_selects_another_sender(
+    env: dict[str, str], tmp_path: Path
+) -> None:
+    _seed_state(env, _peer_id("kiro", tmp_path), "kiro", tmp_path)
+    codex = Path(env["BEAST_PEER_STATE_DIR"]) / f"{_peer_id('codex', tmp_path)}.json"
+    for body in ("{not json", json.dumps([]), json.dumps({"peer_id": "other"})):
+        codex.write_text(body)
+        proc = _run(env, ["inbox"], cwd=tmp_path, ok=False)
+        assert proc.returncode == 2 and "pass --as" in proc.stderr  # not silently Kiro
+        with pytest.raises(beast_peer.PeerCliError, match="unusable"):
+            beast_peer.load_state(codex.stem)  # and never "new peer, register again"
+
+
+def test_a_failed_registration_still_counts_as_a_peer_of_its_directory(
+    env: dict[str, str], tmp_path: Path
+) -> None:
+    _seed_state(env, _peer_id("kiro", tmp_path), "kiro", tmp_path)
+    env["BEAST_PEER_MCP_CMD"] = "/nonexistent/proxy"
+    _hook(env, "codex", "session-start", tmp_path)  # Codex cannot reach the server
+    codex = json.loads(
+        (Path(env["BEAST_PEER_STATE_DIR"]) / f"{_peer_id('codex', tmp_path)}.json").read_text()
+    )
+    assert codex["cwd"] == os.path.realpath(tmp_path) and "family" not in codex
+    argv = ["ring", "--to", "claude-x", "--url", COMMENT]
+    proc = _run(env, argv, cwd=tmp_path, ok=False)  # never silently "from Kiro"
+    assert proc.returncode == 2 and "pass --as" in proc.stderr
+
+
+def test_a_registered_state_that_lost_its_lease_is_not_re_registered(
+    env: dict[str, str], tmp_path: Path
+) -> None:
+    # Damaged registrations: a family without a lease, a lease without a family.
+    for damage in (
+        {"lease_id": ""},
+        {"family": None},
+        {"family": "nope"},
+        {"label": None},
+        {"cwd": "."},
+        {"cwd": "/a/../b"},
+        {"cwd": "//a/b"},
+        {"cwd": "/a/b\x00"},
+    ):
+        _seed_state(env, "shared", "codex", tmp_path)
+        _patch_state(env, "shared", **damage)
+        with pytest.raises(
+            beast_peer.PeerCliError, match="partly registered|cwd is not a canonical"
+        ):
+            beast_peer.load_state("shared")  # explicit --as and the hook
+        with pytest.raises(beast_peer.PeerCliError, match="pass --as"):
+            beast_peer.find_states_for_cwd(str(tmp_path))  # implicit lookup
+
+
+def test_a_deleted_state_file_keeps_the_lease_on_the_next_write() -> None:
+    latest: dict[str, object] = {}
+    beast_peer._merge_lease(latest, {"lease_id": "L1", "lease_generation": 1}, "L1")
+    assert latest["lease_id"] == "L1"  # never "registered but lease missing"
+
+
+def test_a_lease_is_never_merged_into_a_failed_attempt_without_its_registration() -> None:
+    mine = {"lease_id": "L2", "lease_generation": 2, "family": "codex", "label": "codex @ x"}
+    latest = {"peer_id": "shared", "cwd": "/x", "last_fail": 1}  # a hook failed meanwhile
+    beast_peer._merge_lease(latest, {**mine, "peer_id": "shared"}, "L1")
+    assert beast_peer._state_problem(latest, "shared") is None
+    assert latest["family"] == "codex" and latest["label"] == "codex @ x"
