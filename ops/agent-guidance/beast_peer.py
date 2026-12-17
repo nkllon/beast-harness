@@ -357,19 +357,20 @@ def load_state(peer_id: str) -> dict[str, Any]:
     d = _state_dir()
     if d.is_dir() or d.is_symlink():
         _check_state_dir(d)  # every trusted read, not only writes
+    path = _state_path(peer_id)
     try:
-        st = json.loads(_read_regular(_state_path(peer_id)))
+        st = json.loads(_read_regular(path))
     except FileNotFoundError:
         return {}
-    except ValueError:
-        return {}  # corrupt JSON: start over rather than wedge every prompt
-    except OSError as exc:
-        # Unreadable (permissions, a FIFO, a symlink): never mistake that for "not
-        # registered" and re-register over a valid lease. Callers report it.
-        raise PeerCliError(
-            f"peer state for {peer_id} is unreadable ({type(exc).__name__})"
-        ) from None
-    return st if isinstance(st, dict) and st.get("peer_id") == peer_id else {}
+    except (OSError, ValueError) as exc:
+        st, why = None, type(exc).__name__
+    else:
+        why = "not this peer's state"
+    if isinstance(st, dict) and st.get("peer_id") == peer_id:
+        return st
+    # Unreadable, corrupt or someone else's file: never mistake that for "not registered"
+    # and re-register over a lease another session may hold. Callers report it.
+    raise PeerCliError(f"peer state {path} is unusable ({why}); delete it to start over")
 
 
 def _gen(state: dict[str, Any]) -> int:
@@ -419,9 +420,10 @@ def find_states_for_cwd(cwd: str) -> list[dict[str, Any]]:
         try:
             st = json.loads(_read_regular(path))
         except (OSError, ValueError):
-            continue
+            st = None
         if not isinstance(st, dict) or st.get("peer_id") != path.stem:
-            continue  # a state file speaks only for the peer it is named after
+            # Skipping it could leave another peer as the only match and act as that peer.
+            raise PeerCliError(f"peer state {path} is unusable; pass --as <peer_id>")
         scwd = str(st.get("cwd") or "")
         if scwd and (real == scwd or real.startswith(scwd.rstrip("/") + "/")):
             matches.append(st)

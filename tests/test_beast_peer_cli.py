@@ -945,7 +945,7 @@ def test_state_without_its_own_peer_id_is_not_trusted(env: dict[str, str], tmp_p
     for body in ({"lease_id": "x"}, {"peer_id": None}, {"peer_id": "other"}):
         (peers / "codex-x-0123abcd.json").write_text(json.dumps(body))
         proc = _run(env, ["inbox", "--as", "codex-x-0123abcd"], cwd=tmp_path, ok=False)
-        assert proc.returncode == 2 and "no local state" in proc.stderr
+        assert proc.returncode == 2 and "is unusable" in proc.stderr
 
 
 def test_a_writable_state_dir_is_refused(env: dict[str, str], tmp_path: Path) -> None:
@@ -1029,7 +1029,20 @@ def test_an_unreadable_state_file_is_reported_not_treated_as_new(
     state = Path(env["BEAST_PEER_STATE_DIR"]) / "shared.json"
     state.chmod(0o000)
     try:
-        with pytest.raises(beast_peer.PeerCliError, match="unreadable"):
+        with pytest.raises(beast_peer.PeerCliError, match="unusable"):
             beast_peer.load_state("shared")
     finally:
         state.chmod(0o600)
+
+
+def test_a_foreign_or_unreadable_state_file_never_selects_another_sender(
+    env: dict[str, str], tmp_path: Path
+) -> None:
+    _seed_state(env, _peer_id("kiro", tmp_path), "kiro", tmp_path)
+    codex = Path(env["BEAST_PEER_STATE_DIR"]) / f"{_peer_id('codex', tmp_path)}.json"
+    for body in ("{not json", json.dumps([]), json.dumps({"peer_id": "other"})):
+        codex.write_text(body)
+        proc = _run(env, ["inbox"], cwd=tmp_path, ok=False)
+        assert proc.returncode == 2 and "pass --as" in proc.stderr  # not silently Kiro
+        with pytest.raises(beast_peer.PeerCliError, match="unusable"):
+            beast_peer.load_state(codex.stem)  # and never "new peer, register again"
