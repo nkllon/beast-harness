@@ -360,18 +360,48 @@ def test_clock_is_sampled_after_the_write_lock(registry: PeerRegistry, clock: _C
     assert "expired" in result.get("err", "")
 
 
-def test_non_ascii_lease_is_a_peer_error(registry: PeerRegistry) -> None:
-    _pair(registry)
-    with pytest.raises(PeerError, match="superseded"):
-        registry.heartbeat(peer_id="claude-coordinator", lease_id="l\u00e9ase")
+def test_odd_inputs_are_peer_errors(registry: PeerRegistry) -> None:
+    a, _ = _pair(registry)
+    for bad_lease in ("l\u00e9ase", "x\ud800y"):
+        with pytest.raises(PeerError, match="superseded"):
+            registry.heartbeat(peer_id="claude-coordinator", lease_id=bad_lease)
+    with pytest.raises(PeerError, match="limit"):
+        registry.inbox(peer_id="claude-coordinator", lease_id=a["lease_id"], limit="many")
+    with pytest.raises(PeerError, match="doorbell_ids"):
+        registry.ack(peer_id="claude-coordinator", lease_id=a["lease_id"], doorbell_ids=["\ud800"])
 
 
 def test_stale_idle_peers_are_pruned(registry: PeerRegistry, clock: _Clock) -> None:
-    registry.register(peer_id="claude-old-worktree", family="claude-code", ttl_seconds=60)
+    old = registry.register(peer_id="claude-old-worktree", family="claude-code", ttl_seconds=60)
+    peer = registry.register(peer_id="codex-eudorus", family="codex", ttl_seconds=60)
+    # old sends one doorbell that gets acked, and one still pending to a third peer.
+    registry.register(peer_id="kiro", family="kiro", ttl_seconds=60)
+    acked = registry.notify(
+        from_peer="claude-old-worktree",
+        from_lease_id=old["lease_id"],
+        to_peer="codex-eudorus",
+        url=ISSUE,
+    )
+    registry.ack(
+        peer_id="codex-eudorus", lease_id=peer["lease_id"], doorbell_ids=[acked["doorbell_id"]]
+    )
+    registry.notify(
+        from_peer="claude-old-worktree", from_lease_id=old["lease_id"], to_peer="kiro", url=ISSUE
+    )
     clock.now += 31 * 86_400
-    registry.register(peer_id="codex-eudorus", family="codex")
-    assert "claude-old-worktree" not in "\n".join(registry.prometheus_lines())
-    registry.register(peer_id="claude-old-worktree", family="codex")  # family pin released
+    # A sender with a pending doorbell is kept (its generation must not reset).
+    again = registry.register(peer_id="claude-old-worktree", family="claude-code")
+    assert again["lease_generation"] == 2
+    k = registry.register(peer_id="kiro", family="kiro")
+    (bell,) = registry.inbox(peer_id="kiro", lease_id=k["lease_id"])["doorbells"]
+    registry.ack(peer_id="kiro", lease_id=k["lease_id"], doorbell_ids=[bell["doorbell_id"]])
+    clock.now += 31 * 86_400
+    # Now idle with nothing pending: the stale id itself can be reclaimed by another family
+    # and its metric series are gone.
+    registry.register(peer_id="claude-old-worktree", family="codex")
+    text = "\n".join(registry.prometheus_lines())
+    assert 'from_peer="claude-old-worktree"' not in text
+    assert 'to_peer="codex-eudorus"' not in text
 
 
 async def test_discover_survives_peer_store_failure(tmp_path: Path) -> None:
@@ -392,6 +422,6 @@ async def test_discover_survives_peer_store_failure(tmp_path: Path) -> None:
         disc = _json(await build_mcp_server(substrate).call_tool("harness_discover", {}))
         assert disc["ok"] is True
         assert disc["live_peers"] == []
-        assert "disk gone" in disc["live_peers_error"]
+        assert disc["live_peers_error"] == "RuntimeError"
     finally:
         METRICS.unregister_collector("interactive_peers")

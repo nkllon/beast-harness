@@ -5,7 +5,9 @@ are long-running ``BaseAgent`` daemons that announce themselves over Redis. The
 interactive agent sessions Lou runs every day (Claude Code, Codex, Antigravity,
 Kiro) cannot host such a daemon, and the Redis mailbox cannot authenticate a
 sender. This module gives those sessions a peer identity inside the harness
-server itself, reached only through the bearer-authenticated MCP endpoint.
+server itself, reached through the bearer-authenticated MCP endpoint. That bearer
+is shared by every requester, so the harness cannot tell agents apart either: the
+identity check is the linked GitHub comment's author.
 
 Design rules (decided, see the PR description):
 
@@ -14,11 +16,11 @@ Design rules (decided, see the PR description):
   ``github.com/nkllon/*`` and an optional short note. It never carries the
   substantive content, approvals or authority. The receiver must go read the
   linked comment, whose author GitHub authenticates.
-* **Sender identity** is the bearer-authenticated requester connection plus the
-  sender's current *lease* on its peer id. The lease is not a credential (all
-  requesters share the same bearer and any of them may re-register a peer id);
-  it makes a takeover visible (``lease_generation``) and stops one session from
-  acting on another's inbox by mistake.
+* **Sender identity:** ``from_peer`` is whoever holds that peer id's current
+  *lease*. It is not individually authenticated (all requesters share one bearer
+  and any of them may re-register a peer id); the lease makes a takeover visible
+  (``lease_generation``) and stops one session acting on another's inbox by
+  mistake. Receivers confirm the sender through the GitHub comment's author.
 * **Liveness** is a heartbeat with a TTL; peers whose lease expired drop out of
   the live list but keep their inbox, so a doorbell rung while a peer is away is
   waiting when it comes back.
@@ -203,9 +205,8 @@ class PeerRegistry:
         row = conn.execute("SELECT * FROM harness_peers WHERE peer_id = ?", (peer_id,)).fetchone()
         if row is None:
             raise PeerError(f"Peer {peer_id!r} is not registered; call peer_register first.")
-        if not secrets.compare_digest(
-            str(row["lease_id"]).encode("utf-8"), (lease_id or "").strip().encode("utf-8")
-        ):
+        supplied = (lease_id or "").strip().encode("utf-8", errors="replace")
+        if not secrets.compare_digest(str(row["lease_id"]).encode("utf-8"), supplied):
             raise PeerError(
                 f"Lease for peer {peer_id!r} was superseded by a newer registration "
                 f"(generation {row['lease_generation']}); call peer_register again."
@@ -244,7 +245,20 @@ class PeerRegistry:
             raise PeerError(f"ttl_seconds must be between {MIN_TTL_SECONDS} and {MAX_TTL_SECONDS}.")
 
         lease_id = secrets.token_urlsafe(18)
+        pruned: list[str] = []
         with self._txn() as (conn, now):
+            # Forget peers idle for the retention period that have no unacked doorbell to
+            # or from them, so stale worktree-scoped ids release their family pin and stop
+            # producing metric series. Runs before the family check so a stale id can be
+            # reclaimed by its next registration.
+            stale_sql = (
+                "FROM harness_peers WHERE expires_at < ? AND NOT EXISTS "
+                "(SELECT 1 FROM harness_doorbells d WHERE d.acked_at IS NULL AND "
+                "(d.to_peer = harness_peers.peer_id OR d.from_peer = harness_peers.peer_id))"
+            )
+            cutoff = (now - ACKED_RETENTION_SECONDS,)
+            pruned = [str(r[0]) for r in conn.execute(f"SELECT peer_id {stale_sql}", cutoff)]
+            conn.execute(f"DELETE {stale_sql}", cutoff)
             prev = conn.execute(
                 "SELECT family, lease_generation, expires_at FROM harness_peers WHERE peer_id = ?",
                 (pid,),
@@ -254,14 +268,6 @@ class PeerRegistry:
                     f"Peer id {pid!r} is registered to family {prev['family']!r}; "
                     "pick a different peer_id."
                 )
-            # Forget peers idle for the retention period with nothing waiting for them, so
-            # stale worktree-scoped ids do not pin their family or grow metric cardinality.
-            conn.execute(
-                "DELETE FROM harness_peers WHERE expires_at < ? AND peer_id != ? AND NOT EXISTS "
-                "(SELECT 1 FROM harness_doorbells d WHERE d.to_peer = harness_peers.peer_id "
-                "AND d.acked_at IS NULL)",
-                (now - ACKED_RETENTION_SECONDS, pid),
-            )
             generation = int(prev["lease_generation"]) + 1 if prev is not None else 1
             superseded_live = prev is not None and float(prev["expires_at"]) > now
             conn.execute(
@@ -281,6 +287,13 @@ class PeerRegistry:
                 (pid, fam, lbl, lease_id, generation, ttl, now, now, now + ttl),
             )
             unacked = self._unacked_count(conn, pid)
+        if pruned:
+            gone = set(pruned) - {pid}
+            with self._lock:
+                for key in [k for k in self._sent_total if gone.intersection(k)]:
+                    del self._sent_total[key]
+                for key in gone:
+                    self._acked_total.pop(key, None)
         return {
             "peer_id": pid,
             "family": fam,
@@ -393,7 +406,10 @@ class PeerRegistry:
         limit: int = 20,
     ) -> dict[str, Any]:
         pid = validate_peer_id(peer_id)
-        lim = max(1, min(int(limit), 100))
+        try:
+            lim = max(1, min(int(limit), 100))
+        except (TypeError, ValueError) as exc:
+            raise PeerError("limit must be an integer.") from exc
         with self._txn() as (conn, now):
             row = self._require_lease(conn, pid, lease_id, now)
             expires = self._touch(conn, row, now)
@@ -415,6 +431,8 @@ class PeerRegistry:
     def ack(self, *, peer_id: str, lease_id: str, doorbell_ids: list[str]) -> dict[str, Any]:
         pid = validate_peer_id(peer_id)
         ids = [str(i).strip() for i in (doorbell_ids or []) if str(i).strip()]
+        if any(not re.fullmatch(r"db-[0-9a-f]{16}", i) for i in ids):
+            raise PeerError("doorbell_ids must look like 'db-<16 hex>'.")
         if not ids:
             raise PeerError("doorbell_ids must name at least one doorbell.")
         if len(ids) > 100:
