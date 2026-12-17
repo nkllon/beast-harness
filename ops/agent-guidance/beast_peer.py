@@ -288,13 +288,6 @@ def default_peer_id(family: str, cwd: str) -> str:
     return _computed_peer_id(family, cwd)
 
 
-def _same_family(state: dict[str, Any], peer_id: str, family: str) -> bool:
-    """May a hook of ``family`` act as ``peer_id``? Its cached family, or else its prefix."""
-    if state.get("family"):
-        return state["family"] == family
-    return peer_id.startswith(FAMILY_PREFIX[family] + "-")
-
-
 def _computed_peer_id(family: str, cwd: str) -> str:
     real = os.path.realpath(cwd)
     tag = hashlib.sha256(real.encode("utf-8")).hexdigest()[:8]
@@ -426,9 +419,9 @@ def ensure_registered(mcp: StdioMcp, state: dict[str, Any]) -> None:
 def _stamp(value: Any) -> float:
     try:
         v = float(value or 0)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return 0.0
-    return v if math.isfinite(v) and v <= time.time() + 60 else 0.0  # no future stamps
+    return v if math.isfinite(v) and 0 <= v <= time.time() else 0.0  # no future stamps
 
 
 def _store_poll(latest: dict[str, Any], bells: list[dict[str, Any]], read_at: float) -> None:
@@ -554,20 +547,6 @@ def _read_hook_stdin() -> dict[str, Any]:
     return payload if isinstance(payload, dict) else {}
 
 
-def _export_for_claude(peer_id: str) -> None:
-    """Claude Code SessionStart: make BEAST_PEER_ID visible to this session's shell."""
-    env_file = os.environ.get("CLAUDE_ENV_FILE", "").strip()
-    if not env_file:
-        return
-    with contextlib.suppress(OSError):
-        fd = os.open(env_file, os.O_WRONLY | os.O_APPEND | os.O_NONBLOCK | os.O_NOFOLLOW)
-        try:
-            if stat.S_ISREG(os.fstat(fd).st_mode):  # never a FIFO or device
-                os.write(fd, f"export BEAST_PEER_ID={shlex.quote(peer_id)}\n".encode())
-        finally:
-            os.close(fd)
-
-
 def _hook(args: argparse.Namespace) -> None:
     global EVENT_NAME_OVERRIDE
     EVENT_NAME_OVERRIDE = args.event_name or ""
@@ -575,36 +554,20 @@ def _hook(args: argparse.Namespace) -> None:
     cwd = str(payload.get("cwd") or os.getcwd())
     real = os.path.realpath(cwd)
     peer_id = default_peer_id(args.family, cwd)
-    override = bool(os.environ.get("BEAST_PEER_ID", "").strip())
+    override = bool(os.environ.get("BEAST_PEER_ID", "").strip())  # set by the user only
 
     with _locked(peer_id):
         state = load_state(peer_id)
-    if override and not _same_family(state, peer_id, args.family):
-        # Inherited from another agent's shell (Claude exports its id): never take over
-        # that agent's lease or inbox. Use this family's own id for this directory.
-        override = False
-        peer_id = _computed_peer_id(args.family, real)
-        with _locked(peer_id):
-            state = load_state(peer_id)
     if state.get("cwd") and state["cwd"] != real and not override:
         # Hash collision with another directory: fall back to a longer, distinct id.
         digest = hashlib.sha256(real.encode("utf-8")).hexdigest()[:16]
         peer_id = f"{FAMILY_PREFIX[args.family]}-{digest}"
         with _locked(peer_id):
             state = load_state(peer_id)
-    if args.event == "session-start" and args.family == "claude-code":
-        _export_for_claude(peer_id)  # only once the final id is known
     loaded_lease = state.get("lease_id")
     state.update({"peer_id": peer_id, "family": args.family, "cwd": real})
     state.setdefault("label", f"{args.family} @ {os.path.basename(real)}"[:120])
-    try:
-        last_poll = float(state.get("last_poll") or 0)
-    except (TypeError, ValueError):
-        last_poll = 0.0
-    try:
-        last_fail = float(state.get("last_fail") or 0)
-    except (TypeError, ValueError):
-        last_fail = 0.0
+    last_poll, last_fail = _stamp(state.get("last_poll")), _stamp(state.get("last_fail"))
     now = time.time()
     fresh = 0 <= now - last_poll < POLL_INTERVAL_SECONDS  # a future timestamp is not fresh
     backing_off = 0 <= now - last_fail < FAIL_BACKOFF_SECONDS
@@ -654,8 +617,8 @@ def _hook(args: argparse.Namespace) -> None:
             args.format,
             args.event,
             f"You are Beast Network peer '{peer_id}'. To hand work to another agent, post on the "
-            "ticket and ring them in one step: beast-peer ring --to <peer> --issue "
-            "<owner/repo#N> --body-file <file>  (beast-peer peers lists who is live).",
+            f"ticket and ring them in one step: beast-peer ring --as {peer_id} --to <peer> "
+            "--issue <owner/repo#N> --body-file <file>  (beast-peer peers lists who is live).",
         )
 
 
@@ -729,16 +692,6 @@ def _resolve_sender(args: argparse.Namespace) -> dict[str, Any]:
         st = load_state(explicit)
         if not st:
             raise PeerCliError(f"no local state for peer {explicit!r} (has its hook run?)")
-        if not getattr(args, "as_peer", None):
-            # BEAST_PEER_ID is inherited by child processes, including other agents
-            # started from a Claude shell: only honour it inside the directory it names.
-            scwd = str(st.get("cwd") or "")
-            here = os.path.realpath(os.getcwd())
-            if not scwd or not (here == scwd or here.startswith(scwd.rstrip("/") + "/")):
-                raise PeerCliError(
-                    f"BEAST_PEER_ID={explicit} belongs to {scwd or 'another session'}, not "
-                    "this directory; pass --as <peer_id> to act as a peer explicitly"
-                )
         return st
     states = find_states_for_cwd(os.getcwd())
     if not states:
@@ -945,7 +898,7 @@ def cmd_inbox(args: argparse.Namespace) -> int:
     loaded_lease = state.get("lease_id")
     with _mcp() as mcp:
         bells = poll_inbox(mcp, state)
-    read_at = time.time()
+        read_at = time.time()  # when the reply arrived, before the proxy shuts down
     # Caching is best-effort: listing the doorbells is the point of this command.
     with contextlib.suppress(PeerCliError, OSError), _locked(state["peer_id"]):
         latest = load_state(state["peer_id"]) or dict(state)

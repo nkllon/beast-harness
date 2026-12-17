@@ -102,6 +102,9 @@ def _merge_hooks(cfg: dict[str, Any], events: dict[str, str], timeout: int) -> d
             if not isinstance(entry, dict) or not isinstance(entry.get("hooks"), list):
                 kept.append(entry)
                 continue
+            if "matcher" in entry:  # we never write matchers: a matcher entry is the user's
+                kept.append(entry)
+                continue
             others = [h for h in entry["hooks"] if not _is_ours(h, command)]
             if others:
                 kept.append({**entry, "hooks": others})  # keep matcher and sibling hooks

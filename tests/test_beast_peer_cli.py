@@ -195,8 +195,6 @@ def test_hook_survives_fifo_state_and_env_files(env: dict[str, str], tmp_path: P
     peers.mkdir(mode=0o700)
     pid = _peer_id("claude-code", work)
     os.mkfifo(peers / f"{pid}.json")
-    os.mkfifo(tmp_path / "envfifo")
-    env["CLAUDE_ENV_FILE"] = str(tmp_path / "envfifo")
     env["BEAST_PEER_MCP_CMD"] = "/nonexistent/proxy"
     env["BEAST_PEER_HOOK_BUDGET_SECONDS"] = "3"
     started = time.monotonic()
@@ -340,7 +338,7 @@ def test_corrupt_state_does_not_silence_the_hook(env: dict[str, str], tmp_path: 
     _seed_state(env, pid, "codex", tmp_path)
     env["BEAST_PEER_MCP_CMD"] = "/nonexistent/proxy"
     for acked, unread in ((5, 5), ([["x"]], [{"doorbell_id": ["x"]}, 7])):
-        _patch_state(env, pid, acked_ids=acked, unread=unread, last_fail=0)
+        _patch_state(env, pid, acked_ids=acked, unread=unread, last_fail=0, last_poll=10**400)
         assert "offline" in _hook(env, "codex", "session-start", tmp_path)
 
 
@@ -363,29 +361,29 @@ def test_overlapping_polls_never_hide_a_doorbell() -> None:
         _bell(4)["doorbell_id"],
     ]
     # A corrupt or future stamp never freezes the cache.
-    for bad in (float("inf"), now + 3600, "x"):
-        latest = {"last_poll_read_at": bad, "unread": []}
+    for bad in (float("inf"), now + 30, 10**400, "x"):
+        latest = {"last_poll_read_at": bad, "unread": [_bell(6)]}
         beast_peer._store_poll(latest, [_bell(5)], read_at=now)
-        assert latest["unread"] == [_bell(5)]
+        assert latest["unread"] == [_bell(5)]  # replaced, not merged with stale bells
 
 
-def test_inherited_peer_id_of_another_family_is_never_used(
-    env: dict[str, str], tmp_path: Path
-) -> None:
-    claude_dir, codex_dir = tmp_path / "claude-repo", tmp_path / "other-repo"
-    claude_dir.mkdir()
-    codex_dir.mkdir()
-    claude_id = _peer_id("claude-code", claude_dir)
-    _seed_state(env, claude_id, "claude-code", claude_dir)
-    claude_state = _patch_state(env, claude_id, unread=[_bell(7)])
-    before = claude_state.read_text()
-    env["BEAST_PEER_ID"] = claude_id  # exported by Claude, inherited by a Codex it started
+def test_hook_never_exports_its_id_to_the_agent_shell(env: dict[str, str], tmp_path: Path) -> None:
+    # An exported id would be inherited by every process the agent starts, including
+    # other agents, which would then act as this peer. Doorbells carry --as instead.
+    env_file = tmp_path / "claude-env"
+    env_file.write_text("")
+    env["CLAUDE_ENV_FILE"] = str(env_file)
     env["BEAST_PEER_MCP_CMD"] = "/nonexistent/proxy"
-    out = _hook(env, "codex", "session-start", codex_dir)
-    assert _bell(7)["doorbell_id"] not in out and claude_id not in out
-    assert claude_state.read_text() == before  # Claude's lease and inbox untouched
-    proc = _run(env, ["ack", _bell(7)["doorbell_id"]], cwd=codex_dir, ok=False)
-    assert proc.returncode == 2 and "belongs to" in proc.stderr
+    _hook(env, "claude-code", "session-start", tmp_path)
+    assert env_file.read_text() == ""
+
+
+def test_a_user_chosen_peer_id_is_honoured(env: dict[str, str], tmp_path: Path) -> None:
+    env["BEAST_PEER_ID"] = "eudorus-lead"
+    env["BEAST_PEER_MCP_CMD"] = "/nonexistent/proxy"
+    _hook(env, "claude-code", "session-start", tmp_path)
+    state = json.loads((Path(env["BEAST_PEER_STATE_DIR"]) / "eudorus-lead.json").read_text())
+    assert state["family"] == "claude-code"
 
 
 def test_installed_helper_is_lf_even_from_a_crlf_checkout(tmp_path: Path) -> None:
@@ -420,13 +418,7 @@ def test_lease_cache_recovers_after_server_resets_generation() -> None:
     assert latest["lease_id"] == "fresh"
 
 
-def test_hook_exits_cleanly_with_closed_stdout_and_ignores_symlinked_env_file(
-    env: dict[str, str], tmp_path: Path
-) -> None:
-    victim = tmp_path / "victim.txt"
-    victim.write_text("keep\n")
-    (tmp_path / "envlink").symlink_to(victim)
-    env["CLAUDE_ENV_FILE"] = str(tmp_path / "envlink")
+def test_hook_exits_cleanly_with_closed_stdout(env: dict[str, str], tmp_path: Path) -> None:
     env["BEAST_PEER_MCP_CMD"] = "/nonexistent/proxy"
     proc = subprocess.run(
         [sys.executable, str(CLI), "hook", "--family", "claude-code", "--event", "session-start"],
@@ -437,7 +429,6 @@ def test_hook_exits_cleanly_with_closed_stdout_and_ignores_symlinked_env_file(
         timeout=60,
     )
     assert proc.returncode == 0 and proc.stderr == b""
-    assert victim.read_text() == "keep\n"
     script = (
         "import os, subprocess, sys; r, w = os.pipe(); os.close(r); "
         "p = subprocess.run(sys.argv[1:], stdout=w, stderr=subprocess.PIPE, "
@@ -751,11 +742,12 @@ def test_installer_keeps_hand_written_beast_peer_hooks_for_other_events(tmp_path
     assert spec and spec.loader
     inst = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(inst)
-    custom = {"type": "command", "command": inst._cmd("codex-start")}
-    cfg = {"hooks": {"SessionStart": [{"matcher": "resume", "hooks": [custom]}]}}
-    out = inst._merge_hooks(cfg, {"SessionStart": inst._cmd("claude-start")}, 30)
-    assert out["hooks"]["SessionStart"][0] == {"matcher": "resume", "hooks": [custom]}
-    assert len(out["hooks"]["SessionStart"]) == 2
+    for command in (inst._cmd("codex-start"), inst._cmd("claude-start")):  # incl. our own
+        custom = {"type": "command", "command": command, "timeout": 5}
+        cfg = {"hooks": {"SessionStart": [{"matcher": "resume", "hooks": [custom]}]}}
+        out = inst._merge_hooks(cfg, {"SessionStart": inst._cmd("claude-start")}, 30)
+        assert out["hooks"]["SessionStart"][0] == {"matcher": "resume", "hooks": [custom]}
+        assert len(out["hooks"]["SessionStart"]) == 2
 
 
 def test_installer_repairs_exec_bit_and_keeps_kiro_crlf(tmp_path: Path) -> None:
