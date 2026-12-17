@@ -31,6 +31,7 @@ import argparse
 import json
 import os
 import shlex
+import stat
 import subprocess
 import tempfile
 import time
@@ -119,10 +120,19 @@ def _read(path: Path) -> str | None:
     if not (path.exists() or path.is_symlink()):
         return None
     try:
-        with open(path, encoding="utf-8", newline="") as fh:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)  # never hang on a FIFO
+        with os.fdopen(fd, encoding="utf-8", newline="") as fh:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise InstallError(f"{path} is not a regular file; fix it first")
             return fh.read()
     except (OSError, UnicodeDecodeError) as exc:
         raise InstallError(f"cannot read {path} ({type(exc).__name__}); fix it first") from exc
+
+
+def _newline(text: str) -> str:
+    """The file's own line ending, so generated content matches it (CRLF only if uniform)."""
+    crlf = text.count("\r\n")
+    return "\r\n" if crlf and crlf == text.count("\n") else "\n"
 
 
 def _json_change(path: Path, events: dict[str, str], timeout: int) -> tuple[str | None, str]:
@@ -134,20 +144,21 @@ def _json_change(path: Path, events: dict[str, str], timeout: int) -> tuple[str 
     if not isinstance(cfg, dict):
         raise InstallError(f"{path} is not a JSON object")
     after = json.dumps(_merge_hooks(cfg, events, timeout), indent=2, ensure_ascii=False) + "\n"
-    return before, after
+    return before, after.replace("\n", _newline(before or ""))
 
 
 def _md_change(path: Path, block: str) -> tuple[str | None, str]:
     before = _read(path)
     text = before or ""
-    wrapped = f"{BEGIN}\n{block.strip()}\n{END}\n"
+    nl = _newline(text)
+    wrapped = f"{BEGIN}\n{block.strip()}\n{END}\n".replace("\n", nl)
     n_begin, n_end = text.count(BEGIN), text.count(END)
     if n_begin == 0 and n_end == 0:
-        return before, (text.rstrip("\n") + "\n\n" if text.strip() else "") + wrapped
+        return before, (text.rstrip("\r\n") + nl + nl if text.strip() else "") + wrapped
     if n_begin != 1 or n_end != 1 or text.index(BEGIN) > text.index(END):
         raise InstallError(f"{path} has a damaged beast-peer block; fix the markers by hand")
     head, rest = text.split(BEGIN, 1)
-    tail = rest.split(END, 1)[1].lstrip("\n")
+    tail = rest.split(END, 1)[1].lstrip("\r\n")
     return before, head + wrapped + tail
 
 
@@ -248,16 +259,18 @@ def _atomic_write(path: Path, before: str | None, text: str, mode: int | None) -
 
     The last check and the swap are adjacent (no backup or temp-file work in between); a
     write racing that gap of microseconds is the remaining, documented limitation.
-    An absent target is created exclusively, so a file created meanwhile is never lost.
+    An absent target is created exclusively at the planned path itself, so a file or a
+    symlink that appears meanwhile is refused, never replaced or followed.
     """
-    path = path.resolve() if path.is_symlink() else path  # keep symlinked dotfiles linked
+    if before is not None and path.is_symlink():
+        path = path.resolve()  # keep symlinked dotfiles linked
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
             fh.write(text)
         if before is None:  # planned as absent: only ever create, never replace
-            os.chmod(tmp, mode if mode is not None else 0o644)
+            os.chmod(tmp, mode if mode is not None else 0o600)  # settings can hold secrets
             try:
                 os.link(tmp, path)  # exclusive create
             except FileExistsError as exc:

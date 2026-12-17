@@ -7,6 +7,7 @@ the same way they talk to the credential-free proxy in production.
 
 from __future__ import annotations
 
+import argparse
 import importlib.util
 import json
 import os
@@ -250,6 +251,94 @@ def test_hook_budget_cannot_be_swallowed_and_holds_against_a_held_lock(
         stdin=subprocess.DEVNULL,
     )
     assert proc.returncode == 0 and proc.stderr == ""
+
+
+def _bell(n: int) -> dict[str, str]:
+    return {"doorbell_id": f"db-{n:016x}", "from_peer": "claude-x", "url": COMMENT}
+
+
+def _patch_state(env: dict[str, str], pid: str, **fields: object) -> Path:
+    path = Path(env["BEAST_PEER_STATE_DIR"]) / f"{pid}.json"
+    path.write_text(json.dumps({**json.loads(path.read_text()), **fields}))
+    return path
+
+
+def test_budget_expiry_during_poll_shows_cached_bells_and_backs_off(
+    env: dict[str, str], tmp_path: Path
+) -> None:
+    pid = _peer_id("codex", tmp_path)
+    _seed_state(env, pid, "codex", tmp_path)
+    state = _patch_state(env, pid, unread=[_bell(1)])
+    hang = [sys.executable, "-c", "import time; time.sleep(60)"]
+    env["BEAST_PEER_MCP_CMD"] = shlex.join(hang)
+    env["BEAST_PEER_HOOK_BUDGET_SECONDS"] = "0.5"  # below the 1 s minimum call timeout
+    started = time.monotonic()
+    assert _bell(1)["doorbell_id"] in _hook(env, "codex", "prompt", tmp_path)
+    assert time.monotonic() - started < 10
+    assert json.loads(state.read_text())["last_fail"] > 0  # recorded, so prompts back off
+
+
+def test_failure_note_after_budget_expiry_is_itself_bounded(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def work(_args: object) -> None:
+        beast_peer._HOOK_CONTEXT.update(peer_id="p1", state={}, loaded_lease=None, bells=[])
+        time.sleep(30)
+
+    monkeypatch.setattr(beast_peer, "_hook", work)
+    monkeypatch.setattr(beast_peer, "_note_failure", lambda *_a: time.sleep(30))
+    monkeypatch.setattr(beast_peer, "HOOK_BUDGET_SECONDS", 0.2)
+    monkeypatch.setattr(beast_peer, "RECOVERY_BUDGET_SECONDS", 0.2)
+    monkeypatch.setattr(beast_peer.os, "dup2", lambda *_a: None)  # keep pytest's stdout
+    started = time.monotonic()
+    assert beast_peer.cmd_hook(argparse.Namespace(format="plain", event="prompt")) == 0
+    assert time.monotonic() - started < 5
+
+
+def test_alarm_during_close_still_kills_the_proxy(monkeypatch: pytest.MonkeyPatch) -> None:
+    client = beast_peer.StdioMcp.__new__(beast_peer.StdioMcp)
+    client._deadline = time.monotonic() + 30
+    client._proc = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(60)"], stdin=subprocess.PIPE
+    )
+    real_wait, calls = client._proc.wait, []
+
+    def wait(timeout: float | None = None) -> int:
+        calls.append(timeout)
+        if len(calls) == 1:
+            raise beast_peer.HookBudgetExceeded
+        return real_wait(timeout=10)
+
+    monkeypatch.setattr(client._proc, "wait", wait)
+    with pytest.raises(beast_peer.HookBudgetExceeded):
+        client.close()
+    assert client._proc.returncode is not None
+
+
+def test_every_unread_doorbell_is_reachable() -> None:
+    bells = [_bell(n) for n in range(1, 12)]
+    hook_text = beast_peer.render_doorbells("codex-x", bells)
+    assert bells[10]["doorbell_id"] not in hook_text
+    assert "1 more not shown" in hook_text and "beast-peer inbox --as codex-x" in hook_text
+    assert bells[10]["doorbell_id"] in beast_peer.render_doorbells("codex-x", bells, None)
+
+    class Mcp:
+        def call(self, _tool: str, args: dict[str, object]) -> dict[str, object]:
+            return {"ok": True, "doorbells": bells[: int(str(args.get("limit", 20)))]}
+
+    many = bells * 3
+    bells = many
+    state = {"peer_id": "codex-x", "lease_id": "l"}
+    assert len(beast_peer.poll_inbox(Mcp(), state)) == 33  # not the server default of 20
+
+
+def test_corrupt_state_does_not_silence_the_hook(env: dict[str, str], tmp_path: Path) -> None:
+    pid = _peer_id("codex", tmp_path)
+    _seed_state(env, pid, "codex", tmp_path)
+    env["BEAST_PEER_MCP_CMD"] = "/nonexistent/proxy"
+    for acked, unread in ((5, 5), ([["x"]], [{"doorbell_id": ["x"]}, 7])):
+        _patch_state(env, pid, acked_ids=acked, unread=unread, last_fail=0)
+        assert "offline" in _hook(env, "codex", "session-start", tmp_path)
 
 
 def test_lease_cache_recovers_after_server_resets_generation() -> None:
@@ -545,7 +634,31 @@ def test_installer_never_replaces_a_file_that_changed_after_planning(tmp_path: P
     crlf.write_bytes(b"# mine\r\nline\r\n")
     before, after = inst._md_change(crlf, "block")
     inst._atomic_write(crlf, before, after, None)
-    assert crlf.read_bytes().startswith(b"# mine\r\nline\r\n")
+    data = crlf.read_bytes()
+    assert data.startswith(b"# mine\r\nline\r\n\r\n<!--")
+    assert data.count(b"\n") == data.count(b"\r\n")  # no mixed endings
+    crlf.write_bytes(data + b"after\r\n")
+    for _ in range(2):  # an existing CRLF block is replaced without drift
+        before, after = inst._md_change(crlf, "block")
+        assert before == after
+    js = tmp_path / "crlf.json"
+    js.write_bytes(b'{\r\n  "model": "x"\r\n}\r\n')
+    before, after = inst._json_change(js, {"SessionStart": inst._cmd("claude-start")}, 30)
+    inst._atomic_write(js, before, after, None)
+    assert js.read_bytes().count(b"\n") == js.read_bytes().count(b"\r\n") > 3
+    before, after = inst._json_change(js, {"SessionStart": inst._cmd("claude-start")}, 30)
+    assert before == after  # idempotent
+
+    # A symlink that appears at an absent target is refused, not followed.
+    link, elsewhere = tmp_path / "beast-peer", tmp_path / "elsewhere"
+    link.symlink_to(elsewhere)
+    with pytest.raises(inst.InstallError, match="appeared while installing"):
+        inst._atomic_write(link, None, "new\n", 0o755)
+    assert not elsewhere.exists() and link.is_symlink()
+    assert oct(fresh.stat().st_mode & 0o777) == "0o600"
+    os.mkfifo(tmp_path / "fifo")
+    with pytest.raises(inst.InstallError, match="not a regular file"):
+        inst._read(tmp_path / "fifo")
 
 
 def test_installer_writes_symlinked_guidance_once(tmp_path: Path) -> None:
