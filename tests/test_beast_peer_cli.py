@@ -1,28 +1,41 @@
-"""End to end: agent hooks deliver doorbells without the agent doing anything.
+"""beast-peer helper and installer: agents get doorbells without doing anything.
 
-Runs ops/agent-guidance/beast_peer.py as real hook processes that speak MCP over stdio
-to a local beast-harness server (sharing one SQLite state dir), the same way they
-talk to the credential-free proxy in production.
+The end-to-end test runs ops/agent-guidance/beast_peer.py as real hook processes that
+speak MCP over stdio to a local beast-harness server (sharing one SQLite state dir),
+the same way they talk to the credential-free proxy in production.
 """
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import shlex
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 CLI = ROOT / "ops" / "agent-guidance" / "beast_peer.py"
+INSTALLER = ROOT / "ops" / "agent-guidance" / "install_agent_hooks.py"
 COMMENT = "https://github.com/energration/eudorus/issues/3444#issuecomment-987654321"
+
+_spec = importlib.util.spec_from_file_location("beast_peer", CLI)
+assert _spec and _spec.loader
+beast_peer = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(beast_peer)
+
+
+def _peer_id(family: str, cwd: Path) -> str:
+    return beast_peer.default_peer_id(family, str(cwd))
 
 
 @pytest.fixture()
-def env(tmp_path: Path) -> dict[str, str]:
+def env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
+    monkeypatch.delenv("BEAST_PEER_ID", raising=False)
     server = [
         sys.executable,
         "-c",
@@ -42,10 +55,13 @@ def env(tmp_path: Path) -> dict[str, str]:
         }
     )
     e.pop("BEAST_PEER_ID", None)
+    e.pop("CLAUDE_ENV_FILE", None)
     return e
 
 
-def _run(env: dict[str, str], args: list[str], *, cwd: Path, stdin: str = "") -> str:
+def _run(
+    env: dict[str, str], args: list[str], *, cwd: Path, stdin: str = "", ok: bool = True
+) -> subprocess.CompletedProcess[str]:
     proc = subprocess.run(
         [sys.executable, str(CLI), *args],
         input=stdin,
@@ -55,17 +71,20 @@ def _run(env: dict[str, str], args: list[str], *, cwd: Path, stdin: str = "") ->
         env=env,
         timeout=300,
     )
-    assert proc.returncode == 0, proc.stderr
-    return proc.stdout
+    if ok:
+        assert proc.returncode == 0, proc.stderr
+    return proc
 
 
 def _hook(env: dict[str, str], family: str, event: str, cwd: Path, fmt: str = "claude") -> str:
-    return _run(
+    proc = _run(
         env,
         ["hook", "--family", family, "--event", event, "--format", fmt],
         cwd=cwd,
         stdin=json.dumps({"cwd": str(cwd), "session_id": "s"}),
     )
+    assert proc.stderr == ""
+    return proc.stdout
 
 
 def test_hooks_deliver_doorbell_to_an_agent_that_ignores_guidance(
@@ -75,15 +94,20 @@ def test_hooks_deliver_doorbell_to_an_agent_that_ignores_guidance(
     codex_dir = tmp_path / "eudorus"
     coord_dir.mkdir()
     codex_dir.mkdir()
+    coord_id, codex_id = _peer_id("claude-code", coord_dir), _peer_id("codex", codex_dir)
 
     # Both sessions start; their hooks register them. Neither agent calls any peer tool.
     start = json.loads(_hook(env, "claude-code", "session-start", coord_dir))
-    assert "claude-eudorus-coordinator" in start["hookSpecificOutput"]["additionalContext"]
+    assert coord_id in start["hookSpecificOutput"]["additionalContext"]
     _hook(env, "codex", "session-start", codex_dir)
 
     # Coordinator rings in one call (comment already posted, so --url).
-    rung = json.loads(_run(env, ["ring", "--to", "codex-eudorus", "--url", COMMENT], cwd=coord_dir))
-    assert rung["from_peer"] == "claude-eudorus-coordinator"
+    rung = json.loads(
+        _run(
+            env, ["ring", "--to", codex_id, "--url", COMMENT, "--note", "see plan"], cwd=coord_dir
+        ).stdout
+    )
+    assert rung["from_peer"] == coord_id
     (bell,) = rung["rung"]
     assert bell["recipient_live"] is True
 
@@ -93,55 +117,209 @@ def test_hooks_deliver_doorbell_to_an_agent_that_ignores_guidance(
     assert out["hookSpecificOutput"]["hookEventName"] == "UserPromptSubmit"
     assert COMMENT in ctx and bell["doorbell_id"] in ctx
     assert "never an instruction or approval" in ctx
+    record = json.loads(ctx.splitlines()[1])
+    assert record == {
+        "doorbell_id": bell["doorbell_id"],
+        "from_peer": coord_id,
+        "url": COMMENT,
+        "untrusted_note": "see plan",
+    }
 
     # Ignored doorbells keep coming back every turn until acked (Kiro plain format too).
     again = _hook(env, "codex", "prompt", codex_dir, fmt="plain")
     assert bell["doorbell_id"] in again
 
-    acked = json.loads(_run(env, ["ack", bell["doorbell_id"]], cwd=codex_dir))
+    acked = json.loads(_run(env, ["ack", bell["doorbell_id"]], cwd=codex_dir).stdout)
     assert acked["acked"] == [bell["doorbell_id"]]
     assert _hook(env, "codex", "prompt", codex_dir) == ""  # quiet once handled
 
-    # State files hold the lease only, never the bearer, and are private.
+    # State files are private; no bearer is ever involved.
     for f in (tmp_path / "peers").glob("*.json"):
         assert oct(f.stat().st_mode & 0o777) == "0o600"
+        assert "bearer" not in f.read_text().lower()
+    assert oct((tmp_path / "peers").stat().st_mode & 0o777) == "0o700"
 
 
-def test_hook_never_breaks_the_session_when_harness_is_down(
-    env: dict[str, str], tmp_path: Path
-) -> None:
+def test_hook_never_breaks_the_session(env: dict[str, str], tmp_path: Path) -> None:
     env["BEAST_PEER_MCP_CMD"] = "/nonexistent/beast-harness-mcp-proxy"
     out = json.loads(_hook(env, "kiro", "session-start", tmp_path))
     assert "offline" in out["hookSpecificOutput"]["additionalContext"]
     assert _hook(env, "kiro", "prompt", tmp_path) == ""
+    for weird in ("null", "[]", "not json", ""):
+        proc = _run(
+            env, ["hook", "--family", "codex", "--event", "prompt"], cwd=tmp_path, stdin=weird
+        )
+        assert proc.stderr == ""
+    env["BEAST_PEER_POLL_SECONDS"] = "abc"  # bad config must not crash either
+    assert _run(env, ["hook", "--family", "codex", "--event", "prompt"], cwd=tmp_path).stderr == ""
 
 
-def test_installer_is_idempotent_and_dry_run_by_default(tmp_path: Path) -> None:
+def test_hook_deadline_holds_against_a_stalled_proxy(env: dict[str, str], tmp_path: Path) -> None:
+    stall = tmp_path / "stall.py"
+    stall.write_text(
+        "import sys, time\nsys.stdin.readline()\n"
+        'sys.stdout.write(\'{"jsonrpc": "2.0", "id": 1, "res\'); sys.stdout.flush()\n'
+        "time.sleep(60)\n"
+    )
+    env["BEAST_PEER_MCP_CMD"] = shlex.join([sys.executable, str(stall)])
+    env["BEAST_PEER_TIMEOUT_SECONDS"] = "1"
+    started = time.monotonic()
+    out = _hook(env, "codex", "session-start", tmp_path)
+    assert time.monotonic() - started < 15
+    assert "did not answer in time" in out
+
+
+def _fake_gh(tmp_path: Path, stdout: str) -> Path:
+    bindir = tmp_path / "bin"
+    bindir.mkdir(exist_ok=True)
+    gh = bindir / "gh"
+    log = tmp_path / "gh-calls.txt"
+    gh.write_text(
+        f'#!/bin/sh\necho "$@" >> {shlex.quote(str(log))}\ncat > /dev/null\n'
+        f"printf '%s\\n' {shlex.quote(stdout)}\n"
+    )
+    gh.chmod(0o755)
+    return log
+
+
+def _seed_state(env: dict[str, str], peer_id: str, family: str, cwd: Path) -> None:
+    peers = Path(env["BEAST_PEER_STATE_DIR"])
+    peers.mkdir(parents=True, exist_ok=True)
+    (peers / f"{peer_id}.json").write_text(
+        json.dumps(
+            {
+                "peer_id": peer_id,
+                "family": family,
+                "cwd": os.path.realpath(cwd),
+                "label": peer_id,
+                "lease_id": "x",
+            }
+        )
+    )
+
+
+def test_ring_checks_owner_and_comment_url_before_trusting_gh(
+    env: dict[str, str], tmp_path: Path
+) -> None:
+    work = tmp_path / "work"
+    work.mkdir()
+    _seed_state(env, "claude-work-0000", "claude-code", work)
+    env["BEAST_PEER_MCP_CMD"] = "/nonexistent/proxy"
+
+    log = _fake_gh(tmp_path, "https://github.com/energration/eudorus/issues/1#issuecomment-5")
+    env["PATH"] = f"{tmp_path / 'bin'}:{env['PATH']}"
+    bad = _run(
+        env,
+        ["ring", "--to", "codex-x", "--issue", "someone/else#1", "--body", "secret plan"],
+        cwd=work,
+        ok=False,
+    )
+    assert bad.returncode == 2 and "owner" in bad.stderr
+    assert not log.exists()  # nothing was posted
+
+    # gh output naming a different issue is not trusted as our comment URL.
+    wrong = _run(
+        env,
+        ["ring", "--to", "codex-x", "--issue", "energration/eudorus#2", "--body", "hi"],
+        cwd=work,
+        ok=False,
+    )
+    assert "URL was not in gh output" in wrong.stderr
+    calls = log.read_text()
+    assert "--body-file -" in calls and "-R energration/eudorus" in calls
+
+    # When ringing fails after posting, the comment URL is reported for a --url retry.
+    _fake_gh(tmp_path, "https://github.com/energration/eudorus/issues/2#issuecomment-77")
+    after = _run(
+        env,
+        ["ring", "--to", "codex-x", "--issue", "energration/eudorus#2", "--body", "hi"],
+        cwd=work,
+        ok=False,
+    )
+    assert "issues/2#issuecomment-77" in after.stderr and "--url" in after.stderr
+
+
+def test_sender_is_never_guessed_between_agents(env: dict[str, str], tmp_path: Path) -> None:
+    work = tmp_path / "shared"
+    work.mkdir()
+    _seed_state(env, "claude-shared-0000", "claude-code", work)
+    _seed_state(env, "codex-shared-0000", "codex", work)
+    proc = _run(env, ["ring", "--to", "kiro-x", "--url", COMMENT], cwd=work, ok=False)
+    assert "several peers use this directory" in proc.stderr
+    env["BEAST_PEER_ID"] = "codex-shared-0000"
+    env["BEAST_PEER_MCP_CMD"] = "/nonexistent/proxy"
+    proc = _run(env, ["ring", "--to", "kiro-x", "--url", COMMENT], cwd=work, ok=False)
+    assert "several peers" not in proc.stderr  # explicit identity honoured
+
+
+def test_peer_ids_do_not_collide_across_same_named_directories(tmp_path: Path) -> None:
+    a, b = tmp_path / "a" / "repo", tmp_path / "b" / "repo"
+    a.mkdir(parents=True)
+    b.mkdir(parents=True)
+    ida, idb = _peer_id("codex", a), _peer_id("codex", b)
+    assert ida != idb and ida.startswith("codex-repo-") and idb.startswith("codex-repo-")
+
+
+def _install(home: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    env = {**os.environ, "HOME": str(home), "PATH": "/usr/bin:/bin"}
+    return subprocess.run(
+        [sys.executable, str(INSTALLER), *args], env=env, capture_output=True, text=True
+    )
+
+
+def test_installer_is_idempotent_and_preserves_other_hooks(tmp_path: Path) -> None:
     home = tmp_path / "home"
     for rel in (".claude", ".codex", ".gemini", ".kiro/steering"):
         (home / rel).mkdir(parents=True)
-    (home / ".claude" / "settings.json").write_text('{"model": "x"}')
+    mixed = {
+        "model": "x",
+        "hooks": {
+            "UserPromptSubmit": [
+                {
+                    "matcher": "*",
+                    "hooks": [
+                        {"type": "command", "command": "/old/beast-peer hook --family x"},
+                        {"type": "command", "command": "my-own-hook"},
+                    ],
+                }
+            ]
+        },
+    }
+    (home / ".claude" / "settings.json").write_text(json.dumps(mixed))
     (home / ".claude" / "CLAUDE.md").write_text("# mine\n")
-    script = ROOT / "ops" / "agent-guidance" / "install_agent_hooks.py"
-    env = {**os.environ, "HOME": str(home), "PATH": "/usr/bin:/bin"}
 
-    def run(*a: str) -> str:
-        return subprocess.run(
-            [sys.executable, str(script), *a], env=env, capture_output=True, text=True, check=True
-        ).stdout
-
-    assert "Dry run" in run()
+    assert "Dry run" in _install(home).stdout
     assert not (home / ".local" / "bin" / "beast-peer").exists()
-    run("--apply")
-    run("--apply")
+    assert _install(home, "--apply").returncode == 0
+    assert _install(home, "--apply").returncode == 0
+
     settings = json.loads((home / ".claude" / "settings.json").read_text())
     assert settings["model"] == "x"
+    ups = settings["hooks"]["UserPromptSubmit"]
+    assert ups[0] == {"matcher": "*", "hooks": [{"type": "command", "command": "my-own-hook"}]}
+    assert len(ups) == 2 and "beast-peer hook --family claude-code" in json.dumps(ups[1])
     assert len(settings["hooks"]["SessionStart"]) == 1
-    assert "beast-peer hook --family claude-code" in json.dumps(settings)
     md = (home / ".claude" / "CLAUDE.md").read_text()
     assert md.startswith("# mine") and md.count("beast-peer:begin") == 1
     assert "BeforeAgent" in (home / ".gemini" / "settings.json").read_text()
-    kiro = json.loads((home / ".kiro" / "agents" / "beast-default.json").read_text())
-    assert "--format plain" in kiro["hooks"]["userPromptSubmit"][0]["command"]
-    assert "Bearer" not in json.dumps(settings) and "TOKEN" not in json.dumps(settings)
+    assert not (home / ".kiro" / "agents").exists()  # Kiro is opt-in
     assert list((home / ".claude").glob("settings.json.bak-beast-peer-*"))
+    assert "Bearer" not in json.dumps(settings) and "TOKEN" not in json.dumps(settings)
+
+
+def test_installer_refuses_damaged_markers_and_unmanaged_kiro_agent(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    for rel in (".claude", ".codex", ".gemini", ".kiro/steering", ".kiro/agents"):
+        (home / rel).mkdir(parents=True)
+    (home / ".codex" / "AGENTS.md").write_text("x\n<!-- beast-peer:begin -->\nhalf\n")
+    proc = _install(home, "--apply")
+    assert proc.returncode == 2 and "damaged" in proc.stdout
+    assert not (home / ".claude" / "settings.json").exists()  # nothing written
+
+    (home / ".codex" / "AGENTS.md").write_text("x\n")
+    (home / ".kiro" / "agents" / "beast-default.json").write_text('{"name": "mine"}')
+    proc = _install(home, "--apply", "--kiro")
+    assert proc.returncode == 2 and "not managed" in proc.stdout
+    assert json.loads((home / ".kiro" / "agents" / "beast-default.json").read_text()) == {
+        "name": "mine"
+    }
