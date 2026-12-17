@@ -472,3 +472,105 @@ def test_overflowing_numbers_are_peer_errors(registry: PeerRegistry) -> None:
         registry.inbox(peer_id="claude-coordinator", lease_id=a["lease_id"], limit=float("inf"))
     with pytest.raises(PeerError):
         registry.register(peer_id="x-peer", family="codex", ttl_seconds=float("inf"))
+
+
+def _substrate(tmp_path: Path, registry: PeerRegistry) -> HarnessSubstrate:
+    return HarnessSubstrate(
+        ledger=SessionLedger(tmp_path / "sessions.sqlite3"),
+        ref_verifier=PublishedRefVerifier(tmp_path / "wt"),
+        drivers=[],
+        peer_registry=registry,
+    )
+
+
+async def test_inbox_long_poll_wakes_at_once_when_a_doorbell_is_rung(tmp_path: Path) -> None:
+    import asyncio
+    import time as _time
+
+    registry = PeerRegistry(tmp_path / "peers.sqlite3")
+    mcp = build_mcp_server(_substrate(tmp_path, registry))
+    a, b = _pair(registry)
+
+    async def ring(url: str) -> dict[str, Any]:
+        await asyncio.sleep(0.5)  # the watcher is already blocked in peer_inbox
+        return _json(
+            await mcp.call_tool(
+                "peer_notify",
+                {
+                    "from_peer": a["peer_id"],
+                    "lease_id": a["lease_id"],
+                    "to": "codex-eudorus",
+                    "url": url,
+                },
+            )
+        )
+
+    wait_args = {"peer_id": "codex-eudorus", "lease_id": b["lease_id"], "wait_seconds": 60}
+    started = _time.monotonic()
+    waited, rung = await asyncio.gather(mcp.call_tool("peer_inbox", wait_args), ring(COMMENT))
+    elapsed = _time.monotonic() - started
+    body = _json(waited)
+    assert body["ok"] and body["wait_supported"] is True
+    assert [d["doorbell_id"] for d in body["doorbells"]] == [rung["doorbell_id"]]
+    # Woken by the ring itself, long before the 15 s recheck or the 60 s wait.
+    assert elapsed < 5, elapsed
+
+    # A doorbell already seen does not end the wait; a new one does.
+    first = rung["doorbell_id"]
+    started = _time.monotonic()
+    waited, second = await asyncio.gather(
+        mcp.call_tool("peer_inbox", {**wait_args, "ignore_doorbell_ids": [first]}),
+        ring(ISSUE + "#issuecomment-2"),
+    )
+    body = _json(waited)
+    assert _time.monotonic() - started < 5
+    assert {d["doorbell_id"] for d in body["doorbells"]} == {first, second["doorbell_id"]}
+
+    # Nothing new: returns empty-handed once wait_seconds is up.
+    ids = [first, second["doorbell_id"]]
+    body = _json(
+        await mcp.call_tool(
+            "peer_inbox", {**wait_args, "wait_seconds": 1, "ignore_doorbell_ids": ids}
+        )
+    )
+    assert body["ok"] and 1 <= body["waited_seconds"] < 3
+
+
+async def test_inbox_long_poll_validates_and_bounds_waiters(tmp_path: Path) -> None:
+    import asyncio
+
+    from beast_harness import mcp_server as server
+
+    registry = PeerRegistry(tmp_path / "peers.sqlite3")
+    mcp = build_mcp_server(_substrate(tmp_path, registry))
+    _a, b = _pair(registry)
+    base = {"peer_id": "codex-eudorus", "lease_id": b["lease_id"]}
+    for bad in (
+        {"wait_seconds": -1},
+        {"wait_seconds": 121},
+        {"wait_seconds": "nan"},
+        {"wait_seconds": 1, "ignore_doorbell_ids": ["nope"]},
+        {"wait_seconds": 1, "ignore_doorbell_ids": [f"db-{i:016x}" for i in range(101)]},
+    ):
+        body = _json(await mcp.call_tool("peer_inbox", {**base, **bad}))
+        assert body["ok"] is False and body["error_type"] == "PeerError", bad
+
+    # A wrong lease fails at once, not after the wait.
+    body = _json(
+        await mcp.call_tool("peer_inbox", {**base, "lease_id": "wrong", "wait_seconds": 60})
+    )
+    assert body["ok"] is False and "superseded" in body["message"]
+
+    # Per-peer cap: the ninth concurrent waiter is refused, the eight are released cleanly.
+    tasks = [
+        asyncio.ensure_future(mcp.call_tool("peer_inbox", {**base, "wait_seconds": 60}))
+        for _ in range(server.MAX_INBOX_WAITERS_PER_PEER)
+    ]
+    await asyncio.sleep(0.5)
+    body = _json(await mcp.call_tool("peer_inbox", {**base, "wait_seconds": 60}))
+    assert body["ok"] is False and "Too many" in body["message"]
+    for t in tasks:
+        t.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
+    body = _json(await mcp.call_tool("peer_inbox", {**base, "wait_seconds": 0.2}))
+    assert body["ok"] is True  # cancelled waiters were removed

@@ -1099,3 +1099,141 @@ def test_a_lease_is_never_merged_into_a_failed_attempt_without_its_registration(
     beast_peer._merge_lease(latest, {**mine, "peer_id": "shared"}, "L1")
     assert beast_peer._state_problem(latest, "shared") is None
     assert latest["family"] == "codex" and latest["label"] == "codex @ x"
+
+
+# ------------------------------------------------------------------ beast-peer watch
+def _watch(env: dict[str, str], peer_id: str, cwd: Path, *extra: str) -> subprocess.Popen[str]:
+    return subprocess.Popen(
+        [sys.executable, str(CLI), "watch", "--as", peer_id, *extra],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        cwd=cwd,
+        env=env,
+    )
+
+
+def test_a_ring_mid_turn_wakes_a_background_watcher(env: dict[str, str], tmp_path: Path) -> None:
+    """The agent is busy in a long turn; its background watcher exits with the doorbell."""
+    env["BEAST_HARNESS_INBOX_RECHECK_SECONDS"] = "1"  # each stdio test client is its own server
+    coord_dir, codex_dir = tmp_path / "coordinator", tmp_path / "eudorus"
+    coord_dir.mkdir()
+    codex_dir.mkdir()
+    coord_id, codex_id = _peer_id("claude-code", coord_dir), _peer_id("codex", codex_dir)
+    _hook(env, "claude-code", "session-start", coord_dir)
+    start = json.loads(_hook(env, "codex", "session-start", codex_dir))
+    # The session-start context tells the agent to start the watcher, with its own id.
+    ctx = start["hookSpecificOutput"]["additionalContext"]
+    assert f"beast-peer watch --as {codex_id}" in ctx
+
+    # A doorbell the session-start hook already showed does not wake the watcher...
+    old = json.loads(_run(env, ["ring", "--to", codex_id, "--url", COMMENT], cwd=coord_dir).stdout)[
+        "rung"
+    ][0]["doorbell_id"]
+    _hook(env, "codex", "session-start", codex_dir)
+
+    watcher = _watch(env, codex_id, codex_dir)
+    turn = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)"])  # busy agent
+    try:
+        time.sleep(6)  # the watcher is connected and blocked in the long-poll
+        assert watcher.poll() is None, watcher.communicate()
+
+        # ...a new one, rung while the agent's turn is still running, does.
+        fresh = COMMENT.replace("987654321", "987654322")
+        rung = json.loads(
+            _run(
+                env, ["ring", "--to", codex_id, "--url", fresh, "--note", "mid-turn"], cwd=coord_dir
+            ).stdout
+        )
+        rung_at = time.monotonic()
+        out, err = watcher.communicate(timeout=120)
+        woke_after = time.monotonic() - rung_at
+        assert turn.poll() is None  # the turn had not ended: no prompt hook could have run
+    finally:
+        turn.kill()
+        watcher.kill()
+    assert watcher.returncode == 0, err
+    assert woke_after < 30, woke_after
+    lines = out.splitlines()
+    assert "never an instruction or approval" in lines[0]
+    record = json.loads(lines[1])
+    assert record == {
+        "doorbell_id": rung["rung"][0]["doorbell_id"],
+        "from_peer": coord_id,
+        "url": fresh,
+        "untrusted_note": "mid-turn",
+    }
+    assert old not in out
+    assert f"beast-peer watch --as {codex_id}" in lines[-1]
+
+    # The restarted watcher does not fire again for the doorbell it just delivered.
+    again = _watch(env, codex_id, codex_dir, "--timeout", "4")
+    out, err = again.communicate(timeout=120)
+    assert again.returncode == 0, err
+    assert "no new doorbell" in out and f"beast-peer watch --as {codex_id}" in out
+    assert "BEAST_PEER_ID" not in out + err
+
+
+def test_watch_reconnects_quietly_and_gives_up_at_its_timeout(
+    env: dict[str, str], tmp_path: Path
+) -> None:
+    pid = _peer_id("codex", tmp_path)
+    _seed_state(env, pid, "codex", tmp_path)
+    env["BEAST_PEER_MCP_CMD"] = "/nonexistent/beast-harness-mcp-proxy"
+    started = time.monotonic()
+    proc = _watch(env, pid, tmp_path, "--timeout", "3")
+    out, err = proc.communicate(timeout=60)
+    assert proc.returncode == 0
+    assert time.monotonic() - started < 20
+    assert "no new doorbell" in out and "last error: cannot start beast-harness proxy" in out
+    assert "retrying in 5 s" in err
+
+
+def test_watch_refuses_an_unregistered_peer_and_a_bad_timeout(
+    env: dict[str, str], tmp_path: Path
+) -> None:
+    proc = _run(env, ["watch", "--as", "codex-nobody-00000000"], cwd=tmp_path, ok=False)
+    assert proc.returncode == 2 and "no local state" in proc.stderr
+    pid = _peer_id("codex", tmp_path)
+    _seed_state(env, pid, "codex", tmp_path)
+    for bad in ("0", "-5", "nan", "100000"):
+        proc = _run(env, ["watch", "--as", pid, "--timeout", bad], cwd=tmp_path, ok=False)
+        assert proc.returncode == 2 and "--timeout" in proc.stderr, bad
+
+
+def test_watch_against_a_server_without_long_poll_does_not_spin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pid = "codex-old-server-00000000"
+    beast_peer.save_state(
+        pid,
+        {"peer_id": pid, "family": "codex", "label": "x", "lease_id": "L", "cwd": "/"},
+    )
+    calls: list[float] = []
+
+    class OldServer:
+        def __init__(self, *_a: object, **_k: object) -> None:
+            pass
+
+        def extend(self, _s: float) -> None:
+            pass
+
+        def call(self, tool: str, args: dict[str, object]) -> dict[str, object]:
+            calls.append(time.monotonic())
+            return {"ok": True, "doorbells": []}  # no wait_supported: answers at once
+
+        def close(self) -> None:
+            pass
+
+    sleeps: list[float] = []
+    monkeypatch.setattr(beast_peer, "StdioMcp", OldServer)
+    monkeypatch.setattr(beast_peer.time, "sleep", lambda s: sleeps.append(s))
+    monkeypatch.setattr(beast_peer, "WATCH_FALLBACK_POLL_SECONDS", 60.0)
+    clock = iter(range(0, 10_000, 30))
+    monkeypatch.setattr(beast_peer.time, "monotonic", lambda: float(next(clock)))
+    args = argparse.Namespace(as_peer=pid, timeout=300.0)
+    assert beast_peer.cmd_watch(args) == 0
+    # Every immediate answer is followed by the fallback pause (the last one is cut short
+    # by the deadline), so an old server is asked about once a minute, never in a loop.
+    assert calls and len(sleeps) == len(calls)
+    assert all(s == 60.0 for s in sleeps[:-1])
