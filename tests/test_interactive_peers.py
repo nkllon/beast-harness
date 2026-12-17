@@ -90,6 +90,9 @@ def test_register_notify_inbox_ack_roundtrip(registry: PeerRegistry) -> None:
         "https://github.com/energration/eudorus/issues/1#anything",
         "https://github.com.evil.io/energration/eudorus/issues/1",
         "https://github.com/energration/eudorus/issues/1\nhttps://x.io",
+        "https://github.com/nkllon/../issues/1",
+        "https://github.com/energration/./pull/6",
+        "https://github.com/energration/eudorus/issues/\uff11",
     ],
 )
 def test_doorbell_url_allowlist(registry: PeerRegistry, url: str) -> None:
@@ -327,5 +330,68 @@ async def test_mcp_tools_and_discover_live_peers(tmp_path: Path) -> None:
             await mcp.call_tool("peer_heartbeat", {"peer_id": "kiro-ide", "lease_id": "wrong"})
         )
         assert hb["ok"] is False
+    finally:
+        METRICS.unregister_collector("interactive_peers")
+
+
+def test_clock_is_sampled_after_the_write_lock(registry: PeerRegistry, clock: _Clock) -> None:
+    """A heartbeat that waited on the lock must not revive a lease that expired meanwhile."""
+    a, _ = _pair(registry)
+    clock.now += 599
+    import threading
+
+    released = threading.Event()
+    result: dict[str, Any] = {}
+
+    def _late_heartbeat() -> None:
+        try:
+            registry.heartbeat(peer_id="claude-coordinator", lease_id=a["lease_id"])
+            result["ok"] = True
+        except PeerError as exc:
+            result["err"] = str(exc)
+        released.set()
+
+    with registry._lock:
+        t = threading.Thread(target=_late_heartbeat)
+        t.start()
+        clock.now += 2  # lease expires while the heartbeat is queued on the lock
+        assert not released.wait(0.2)
+    t.join(5)
+    assert "expired" in result.get("err", "")
+
+
+def test_non_ascii_lease_is_a_peer_error(registry: PeerRegistry) -> None:
+    _pair(registry)
+    with pytest.raises(PeerError, match="superseded"):
+        registry.heartbeat(peer_id="claude-coordinator", lease_id="l\u00e9ase")
+
+
+def test_stale_idle_peers_are_pruned(registry: PeerRegistry, clock: _Clock) -> None:
+    registry.register(peer_id="claude-old-worktree", family="claude-code", ttl_seconds=60)
+    clock.now += 31 * 86_400
+    registry.register(peer_id="codex-eudorus", family="codex")
+    assert "claude-old-worktree" not in "\n".join(registry.prometheus_lines())
+    registry.register(peer_id="claude-old-worktree", family="codex")  # family pin released
+
+
+async def test_discover_survives_peer_store_failure(tmp_path: Path) -> None:
+    class _Broken(PeerRegistry):
+        def live_peers(self) -> list[dict[str, Any]]:
+            raise RuntimeError("disk gone")
+
+        def prometheus_lines(self) -> list[str]:
+            return []
+
+    substrate = HarnessSubstrate(
+        ledger=SessionLedger(tmp_path / "sessions.sqlite3"),
+        ref_verifier=PublishedRefVerifier(tmp_path / "wt"),
+        drivers=[],
+        peer_registry=_Broken(tmp_path / "peers.sqlite3"),
+    )
+    try:
+        disc = _json(await build_mcp_server(substrate).call_tool("harness_discover", {}))
+        assert disc["ok"] is True
+        assert disc["live_peers"] == []
+        assert "disk gone" in disc["live_peers_error"]
     finally:
         METRICS.unregister_collector("interactive_peers")

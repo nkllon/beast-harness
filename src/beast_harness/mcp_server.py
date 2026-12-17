@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
+import functools
 import hmac
 import json
 import os
@@ -101,15 +103,22 @@ def build_mcp_server(substrate: HarnessSubstrate | None = None):
                 only_alive=only_alive,
             )
             eps = await active_substrate.discover(query)
+            body: dict[str, Any] = {"endpoints": [ep.model_dump(mode="json") for ep in eps]}
             registry = active_substrate.peer_registry
-            return _ok(
-                {
-                    "endpoints": [ep.model_dump(mode="json") for ep in eps],
-                    "live_peers": registry.live_peers() if registry is not None else [],
-                }
-            )
+            body["live_peers"] = []
+            if registry is not None:
+                # Peer storage problems must never take down endpoint discovery.
+                try:
+                    body["live_peers"] = await asyncio.to_thread(registry.live_peers)
+                except Exception as peer_exc:
+                    body["live_peers_error"] = f"{type(peer_exc).__name__}: {peer_exc}"
+            return _ok(body)
         except Exception as exc:
             return _err(exc)
+
+    async def _in_thread(fn, /, **kwargs):
+        # SQLite may wait on a writer lock; keep that off the event loop.
+        return await asyncio.to_thread(functools.partial(fn, **kwargs))
 
     def _registry():
         registry = active_substrate.peer_registry
@@ -133,8 +142,12 @@ def build_mcp_server(substrate: HarnessSubstrate | None = None):
         """
         try:
             return _ok(
-                _registry().register(
-                    peer_id=peer_id, family=family, label=label, ttl_seconds=ttl_seconds
+                await _in_thread(
+                    _registry().register,
+                    peer_id=peer_id,
+                    family=family,
+                    label=label,
+                    ttl_seconds=ttl_seconds,
                 )
             )
         except Exception as exc:
@@ -144,7 +157,7 @@ def build_mcp_server(substrate: HarnessSubstrate | None = None):
     async def peer_heartbeat(peer_id: str, lease_id: str) -> str:
         """Extend this peer's lease by its TTL. Fails if a newer registration took over."""
         try:
-            return _ok(_registry().heartbeat(peer_id=peer_id, lease_id=lease_id))
+            return _ok(await _in_thread(_registry().heartbeat, peer_id=peer_id, lease_id=lease_id))
         except Exception as exc:
             return _err(exc)
 
@@ -160,13 +173,19 @@ def build_mcp_server(substrate: HarnessSubstrate | None = None):
 
         url must be a GitHub issue or PR URL under github.com/energration/ or
         github.com/nkllon/ (optionally #issuecomment-N). note is at most 200 characters.
-        Put the substance, approvals and authority in the GitHub comment, never here:
-        the receiver treats the doorbell only as a pointer to that comment.
+        Put the substance in the GitHub comment, never here. A doorbell carries no
+        authority: the receiver treats it only as a pointer to that comment, and approvals
+        still come only from Lou in the receiver's own chat.
         """
         try:
             return _ok(
-                _registry().notify(
-                    from_peer=from_peer, from_lease_id=lease_id, to_peer=to, url=url, note=note
+                await _in_thread(
+                    _registry().notify,
+                    from_peer=from_peer,
+                    from_lease_id=lease_id,
+                    to_peer=to,
+                    url=url,
+                    note=note,
                 )
             )
         except Exception as exc:
@@ -186,8 +205,12 @@ def build_mcp_server(substrate: HarnessSubstrate | None = None):
         """
         try:
             return _ok(
-                _registry().inbox(
-                    peer_id=peer_id, lease_id=lease_id, include_acked=include_acked, limit=limit
+                await _in_thread(
+                    _registry().inbox,
+                    peer_id=peer_id,
+                    lease_id=lease_id,
+                    include_acked=include_acked,
+                    limit=limit,
                 )
             )
         except Exception as exc:
@@ -198,7 +221,9 @@ def build_mcp_server(substrate: HarnessSubstrate | None = None):
         """Acknowledge doorbells after reading the linked GitHub comments."""
         try:
             return _ok(
-                _registry().ack(peer_id=peer_id, lease_id=lease_id, doorbell_ids=doorbell_ids)
+                await _in_thread(
+                    _registry().ack, peer_id=peer_id, lease_id=lease_id, doorbell_ids=doorbell_ids
+                )
             )
         except Exception as exc:
             return _err(exc)
@@ -394,7 +419,7 @@ class _BearerAuthAndHealthASGI:
         path = scope.get("path", "")
         method = str(scope.get("method", "GET")).upper()
         if path == "/metrics" and method in {"GET", "HEAD"}:
-            body = render_prometheus_metrics().encode("utf-8")
+            body = (await asyncio.to_thread(render_prometheus_metrics)).encode("utf-8")
             await send(
                 {
                     "type": "http.response.start",

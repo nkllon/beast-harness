@@ -599,6 +599,15 @@ def _scrub_driver_base_env(env_source: Mapping[str, str]) -> dict[str, str]:
     return scrub_driver_env(env_source)
 
 
+def _default_peer_registry(db_path: Path) -> PeerRegistry | None:
+    """Build the interactive peer registry; never let it block the rest of the harness."""
+    try:
+        return PeerRegistry(db_path)
+    except Exception as exc:
+        logger.warning("Interactive peer registry disabled (%s): %s", db_path, exc)
+        return None
+
+
 def create_default_substrate(
     state_dir: Path | None = None,
     *,
@@ -683,8 +692,12 @@ def create_default_substrate(
     wt_root = Path(env_wt_root) if env_wt_root else (root / "worktrees")
     return HarnessSubstrate(
         ledger=SessionLedger(db_path),
-        peer_registry=PeerRegistry(
-            Path(env_source.get("BEAST_HARNESS_PEERS_DB", "").strip() or (root / "peers.sqlite3"))
+        peer_registry=_default_peer_registry(
+            root / "peers.sqlite3"
+            if state_dir is not None
+            else Path(
+                env_source.get("BEAST_HARNESS_PEERS_DB", "").strip() or root / "peers.sqlite3"
+            )
         ),
         ref_verifier=PublishedRefVerifier(wt_root, secrets=effective_secrets),
         drivers=effective_drivers,
