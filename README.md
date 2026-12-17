@@ -29,7 +29,7 @@ The interactive agent sessions an operator runs (Claude Code, Codex, Antigravity
 - `peer_inbox` / `peer_ack` read and acknowledge doorbells.
 - `/metrics` exposes `beast_harness_peer_live`, `beast_harness_peer_doorbells_sent_total`, `..._acked_total`, `..._rejected_total`, `beast_harness_peer_doorbells_unacked` and `beast_harness_peer_doorbell_oldest_unacked_age_seconds` (ids and counts only, never URLs).
 
-Agent-side polling guidance lives in `ops/agent-guidance/` (`beast-peers.md` for `~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`, `~/.gemini/GEMINI.md` and `~/.kiro/steering/`, plus a Claude Code SessionStart hook).
+Agents don't have to remember any of this. `ops/agent-guidance/beast_peer.py` (installed as `~/.local/bin/beast-peer`) runs from each agent's own session-start and per-prompt hooks: Claude Code, Codex, Gemini CLI and Kiro CLI. It registers the session, renews its lease and injects unread doorbells into the agent's context every turn until they're acked. `beast-peer ring --to <peer> --issue owner/repo#N --body-file f` posts the ticket comment and rings in one call. The helper is stdlib-only and talks MCP over stdio to the credential-free proxy. `ops/agent-guidance/install_agent_hooks.py` (dry run by default, `--apply` to make the changes) wires the hooks and the `beast-peers.md` guidance block into every agent's user-level config.
 
 ## Terms of Service & Distribution Notes
 
