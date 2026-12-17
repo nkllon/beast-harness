@@ -239,13 +239,12 @@ class PeerRegistry:
         lbl = _clean_text(label, max_chars=MAX_LABEL_CHARS, field="label") or pid
         try:
             ttl = int(ttl_seconds)
-        except (TypeError, ValueError) as exc:
+        except (TypeError, ValueError, OverflowError) as exc:
             raise PeerError("ttl_seconds must be an integer.") from exc
         if not MIN_TTL_SECONDS <= ttl <= MAX_TTL_SECONDS:
             raise PeerError(f"ttl_seconds must be between {MIN_TTL_SECONDS} and {MAX_TTL_SECONDS}.")
 
         lease_id = secrets.token_urlsafe(18)
-        pruned: list[str] = []
         with self._txn() as (conn, now):
             # Forget peers idle for the retention period that have no unacked doorbell to
             # or from them, so stale worktree-scoped ids release their family pin and stop
@@ -259,6 +258,19 @@ class PeerRegistry:
             cutoff = (now - ACKED_RETENTION_SECONDS,)
             pruned = [str(r[0]) for r in conn.execute(f"SELECT peer_id {stale_sql}", cutoff)]
             conn.execute(f"DELETE {stale_sql}", cutoff)
+            for gone_id in pruned:
+                # A reclaimed id must not inherit its predecessor's acked history.
+                conn.execute(
+                    "DELETE FROM harness_doorbells WHERE to_peer = ? AND acked_at IS NOT NULL",
+                    (gone_id,),
+                )
+            if pruned:
+                # Still inside the transaction (RLock), so no fresh counter can race in.
+                gone = set(pruned)
+                for key in [k for k in self._sent_total if gone.intersection(k)]:
+                    del self._sent_total[key]
+                for key in gone:
+                    self._acked_total.pop(key, None)
             prev = conn.execute(
                 "SELECT family, lease_generation, expires_at FROM harness_peers WHERE peer_id = ?",
                 (pid,),
@@ -287,13 +299,6 @@ class PeerRegistry:
                 (pid, fam, lbl, lease_id, generation, ttl, now, now, now + ttl),
             )
             unacked = self._unacked_count(conn, pid)
-        if pruned:
-            gone = set(pruned) - {pid}
-            with self._lock:
-                for key in [k for k in self._sent_total if gone.intersection(k)]:
-                    del self._sent_total[key]
-                for key in gone:
-                    self._acked_total.pop(key, None)
         return {
             "peer_id": pid,
             "family": fam,
@@ -349,8 +354,8 @@ class PeerRegistry:
                 raise PeerError(f"Unknown peer {recipient!r}; harness_discover lists live_peers.")
             existing = conn.execute(
                 "SELECT doorbell_id FROM harness_doorbells WHERE to_peer = ? AND from_peer = ? "
-                "AND url = ? AND acked_at IS NULL",
-                (recipient, sender, clean_url),
+                "AND from_lease_generation = ? AND url = ? AND acked_at IS NULL",
+                (recipient, sender, int(srow["lease_generation"]), clean_url),
             ).fetchone()
             if existing is not None:
                 return {
@@ -408,7 +413,7 @@ class PeerRegistry:
         pid = validate_peer_id(peer_id)
         try:
             lim = max(1, min(int(limit), 100))
-        except (TypeError, ValueError) as exc:
+        except (TypeError, ValueError, OverflowError) as exc:
             raise PeerError("limit must be an integer.") from exc
         with self._txn() as (conn, now):
             row = self._require_lease(conn, pid, lease_id, now)

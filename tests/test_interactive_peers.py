@@ -425,3 +425,50 @@ async def test_discover_survives_peer_store_failure(tmp_path: Path) -> None:
         assert disc["live_peers_error"] == "RuntimeError"
     finally:
         METRICS.unregister_collector("interactive_peers")
+
+
+def test_dedup_is_per_sender_generation(registry: PeerRegistry) -> None:
+    a, _ = _pair(registry)
+    first = registry.notify(
+        from_peer="claude-coordinator",
+        from_lease_id=a["lease_id"],
+        to_peer="codex-eudorus",
+        url=ISSUE,
+    )
+    a2 = registry.register(peer_id="claude-coordinator", family="claude-code")
+    second = registry.notify(
+        from_peer="claude-coordinator",
+        from_lease_id=a2["lease_id"],
+        to_peer="codex-eudorus",
+        url=ISSUE,
+    )
+    assert second["deduplicated"] is False and second["doorbell_id"] != first["doorbell_id"]
+
+
+def test_reclaimed_id_starts_clean(registry: PeerRegistry, clock: _Clock) -> None:
+    old = registry.register(peer_id="claude-tmp", family="claude-code", ttl_seconds=60)
+    live = registry.register(peer_id="codex", family="codex", ttl_seconds=86_400)
+    sent = registry.notify(
+        from_peer="codex", from_lease_id=live["lease_id"], to_peer="claude-tmp", url=ISSUE
+    )
+    registry.ack(peer_id="claude-tmp", lease_id=old["lease_id"], doorbell_ids=[sent["doorbell_id"]])
+    clock.now += 29 * 86_400
+    registry.register(peer_id="codex", family="codex", ttl_seconds=86_400)  # counterparty stays
+    assert 'from_peer="codex",to_peer="claude-tmp"' in "\n".join(registry.prometheus_lines())
+    clock.now += 2 * 86_400
+    new = registry.register(peer_id="claude-tmp", family="kiro")  # reclaimed directly
+    assert new["lease_generation"] == 1
+    hist = registry.inbox(peer_id="claude-tmp", lease_id=new["lease_id"], include_acked=True)
+    assert hist["doorbells"] == []
+    text = "\n".join(registry.prometheus_lines())
+    assert 'to_peer="claude-tmp"} 0' in text  # unacked gauge only
+    assert 'beast_harness_peer_doorbells_acked_total{to_peer="claude-tmp"}' not in text
+    assert 'from_peer="codex",to_peer="claude-tmp"' not in text
+
+
+def test_overflowing_numbers_are_peer_errors(registry: PeerRegistry) -> None:
+    a, _ = _pair(registry)
+    with pytest.raises(PeerError):
+        registry.inbox(peer_id="claude-coordinator", lease_id=a["lease_id"], limit=float("inf"))
+    with pytest.raises(PeerError):
+        registry.register(peer_id="x-peer", family="codex", ttl_seconds=float("inf"))

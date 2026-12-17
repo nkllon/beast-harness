@@ -121,7 +121,7 @@ def build_mcp_server(substrate: HarnessSubstrate | None = None):
         return await asyncio.to_thread(functools.partial(fn, **kwargs))
 
     def _registry():
-        registry = active_substrate.peer_registry
+        registry = getattr(active_substrate, "peer_registry", None)
         if registry is None:
             raise PeerError("This harness server has no interactive peer registry configured.")
         return registry
