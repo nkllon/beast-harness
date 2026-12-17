@@ -348,7 +348,7 @@ def _locked(peer_id: str, timeout: float = LOCK_TIMEOUT_SECONDS) -> Iterator[Non
 def load_state(peer_id: str) -> dict[str, Any]:
     try:
         st = json.loads(_read_regular(_state_path(peer_id)))
-        return st if isinstance(st, dict) else {}
+        return st if isinstance(st, dict) and st.get("peer_id") in (None, peer_id) else {}
     except (OSError, ValueError):
         return {}
 
@@ -390,19 +390,21 @@ def save_state(peer_id: str, state: dict[str, Any]) -> None:
 
 
 def find_states_for_cwd(cwd: str) -> list[dict[str, Any]]:
-    """Peers registered from this directory or the deepest ancestor that has any."""
+    """Every peer registered from this directory or any ancestor of it."""
     real = os.path.realpath(cwd)
-    matches: dict[int, list[dict[str, Any]]] = {}
+    matches: list[dict[str, Any]] = []
     d = _state_dir()
     for path in sorted(d.glob("*.json")) if d.is_dir() else []:
         try:
             st = json.loads(_read_regular(path))
         except (OSError, ValueError):
             continue
-        scwd = str(st.get("cwd") or "") if isinstance(st, dict) else ""
+        if not isinstance(st, dict) or st.get("peer_id") != path.stem:
+            continue  # a state file speaks only for the peer it is named after
+        scwd = str(st.get("cwd") or "")
         if scwd and (real == scwd or real.startswith(scwd.rstrip("/") + "/")):
-            matches.setdefault(len(scwd), []).append(st)
-    return matches[max(matches)] if matches else []
+            matches.append(st)
+    return matches
 
 
 # ------------------------------------------------------------------- operations
@@ -718,7 +720,9 @@ def _resolve_sender(args: argparse.Namespace) -> dict[str, Any]:
         )
     if len(states) > 1:
         ids = ", ".join(sorted(str(s.get("peer_id")) for s in states))
-        raise PeerCliError(f"several peers use this directory ({ids}); pass --as <peer_id>")
+        raise PeerCliError(
+            f"several peers use this directory or a parent of it ({ids}); pass --as <peer_id>"
+        )
     return states[0]
 
 

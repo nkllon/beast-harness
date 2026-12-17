@@ -889,3 +889,34 @@ def test_a_non_lease_inbox_error_never_reregisters() -> None:
     lost = {"ok": False, "message": "Lease for peer 'codex-repo-0123abcd' expired; call again."}
     assert beast_peer.poll_inbox(Fake(lost), dict(state)) == []
     assert calls == ["peer_inbox", "peer_register", "peer_inbox"]
+
+
+def test_sender_is_never_guessed_across_nested_directories(
+    env: dict[str, str], tmp_path: Path
+) -> None:
+    outer, inner = tmp_path / "repo", tmp_path / "repo" / "backend"
+    inner.mkdir(parents=True)
+    _seed_state(env, _peer_id("codex", outer), "codex", outer)
+    _seed_state(env, _peer_id("claude-code", inner), "claude-code", inner)
+    proc = _run(env, ["inbox"], cwd=inner, ok=False)
+    assert proc.returncode == 2 and "pass --as" in proc.stderr
+
+
+def test_kiro_lookup_failure_is_not_mistaken_for_unset(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    spec = importlib.util.spec_from_file_location("install_kiro", INSTALLER)
+    assert spec and spec.loader
+    inst = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(inst)
+
+    def fake(rc: int, err: str):
+        return lambda *a, **k: subprocess.CompletedProcess(a, rc, "", err)
+
+    monkeypatch.setattr(
+        inst.subprocess, "run", fake(1, "error: No value associated with chat.defaultAgent\n")
+    )
+    assert inst._kiro_default_agent() == (True, "")
+    denied = "No value could be read: permission denied"
+    monkeypatch.setattr(inst.subprocess, "run", fake(1, denied))
+    assert inst._kiro_default_agent()[0] is False

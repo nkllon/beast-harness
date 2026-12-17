@@ -30,6 +30,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shlex
 import stat
 import subprocess
@@ -316,8 +317,11 @@ def _kiro_default_agent() -> tuple[bool, str]:
     proc = subprocess.run(
         ["kiro-cli", "settings", "chat.defaultAgent"], capture_output=True, text=True, timeout=30
     )
-    out = (proc.stdout + proc.stderr).strip()
-    if "No value" in out:
+    # kiro-cli 3.x reports an unset setting as exit 1 with exactly this message; any
+    # other failure (permissions, a broken install) must not look like "unset".
+    if proc.returncode == 1 and re.fullmatch(
+        r"(?i)error: no value associated with chat\.defaultAgent", proc.stderr.strip()
+    ):
         return True, ""
     return proc.returncode == 0, proc.stdout.strip().strip('"')
 
@@ -351,7 +355,7 @@ def main() -> int:
         for path, before, after in pending:
             _atomic_write(path, before, after, 0o755 if path == BIN else None)
     except (InstallError, OSError) as exc:
-        print(f"install_agent_hooks: {exc} (files written before this point have backups)")
+        print(f"install_agent_hooks: {exc} (files replaced before this point have backups)")
         return 2
     if args.kiro:
         try:

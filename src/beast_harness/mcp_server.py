@@ -106,7 +106,9 @@ def build_mcp_server(substrate: HarnessSubstrate | None = None):
             body: dict[str, Any] = {"endpoints": [ep.model_dump(mode="json") for ep in eps]}
             registry = getattr(active_substrate, "peer_registry", None)
             body["live_peers"] = []
-            if registry is not None:
+            if registry is None:
+                body["live_peers_error"] = "PeerRegistryUnavailable"
+            else:
                 # Peer storage problems must never take down endpoint discovery.
                 try:
                     body["live_peers"] = await asyncio.to_thread(registry.live_peers)
