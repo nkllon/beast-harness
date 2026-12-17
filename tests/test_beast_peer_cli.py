@@ -344,27 +344,41 @@ def test_corrupt_state_does_not_silence_the_hook(env: dict[str, str], tmp_path: 
 
 def test_overlapping_polls_never_hide_a_doorbell() -> None:
     now = time.time()
-    # Newer reply cached first, then an older (empty) reply lands: nothing is lost.
+    ids = lambda c: [b["doorbell_id"] for b in c["unread"]]  # noqa: E731
+    # A newer poll (sent after the cached reply arrived) replaces the cache.
     latest: dict[str, object] = {}
-    beast_peer._store_poll(latest, [_bell(2)], read_at=now)
-    beast_peer._store_poll(latest, [], read_at=now - 5)
-    assert latest["unread"] == [_bell(2)]
-    # Reversed: a slow poll that read later sees a new doorbell; it replaces the cache.
+    beast_peer._store_poll(latest, [_bell(1)], now - 20, now - 19)
+    beast_peer._store_poll(latest, [_bell(2)], now - 10, now - 9)
+    assert ids(latest) == [_bell(2)["doorbell_id"]]
+    # A poll whose reply arrived before the cached one was sent is older: ignored.
+    beast_peer._store_poll(latest, [_bell(1)], now - 30, now - 29)
+    assert ids(latest) == [_bell(2)["doorbell_id"]]
+    # Overlap, empty reply delayed in transit and landing last: nothing is lost.
     latest = {}
-    beast_peer._store_poll(latest, [], read_at=now - 5)
-    beast_peer._store_poll(latest, [_bell(3)], read_at=now)
-    assert latest["unread"] == [_bell(3)]
-    # And an older reply carrying a doorbell the newer one lacks is merged, not dropped.
-    beast_peer._store_poll(latest, [_bell(4)], read_at=now - 9)
-    assert [b["doorbell_id"] for b in latest["unread"]] == [
-        _bell(3)["doorbell_id"],
-        _bell(4)["doorbell_id"],
-    ]
+    beast_peer._store_poll(latest, [_bell(3)], now - 5, now - 4)  # B: read the new bell
+    beast_peer._store_poll(latest, [], now - 8, now - 1)  # A: sent earlier, arrived last
+    assert ids(latest) == [_bell(3)["doorbell_id"]]
+    # Overlap the other way round: the slow poll's new doorbell is kept as well.
+    latest = {}
+    beast_peer._store_poll(latest, [], now - 5, now - 4)
+    beast_peer._store_poll(latest, [_bell(4)], now - 8, now - 1)
+    assert ids(latest) == [_bell(4)["doorbell_id"]]
     # A corrupt or future stamp never freezes the cache.
     for bad in (float("inf"), now + 30, 10**400, "x"):
-        latest = {"last_poll_read_at": bad, "unread": [_bell(6)]}
-        beast_peer._store_poll(latest, [_bell(5)], read_at=now)
-        assert latest["unread"] == [_bell(5)]  # replaced, not merged with stale bells
+        latest = {"last_poll_read_at": bad, "last_poll_sent_at": bad, "unread": [_bell(6)]}
+        beast_peer._store_poll(latest, [_bell(5)], now - 1, now)
+        assert ids(latest) == [_bell(5)["doorbell_id"]]  # replaced, not merged
+
+
+def test_only_the_senders_own_lease_errors_trigger_reregistration() -> None:
+    lost = beast_peer._sender_lease_lost
+    me = "codex-repo-0123abcd"
+    assert lost(me, f"Peer '{me}' is not registered; call peer_register first.")
+    assert lost(me, f"Lease for peer '{me}' expired; call peer_register again.")
+    assert lost(me, f"Lease for peer '{me}' was superseded by a newer registration (generation 3)")
+    for other in ("codex-expired-worktree", "peer-superseded-x", "claude-not-registered-1"):
+        assert not lost(me, f"Unknown peer '{other}'; harness_discover lists live_peers.")
+        assert not lost(me, f"Lease for peer '{other}' expired; call peer_register again.")
 
 
 def test_hook_never_exports_its_id_to_the_agent_shell(env: dict[str, str], tmp_path: Path) -> None:
@@ -579,7 +593,7 @@ def test_sender_is_never_guessed_between_agents(env: dict[str, str], tmp_path: P
 def test_peer_ids_do_not_collide_across_same_named_directories(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.delenv("BEAST_PEER_ID", raising=False)  # e.g. exported by a Claude hook
+    monkeypatch.delenv("BEAST_PEER_ID", raising=False)  # e.g. set in the user's shell
     a, b = tmp_path / "a" / "repo", tmp_path / "b" / "repo"
     a.mkdir(parents=True)
     b.mkdir(parents=True)
@@ -827,3 +841,28 @@ def test_installer_idempotent_with_spaces_in_home(tmp_path: Path) -> None:
     assert ["not-a-dict", {"command": "x"}] in [
         e["hooks"] for e in settings["hooks"]["SessionStart"]
     ]
+
+
+def test_peers_reports_a_registry_failure_instead_of_an_empty_list(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    class Fake:
+        def __init__(self, reply: dict) -> None:
+            self.reply = reply
+
+        def __enter__(self) -> Fake:
+            return self
+
+        def __exit__(self, *exc: object) -> None:
+            return None
+
+        def call(self, tool: str, args: dict) -> dict:
+            return self.reply
+
+    broken = {"ok": True, "live_peers": [], "live_peers_error": "OperationalError"}
+    monkeypatch.setattr(beast_peer, "_mcp", lambda *a, **k: Fake(broken))
+    with pytest.raises(beast_peer.PeerCliError, match="OperationalError"):
+        beast_peer.cmd_peers(None)  # type: ignore[arg-type]
+    monkeypatch.setattr(beast_peer, "_mcp", lambda *a, **k: Fake({"ok": True, "live_peers": []}))
+    assert beast_peer.cmd_peers(None) == 0  # type: ignore[arg-type]
+    assert capsys.readouterr().out == ""

@@ -424,22 +424,32 @@ def _stamp(value: Any) -> float:
     return v if math.isfinite(v) and 0 <= v <= time.time() else 0.0  # no future stamps
 
 
-def _store_poll(latest: dict[str, Any], bells: list[dict[str, Any]], read_at: float) -> None:
+def _store_poll(
+    latest: dict[str, Any], bells: list[dict[str, Any]], sent_at: float, read_at: float
+) -> None:
     """Cache a poll result without ever losing a doorbell to an out-of-order write.
 
-    ``read_at`` is when the inbox reply arrived. The newest reply replaces the cache
-    (doorbells acked meanwhile are gone from it). An older reply that lands later is
-    merged in rather than dropped, so neither order of two overlapping polls can hide a
-    doorbell; anything already acked is still filtered by acked_ids.
+    The server read this inbox somewhere between ``sent_at`` (request sent) and
+    ``read_at`` (reply arrived). Only a poll sent after the cached reply arrived is
+    known to be newer, and only it replaces the cache (so doorbells acked elsewhere
+    drop out). A poll whose reply arrived before the cached one was sent is known to be
+    older and is ignored. Overlapping polls cannot be ordered, so their doorbells are
+    merged: a doorbell is never hidden, at worst shown until the next newer poll.
     """
-    if _stamp(latest.get("last_poll_read_at")) > read_at:
-        known = {b["doorbell_id"] for b in _valid_bells(latest.get("unread"))}
-        extra = [b for b in bells if b["doorbell_id"] not in known]
-        latest["unread"] = _valid_bells(latest.get("unread")) + extra
+    cached_sent = _stamp(latest.get("last_poll_sent_at"))
+    cached_read = _stamp(latest.get("last_poll_read_at"))
+    if sent_at >= cached_read:
+        latest["unread"] = bells
+        latest["last_poll_sent_at"], latest["last_poll_read_at"] = sent_at, read_at
+    elif read_at <= cached_sent:
         return
-    latest["last_poll_read_at"] = read_at
+    else:
+        old = _valid_bells(latest.get("unread"))
+        known = {b["doorbell_id"] for b in old}
+        latest["unread"] = old + [b for b in bells if b["doorbell_id"] not in known]
+        latest["last_poll_sent_at"] = min(cached_sent, sent_at)
+        latest["last_poll_read_at"] = max(cached_read, read_at)
     latest["last_poll"] = time.time()
-    latest["unread"] = bells
 
 
 def poll_inbox(mcp: StdioMcp, state: dict[str, Any]) -> list[dict[str, Any]]:
@@ -580,6 +590,7 @@ def _hook(args: argparse.Namespace) -> None:
     else:
         try:
             with _mcp(min(CALL_TIMEOUT_SECONDS, max(1.0, HOOK_BUDGET_SECONDS - 4))) as mcp:
+                sent_at = time.time()
                 bells = poll_inbox(mcp, state)
                 read_at = time.time()
                 _HOOK_CONTEXT["bells"] = [b for b in bells if b["doorbell_id"] not in acked]
@@ -604,7 +615,7 @@ def _hook(args: argparse.Namespace) -> None:
                 )
                 _merge_lease(latest, state, loaded_lease)
                 latest["last_fail"] = 0
-                _store_poll(latest, bells, read_at)
+                _store_poll(latest, bells, sent_at, read_at)
                 save_state(peer_id, latest)
         except (PeerCliError, OSError):
             pass  # still show this turn's doorbells; the next prompt polls again
@@ -705,12 +716,22 @@ def _resolve_sender(args: argparse.Namespace) -> dict[str, Any]:
     return states[0]
 
 
+def _sender_lease_lost(peer_id: str, message: Any) -> bool:
+    """Does this server error say *our* lease is gone (not, say, a recipient's name)?"""
+    quoted = re.escape(repr(peer_id))
+    return bool(
+        re.match(
+            rf"(Peer {quoted} is not registered;|Lease for peer {quoted} "
+            r"(was superseded by a newer registration|expired;))",
+            str(message or ""),
+        )
+    )
+
+
 def _with_lease(mcp: StdioMcp, state: dict[str, Any], tool: str, args: dict[str, Any]) -> dict:
     loaded_lease = state.get("lease_id")
     reply = mcp.call(tool, {**args, "lease_id": state.get("lease_id", "")})
-    if not reply.get("ok") and re.search(
-        r"expired|superseded|not registered", str(reply.get("message"))
-    ):
+    if not reply.get("ok") and _sender_lease_lost(state["peer_id"], reply.get("message")):
         ensure_registered(mcp, state)
         reply = mcp.call(tool, {**args, "lease_id": state["lease_id"]})
     # Caching a renewed lease is best-effort: the call itself already happened.
@@ -897,13 +918,14 @@ def cmd_inbox(args: argparse.Namespace) -> int:
     state = _resolve_sender(args)
     loaded_lease = state.get("lease_id")
     with _mcp() as mcp:
+        sent_at = time.time()
         bells = poll_inbox(mcp, state)
         read_at = time.time()  # when the reply arrived, before the proxy shuts down
     # Caching is best-effort: listing the doorbells is the point of this command.
     with contextlib.suppress(PeerCliError, OSError), _locked(state["peer_id"]):
         latest = load_state(state["peer_id"]) or dict(state)
         _merge_lease(latest, state, loaded_lease)
-        _store_poll(latest, bells, read_at)
+        _store_poll(latest, bells, sent_at, read_at)
         save_state(state["peer_id"], latest)
     pid = state["peer_id"]
     print(render_doorbells(pid, bells, None) if bells else f"{pid}: no doorbells")
@@ -913,6 +935,9 @@ def cmd_inbox(args: argparse.Namespace) -> int:
 def cmd_peers(_args: argparse.Namespace) -> int:
     with _mcp() as mcp:
         reply = mcp.call("harness_discover", {})
+    if reply.get("ok") is False or reply.get("live_peers_error"):
+        detail = reply.get("live_peers_error") or reply.get("message") or "discovery failed"
+        raise PeerCliError(f"could not list live peers: {_one_line(detail, 200)}")
     for p in reply.get("live_peers") or []:
         print(
             f"{_one_line(p.get('peer_id', ''), 63):<44} {_one_line(p.get('family', ''), 12):<12} "
