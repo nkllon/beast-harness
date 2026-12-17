@@ -264,13 +264,6 @@ class PeerRegistry:
                     "DELETE FROM harness_doorbells WHERE to_peer = ? AND acked_at IS NOT NULL",
                     (gone_id,),
                 )
-            if pruned:
-                # Still inside the transaction (RLock), so no fresh counter can race in.
-                gone = set(pruned)
-                for key in [k for k in self._sent_total if gone.intersection(k)]:
-                    del self._sent_total[key]
-                for key in gone:
-                    self._acked_total.pop(key, None)
             prev = conn.execute(
                 "SELECT family, lease_generation, expires_at FROM harness_peers WHERE peer_id = ?",
                 (pid,),
@@ -280,6 +273,14 @@ class PeerRegistry:
                     f"Peer id {pid!r} is registered to family {prev['family']!r}; "
                     "pick a different peer_id."
                 )
+            if pruned:
+                # After the last validation, still inside the transaction (RLock), so a
+                # refused registration keeps its counters and no fresh counter races in.
+                gone = set(pruned)
+                for key in [k for k in self._sent_total if gone.intersection(k)]:
+                    del self._sent_total[key]
+                for key in gone:
+                    self._acked_total.pop(key, None)
             generation = int(prev["lease_generation"]) + 1 if prev is not None else 1
             superseded_live = prev is not None and float(prev["expires_at"]) > now
             conn.execute(
