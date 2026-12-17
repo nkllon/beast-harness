@@ -111,17 +111,21 @@ def _merge_hooks(cfg: dict[str, Any], events: dict[str, str], timeout: int) -> d
     return cfg
 
 
-def _read(path: Path) -> str:
-    """Current text of a target ('' if absent); anything unreadable stops the install."""
+def _read(path: Path) -> str | None:
+    """Exact text of a target, None if absent; anything unreadable stops the install.
+
+    newline="" keeps CRLF as is, so comparisons and rewrites are byte-faithful.
+    """
     if not (path.exists() or path.is_symlink()):
-        return ""
+        return None
     try:
-        return path.read_text(encoding="utf-8")
+        with open(path, encoding="utf-8", newline="") as fh:
+            return fh.read()
     except (OSError, UnicodeDecodeError) as exc:
         raise InstallError(f"cannot read {path} ({type(exc).__name__}); fix it first") from exc
 
 
-def _json_change(path: Path, events: dict[str, str], timeout: int) -> tuple[str, str]:
+def _json_change(path: Path, events: dict[str, str], timeout: int) -> tuple[str | None, str]:
     before = _read(path)
     try:
         cfg = json.loads(before or "{}")
@@ -133,24 +137,24 @@ def _json_change(path: Path, events: dict[str, str], timeout: int) -> tuple[str,
     return before, after
 
 
-def _md_change(path: Path, block: str) -> tuple[str, str]:
+def _md_change(path: Path, block: str) -> tuple[str | None, str]:
     before = _read(path)
+    text = before or ""
     wrapped = f"{BEGIN}\n{block.strip()}\n{END}\n"
-    n_begin, n_end = before.count(BEGIN), before.count(END)
+    n_begin, n_end = text.count(BEGIN), text.count(END)
     if n_begin == 0 and n_end == 0:
-        return before, before.rstrip("\n") + "\n\n" + wrapped
-    if n_begin != 1 or n_end != 1 or before.index(BEGIN) > before.index(END):
+        return before, (text.rstrip("\n") + "\n\n" if text.strip() else "") + wrapped
+    if n_begin != 1 or n_end != 1 or text.index(BEGIN) > text.index(END):
         raise InstallError(f"{path} has a damaged beast-peer block; fix the markers by hand")
-    head, rest = before.split(BEGIN, 1)
+    head, rest = text.split(BEGIN, 1)
     tail = rest.split(END, 1)[1].lstrip("\n")
     return before, head + wrapped + tail
 
 
-def _kiro_change() -> tuple[Path, str, str]:
+def _kiro_change() -> tuple[Path, str | None, str]:
     path = HOME / ".kiro" / "agents" / "beast-default.json"
-    exists = path.exists() or path.is_symlink()
     before = _read(path)
-    if exists:
+    if before is not None:
         try:
             current = json.loads(before)
         except json.JSONDecodeError:
@@ -174,17 +178,13 @@ def _kiro_change() -> tuple[Path, str, str]:
     return path, before, json.dumps(agent, indent=2) + "\n"
 
 
-def plan(*, kiro: bool) -> list[tuple[Path, str, str]]:
-    changes: list[tuple[Path, str, str]] = []
-    src = _read(HERE / "beast_peer.py")
+def plan(*, kiro: bool) -> list[tuple[Path, str | None, str]]:
+    changes: list[tuple[Path, str | None, str]] = []
+    src = _read(HERE / "beast_peer.py") or ""
     if BIN_MARKER not in src:
         raise InstallError("run this from a beast-harness checkout (beast_peer.py not found)")
-    current_bin = ""
-    if BIN.exists() or BIN.is_symlink():
-        try:
-            current_bin = BIN.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError) as exc:
-            raise InstallError(f"cannot read {BIN} ({type(exc).__name__})") from exc
+    current_bin = _read(BIN)
+    if current_bin is not None:
         if BIN_MARKER not in current_bin:
             raise InstallError(
                 f"{BIN} exists and is not a beast-peer installed by this script; not touching it"
@@ -219,7 +219,7 @@ def plan(*, kiro: bool) -> list[tuple[Path, str, str]]:
         changes.append((path, *_json_change(path, events, timeout)))
     if kiro:
         changes.append(_kiro_change())
-    block = _read(HERE / "beast-peers.md")
+    block = _read(HERE / "beast-peers.md") or ""
     if not block.strip():
         raise InstallError("beast-peers.md not found next to this script")
     for md in (
@@ -231,7 +231,7 @@ def plan(*, kiro: bool) -> list[tuple[Path, str, str]]:
         changes.append((md, *_md_change(md, block)))
     # Symlinked dotfiles can make two targets one file: write each real file once.
     seen: dict[Path, Path] = {}
-    unique: list[tuple[Path, str, str]] = []
+    unique: list[tuple[Path, str | None, str]] = []
     for path, before, after in changes:
         real = path.resolve()
         if real in seen:
@@ -243,7 +243,7 @@ def plan(*, kiro: bool) -> list[tuple[Path, str, str]]:
     return unique
 
 
-def _atomic_write(path: Path, before: str, text: str, mode: int | None) -> None:
+def _atomic_write(path: Path, before: str | None, text: str, mode: int | None) -> None:
     """Stage the new file, then check the target is still exactly as planned and swap.
 
     The last check and the swap are adjacent (no backup or temp-file work in between); a
@@ -254,11 +254,9 @@ def _atomic_write(path: Path, before: str, text: str, mode: int | None) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
             fh.write(text)
-        if not path.exists():
-            if before:
-                raise InstallError(f"{path} disappeared while installing; re-run")
+        if before is None:  # planned as absent: only ever create, never replace
             os.chmod(tmp, mode if mode is not None else 0o644)
             try:
                 os.link(tmp, path)  # exclusive create
@@ -266,8 +264,11 @@ def _atomic_write(path: Path, before: str, text: str, mode: int | None) -> None:
                 raise InstallError(f"{path} appeared while installing; re-run") from exc
             os.unlink(tmp)
             return
-        current = path.read_bytes()
-        if current.decode("utf-8", errors="replace") != before:
+        try:
+            current = path.read_bytes()
+        except FileNotFoundError as exc:
+            raise InstallError(f"{path} disappeared while installing; re-run") from exc
+        if current != before.encode("utf-8"):
             raise InstallError(f"{path} changed while installing; it was left as is, re-run")
         os.chmod(tmp, mode if mode is not None else path.stat().st_mode & 0o777)
         # Settings files can hold secrets: the backup is created exclusively and private.
@@ -304,7 +305,7 @@ def main() -> int:
         print(f"install_agent_hooks: {exc}")
         return 2
     for path, before, after in changes:
-        state = "unchanged" if before == after else ("create" if not before else "update")
+        state = "unchanged" if before == after else ("create" if before is None else "update")
         print(f"{state:>9}  {path}")
     if args.kiro:
         print(f"{'set':>9}  kiro-cli settings chat.defaultAgent beast-default (if unset)")

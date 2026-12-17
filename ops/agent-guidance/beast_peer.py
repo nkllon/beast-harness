@@ -242,12 +242,13 @@ class StdioMcp:
         return payload
 
     def close(self) -> None:
-        with contextlib.suppress(Exception):
-            if self._proc.stdin:
-                self._proc.stdin.close()
-        grace = min(1.0, max(0.05, self._deadline - time.monotonic()))  # none once late
         try:
-            self._proc.wait(timeout=grace)
+            with contextlib.suppress(Exception):
+                if self._proc.stdin:
+                    self._proc.stdin.close()
+            grace = min(1.0, self._deadline - time.monotonic())
+            if grace > 0:  # past the deadline: no grace, straight to kill
+                self._proc.wait(timeout=grace)
         except subprocess.TimeoutExpired:
             pass
         finally:  # also when the hook budget fires here: kill, then let it propagate
@@ -543,23 +544,22 @@ def _hook(args: argparse.Namespace) -> None:
         try:
             with _mcp(min(CALL_TIMEOUT_SECONDS, max(1.0, HOOK_BUDGET_SECONDS - 4))) as mcp:
                 bells = poll_inbox(mcp, state)
+        except HookBudgetExceeded:
+            _note_failure(peer_id, state, loaded_lease)  # so later prompts back off
+            raise
         except Exception as exc:
-            if args.event == "session-start":
-                detail = _one_line(exc) if isinstance(exc, PeerCliError) else type(exc).__name__
-                _emit(args.format, args.event, f"Beast Network peer offline ({detail}).")
-            with contextlib.suppress(Exception), _locked(peer_id, timeout=0.5):
-                latest = load_state(peer_id)
-                latest.update(
-                    {k: state[k] for k in ("peer_id", "family", "cwd", "label") if k in state}
-                )
-                _merge_lease(latest, state, loaded_lease)  # keep a lease we did obtain
-                latest["last_fail"] = time.time()
-                save_state(peer_id, latest)  # later prompts back off instead of stalling
-            # Offline: still show doorbells the agent already had (they stay until acked).
+            _note_failure(peer_id, state, loaded_lease)
+            # Offline: still show doorbells the agent already had (they stay until acked),
+            # in one message so JSON-format hooks emit exactly one object.
             cached = [b for b in state.get("unread") or [] if _valid_bell(b)]
             cached = [b for b in cached if b["doorbell_id"] not in acked]
+            parts = []
+            if args.event == "session-start":
+                detail = _one_line(exc) if isinstance(exc, PeerCliError) else type(exc).__name__
+                parts.append(f"Beast Network peer offline ({detail}).")
             if cached:
-                _emit(args.format, args.event, render_doorbells(peer_id, cached))
+                parts.append(render_doorbells(peer_id, cached))
+            _emit(args.format, args.event, "\n".join(parts))
             return
         try:
             with _locked(peer_id):
@@ -587,6 +587,16 @@ def _hook(args: argparse.Namespace) -> None:
             "ticket and ring them in one step: beast-peer ring --to <peer> --issue "
             "<owner/repo#N> --body-file <file>  (beast-peer peers lists who is live).",
         )
+
+
+def _note_failure(peer_id: str, state: dict[str, Any], loaded_lease: Any) -> None:
+    """Record a failed poll (keeping any lease obtained) so prompt hooks back off."""
+    with contextlib.suppress(Exception), _locked(peer_id, timeout=0.5):
+        latest = load_state(peer_id)
+        latest.update({k: state[k] for k in ("peer_id", "family", "cwd", "label") if k in state})
+        _merge_lease(latest, state, loaded_lease)
+        latest["last_fail"] = time.time()
+        save_state(peer_id, latest)
 
 
 def _budget_exhausted(_signum: int, _frame: Any) -> None:
@@ -806,7 +816,9 @@ def cmd_ack(args: argparse.Namespace) -> int:
         done = set(reply.get("acked") or []) | set(reply.get("not_found_or_already_acked") or [])
         latest["acked_ids"] = (list(latest.get("acked_ids") or []) + sorted(done))[-500:]
         latest["unread"] = [
-            b for b in latest.get("unread") or [] if b.get("doorbell_id") not in done
+            b
+            for b in latest.get("unread") or []
+            if isinstance(b, dict) and b.get("doorbell_id") not in done
         ]
         save_state(state["peer_id"], latest)
     print(

@@ -201,6 +201,23 @@ def test_hook_survives_fifo_state_and_env_files(env: dict[str, str], tmp_path: P
     assert "offline" in out
 
 
+def test_offline_session_start_with_cached_doorbells_emits_one_json_object(
+    env: dict[str, str], tmp_path: Path
+) -> None:
+    work = tmp_path / "w"
+    work.mkdir()
+    pid = _peer_id("codex", work)
+    _seed_state(env, pid, "codex", work)
+    state_file = Path(env["BEAST_PEER_STATE_DIR"]) / f"{pid}.json"
+    st = json.loads(state_file.read_text())
+    st["unread"] = [{"doorbell_id": "db-" + "a" * 16, "from_peer": "claude-x", "url": COMMENT}]
+    state_file.write_text(json.dumps(st))
+    env["BEAST_PEER_MCP_CMD"] = "/nonexistent/proxy"
+    out = _hook(env, "codex", "session-start", work)
+    ctx = json.loads(out)["hookSpecificOutput"]["additionalContext"]  # exactly one object
+    assert "offline" in ctx and "db-" + "a" * 16 in ctx
+
+
 def test_hook_budget_cannot_be_swallowed_and_holds_against_a_held_lock(
     env: dict[str, str], tmp_path: Path
 ) -> None:
@@ -516,13 +533,19 @@ def test_installer_never_replaces_a_file_that_changed_after_planning(tmp_path: P
         inst._atomic_write(target, "planned\n", "new\n", None)
     assert target.read_text() == "user edit\n"
     created = tmp_path / "new.json"
-    created.write_text("appeared\n")  # planned as absent, created meanwhile
-    with pytest.raises(inst.InstallError, match="changed while installing"):
-        inst._atomic_write(created, "", "new\n", None)
-    assert created.read_text() == "appeared\n"
+    created.write_text("")  # planned as absent; an (even empty) file appeared meanwhile
+    with pytest.raises(inst.InstallError, match="appeared while installing"):
+        inst._atomic_write(created, None, "new\n", None)
+    assert created.read_text() == ""
     fresh = tmp_path / "fresh.json"
-    inst._atomic_write(fresh, "", "new\n", None)
+    inst._atomic_write(fresh, None, "new\n", None)
     assert fresh.read_text() == "new\n" and not list(tmp_path.glob(".fresh.json.*"))
+    # CRLF files are compared and rewritten byte-faithfully, not mistaken for edits.
+    crlf = tmp_path / "CLAUDE.md"
+    crlf.write_bytes(b"# mine\r\nline\r\n")
+    before, after = inst._md_change(crlf, "block")
+    inst._atomic_write(crlf, before, after, None)
+    assert crlf.read_bytes().startswith(b"# mine\r\nline\r\n")
 
 
 def test_installer_writes_symlinked_guidance_once(tmp_path: Path) -> None:
