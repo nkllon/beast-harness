@@ -362,12 +362,15 @@ def load_state(peer_id: str) -> dict[str, Any]:
         st = json.loads(_read_regular(path))
     except FileNotFoundError:
         return {}
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, RecursionError) as exc:
         st, why = None, type(exc).__name__
     else:
         why = "not this peer's state"
     if isinstance(st, dict) and st.get("peer_id") == peer_id:
-        return st
+        if not st.get("family") or st.get("lease_id"):
+            return st
+        why = "registered but its lease is missing"  # damaged: re-registering would cut
+        # off whichever session still holds the live lease
     # Unreadable, corrupt or someone else's file: never mistake that for "not registered"
     # and re-register over a lease another session may hold. Callers report it.
     raise PeerCliError(f"peer state {path} is unusable ({why}); delete it to start over")
@@ -419,9 +422,14 @@ def find_states_for_cwd(cwd: str) -> list[dict[str, Any]]:
     for path in sorted(d.glob("*.json")) if d.is_dir() else []:
         try:
             st = json.loads(_read_regular(path))
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):
             st = None
-        if not isinstance(st, dict) or st.get("peer_id") != path.stem:
+        if (
+            not isinstance(st, dict)
+            or st.get("peer_id") != path.stem
+            or not isinstance(st.get("cwd"), str)
+            or not st["cwd"]
+        ):
             # Skipping it could leave another peer as the only match and act as that peer.
             raise PeerCliError(f"peer state {path} is unusable; pass --as <peer_id>")
         scwd = str(st.get("cwd") or "")
@@ -608,8 +616,14 @@ def _hook(args: argparse.Namespace) -> None:
         # Hash collision with another directory: fall back to a longer, distinct id.
         digest = hashlib.sha256(real.encode("utf-8")).hexdigest()[:16]
         peer_id = f"{FAMILY_PREFIX[args.family]}-{digest}"
-        with _locked(peer_id):
-            state = load_state(peer_id)
+        try:
+            with _locked(peer_id):
+                state = load_state(peer_id)
+        except (PeerCliError, OSError) as exc:
+            if args.event == "session-start":
+                detail = _one_line(exc) if isinstance(exc, PeerCliError) else type(exc).__name__
+                _emit(args.format, args.event, f"Beast Network peer offline ({detail}).")
+            return
     if state.get("family") not in (None, args.family):
         # The server pins a peer id to one family; never reuse another family's lease or
         # show its doorbells (e.g. one BEAST_PEER_ID exported to both Codex and Kiro).
@@ -692,7 +706,10 @@ def _note_failure(peer_id: str, state: dict[str, Any], loaded_lease: Any) -> Non
             return  # another family took this id meanwhile: never overwrite its cache
         # Only a session holding a lease the server granted may claim the id's family; a
         # failed registration must not lock out the family that actually won it.
-        keys = ("peer_id", "family", "cwd", "label") if state.get("lease_id") else ("peer_id",)
+        # cwd is always kept, so this record still counts as a peer of this directory.
+        keys = (
+            ("peer_id", "family", "cwd", "label") if state.get("lease_id") else ("peer_id", "cwd")
+        )
         latest.update({k: state[k] for k in keys if k in state})
         _merge_lease(latest, state, loaded_lease)
         latest["last_fail"] = time.time()

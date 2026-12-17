@@ -1046,3 +1046,27 @@ def test_a_foreign_or_unreadable_state_file_never_selects_another_sender(
         assert proc.returncode == 2 and "pass --as" in proc.stderr  # not silently Kiro
         with pytest.raises(beast_peer.PeerCliError, match="unusable"):
             beast_peer.load_state(codex.stem)  # and never "new peer, register again"
+
+
+def test_a_failed_registration_still_counts_as_a_peer_of_its_directory(
+    env: dict[str, str], tmp_path: Path
+) -> None:
+    _seed_state(env, _peer_id("kiro", tmp_path), "kiro", tmp_path)
+    env["BEAST_PEER_MCP_CMD"] = "/nonexistent/proxy"
+    _hook(env, "codex", "session-start", tmp_path)  # Codex cannot reach the server
+    codex = json.loads(
+        (Path(env["BEAST_PEER_STATE_DIR"]) / f"{_peer_id('codex', tmp_path)}.json").read_text()
+    )
+    assert codex["cwd"] == os.path.realpath(tmp_path) and "family" not in codex
+    argv = ["ring", "--to", "claude-x", "--url", COMMENT]
+    proc = _run(env, argv, cwd=tmp_path, ok=False)  # never silently "from Kiro"
+    assert proc.returncode == 2 and "pass --as" in proc.stderr
+
+
+def test_a_registered_state_that_lost_its_lease_is_not_re_registered(
+    env: dict[str, str], tmp_path: Path
+) -> None:
+    _seed_state(env, "shared", "codex", tmp_path)
+    _patch_state(env, "shared", lease_id="")
+    with pytest.raises(beast_peer.PeerCliError, match="lease is missing"):
+        beast_peer.load_state("shared")
