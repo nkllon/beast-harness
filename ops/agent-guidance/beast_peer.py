@@ -98,6 +98,7 @@ DOORBELL_URL_RE = re.compile(
 DOORBELL_ID_RE = re.compile(r"db-[0-9a-f]{16}")
 PEER_ID_RE = re.compile(r"[a-z0-9][a-z0-9._-]{1,62}")
 EVENT_NAME_OVERRIDE = ""  # set by --event-name (Gemini CLI calls the per-prompt event BeforeAgent)
+_HOOK_OUTPUT: list[str] = []  # hook output is written once, inside the time budget
 
 
 class PeerCliError(RuntimeError):
@@ -347,8 +348,8 @@ def _merge_lease(latest: dict[str, Any], mine: dict[str, Any], loaded_lease: Any
     the generation after pruning a long-idle peer. If another process replaced it, ours
     wins only with a strictly newer generation.
     """
-    if not mine.get("lease_id") or mine["lease_id"] == latest.get("lease_id"):
-        return
+    if not mine.get("lease_id") or mine["lease_id"] in (latest.get("lease_id"), loaded_lease):
+        return  # nothing new from us: never push an old lease over someone else's
     if latest.get("lease_id") in (None, "", loaded_lease) or _gen(mine) > _gen(latest):
         latest["lease_id"] = mine["lease_id"]
         latest["lease_generation"] = mine.get("lease_generation")
@@ -441,14 +442,22 @@ def _emit(fmt: str, event: str, text: str) -> None:
     if not text:
         return
     if fmt == "plain":
-        print(text)
+        _HOOK_OUTPUT.append(text + "\n")
         return
     hook_event = EVENT_NAME_OVERRIDE or (
         "SessionStart" if event == "session-start" else "UserPromptSubmit"
     )
-    print(
+    _HOOK_OUTPUT.append(
         json.dumps({"hookSpecificOutput": {"hookEventName": hook_event, "additionalContext": text}})
+        + "\n"
     )
+
+
+def _flush_hook_output() -> None:
+    data = "".join(_HOOK_OUTPUT).encode("utf-8")
+    _HOOK_OUTPUT.clear()
+    while data:
+        data = data[os.write(1, data) :]  # unbuffered: nothing is left for interpreter exit
 
 
 def _read_hook_stdin() -> dict[str, Any]:
@@ -478,7 +487,7 @@ def _export_for_claude(peer_id: str) -> None:
     if not env_file:
         return
     with contextlib.suppress(OSError):
-        fd = os.open(env_file, os.O_WRONLY | os.O_APPEND | os.O_NONBLOCK)
+        fd = os.open(env_file, os.O_WRONLY | os.O_APPEND | os.O_NONBLOCK | os.O_NOFOLLOW)
         try:
             if stat.S_ISREG(os.fstat(fd).st_mode):  # never a FIFO or device
                 os.write(fd, f"export BEAST_PEER_ID={shlex.quote(peer_id)}\n".encode())
@@ -516,8 +525,8 @@ def _hook(args: argparse.Namespace) -> None:
     except (TypeError, ValueError):
         last_fail = 0.0
     now = time.time()
-    fresh = now - last_poll < POLL_INTERVAL_SECONDS
-    backing_off = now - last_fail < FAIL_BACKOFF_SECONDS
+    fresh = 0 <= now - last_poll < POLL_INTERVAL_SECONDS  # a future timestamp is not fresh
+    backing_off = 0 <= now - last_fail < FAIL_BACKOFF_SECONDS
     acked = set(state.get("acked_ids") or [])
 
     if args.event == "prompt" and (backing_off or (fresh and state.get("lease_id"))):
@@ -532,7 +541,11 @@ def _hook(args: argparse.Namespace) -> None:
                 _emit(args.format, args.event, f"Beast Network peer offline ({detail}).")
             with contextlib.suppress(Exception), _locked(peer_id, timeout=0.5):
                 latest = load_state(peer_id)
-                latest.update({"peer_id": peer_id, "last_fail": time.time()})
+                latest.update(
+                    {k: state[k] for k in ("peer_id", "family", "cwd", "label") if k in state}
+                )
+                _merge_lease(latest, state, loaded_lease)  # keep a lease we did obtain
+                latest["last_fail"] = time.time()
                 save_state(peer_id, latest)  # later prompts back off instead of stalling
             return
         try:
@@ -573,11 +586,17 @@ def cmd_hook(args: argparse.Namespace) -> int:
     signal.setitimer(signal.ITIMER_REAL, HOOK_BUDGET_SECONDS)
     try:
         _hook(args)
+        _flush_hook_output()
     except Exception:  # never fail or block the agent's session
         pass
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
         signal.signal(signal.SIGALRM, previous)
+        _HOOK_OUTPUT.clear()
+        with contextlib.suppress(Exception):  # a closed stdout must not fail the exit
+            devnull = os.open(os.devnull, os.O_WRONLY)
+            os.dup2(devnull, 1)
+            os.close(devnull)
     return 0
 
 
@@ -706,7 +725,12 @@ def cmd_ring(args: argparse.Namespace) -> int:
     else:
         if not args.issue:
             raise PeerCliError("pass --issue owner/repo#N with --body/--body-file, or --url")
-        body = _read_regular(args.body_file, MAX_BODY_BYTES) if args.body_file else args.body
+        if args.body_file == "-":
+            body = sys.stdin.read(MAX_BODY_BYTES + 1)
+        elif args.body_file:
+            body = _read_regular(args.body_file, MAX_BODY_BYTES)  # no symlinks, FIFOs or devices
+        else:
+            body = args.body
         if body and len(body.encode("utf-8")) > MAX_BODY_BYTES:
             raise PeerCliError(f"comment body is over {MAX_BODY_BYTES} bytes")
         if not body:
@@ -752,7 +776,8 @@ def cmd_ack(args: argparse.Namespace) -> int:
         reply = _with_lease(
             mcp, state, "peer_ack", {"peer_id": state["peer_id"], "doorbell_ids": args.doorbell_ids}
         )
-    with _locked(state["peer_id"]):
+    # The server ack already happened; updating the local cache is best-effort.
+    with contextlib.suppress(PeerCliError, OSError), _locked(state["peer_id"]):
         latest = load_state(state["peer_id"]) or dict(state)
         done = set(reply["acked"]) | set(reply.get("not_found_or_already_acked") or [])
         latest["acked_ids"] = (list(latest.get("acked_ids") or []) + sorted(done))[-500:]
@@ -826,7 +851,7 @@ def main(argv: list[str] | None = None) -> int:
     ring.add_argument("--to", action="append", required=True, help="recipient peer id (repeat)")
     ring.add_argument("--issue", help="owner/repo#N to comment on (issue or PR)")
     ring.add_argument("--body", help="comment body (the substance)")
-    ring.add_argument("--body-file", help="file with the comment body")
+    ring.add_argument("--body-file", help="file with the comment body ('-' for stdin)")
     ring.add_argument("--url", help="ring for an existing comment URL instead of posting")
     ring.add_argument("--note", default="", help="<=200 char hint; never content or approvals")
     ring.add_argument("--as", dest="as_peer", help="sender peer id (default: this session's)")

@@ -210,6 +210,56 @@ def test_lease_cache_recovers_after_server_resets_generation() -> None:
     latest = {"lease_id": "theirs", "lease_generation": 3}
     beast_peer._merge_lease(latest, {"lease_id": "mine", "lease_generation": 2}, "orig")
     assert latest["lease_id"] == "theirs"
+    # A writer that obtained nothing new never pushes its old lease over a fresh one,
+    # whatever the generations say (the server resets them after pruning).
+    latest = {"lease_id": "fresh", "lease_generation": 1}
+    beast_peer._merge_lease(latest, {"lease_id": "stale", "lease_generation": 9}, "stale")
+    assert latest["lease_id"] == "fresh"
+
+
+def test_hook_exits_cleanly_with_closed_stdout_and_ignores_symlinked_env_file(
+    env: dict[str, str], tmp_path: Path
+) -> None:
+    victim = tmp_path / "victim.txt"
+    victim.write_text("keep\n")
+    (tmp_path / "envlink").symlink_to(victim)
+    env["CLAUDE_ENV_FILE"] = str(tmp_path / "envlink")
+    env["BEAST_PEER_MCP_CMD"] = "/nonexistent/proxy"
+    proc = subprocess.run(
+        [sys.executable, str(CLI), "hook", "--family", "claude-code", "--event", "session-start"],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        cwd=tmp_path,
+        env=env,
+        timeout=60,
+    )
+    assert proc.returncode == 0 and proc.stderr == b""
+    assert victim.read_text() == "keep\n"
+    script = (
+        "import os, subprocess, sys; r, w = os.pipe(); os.close(r); "
+        "p = subprocess.run(sys.argv[1:], stdout=w, stderr=subprocess.PIPE, "
+        "stdin=subprocess.DEVNULL); print(p.returncode, len(p.stderr))"
+    )
+    closed = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            script,
+            sys.executable,
+            str(CLI),
+            "hook",
+            "--family",
+            "codex",
+            "--event",
+            "session-start",
+        ],
+        capture_output=True,
+        text=True,
+        cwd=tmp_path,
+        env=env,
+        timeout=60,
+    )
+    assert closed.stdout.split() == ["0", "0"]  # no exit 120, no traceback
 
 
 def _fake_gh(tmp_path: Path, stdout: str, full_name: str = "energration/eudorus") -> Path:
@@ -413,6 +463,27 @@ def test_installer_refuses_damaged_markers_and_unmanaged_kiro_agent(tmp_path: Pa
     )
     proc = _install(home, "--apply")
     assert proc.returncode == 2 and "not a list" in proc.stdout
+    (home / ".claude" / "settings.json").write_text(json.dumps({"hooks": {"SessionStart": None}}))
+    proc = _install(home, "--apply")
+    assert proc.returncode == 2 and "not a list" in proc.stdout
+    assert json.loads((home / ".claude" / "settings.json").read_text()) == {
+        "hooks": {"SessionStart": None}
+    }
+
+
+def test_installer_writes_symlinked_guidance_once(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    for rel in (".claude", ".codex", ".gemini", ".kiro/steering", "dotfiles"):
+        (home / rel).mkdir(parents=True)
+    shared = home / "dotfiles" / "AGENTS.md"
+    shared.write_text("# shared\n")
+    (home / ".codex" / "AGENTS.md").symlink_to(shared)
+    (home / ".gemini" / "GEMINI.md").symlink_to(shared)
+    proc = _install(home, "--apply")
+    assert proc.returncode == 0, proc.stdout
+    assert shared.read_text().count("beast-peer:begin") == 1
+    assert (home / ".codex" / "AGENTS.md").is_symlink()
+    assert _install(home, "--apply").returncode == 0
 
 
 def test_unsafe_configuration_never_touches_the_working_directory(

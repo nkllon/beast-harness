@@ -90,11 +90,11 @@ def _merge_hooks(cfg: dict[str, Any], events: dict[str, str], timeout: int) -> d
     if not isinstance(hooks, dict):
         raise InstallError("existing 'hooks' setting is not an object")
     for event, command in events.items():
-        current = hooks.get(event)
-        if current is not None and not isinstance(current, list):
+        current = hooks.get(event, [])
+        if not isinstance(current, list):
             raise InstallError(f"existing hooks.{event} is not a list; fix it first")
         kept: list[Any] = []
-        for entry in current or []:
+        for entry in current:
             if not isinstance(entry, dict) or not isinstance(entry.get("hooks"), list):
                 kept.append(entry)
                 continue
@@ -108,8 +108,18 @@ def _merge_hooks(cfg: dict[str, Any], events: dict[str, str], timeout: int) -> d
     return cfg
 
 
+def _read(path: Path) -> str:
+    """Current text of a target ('' if absent); anything unreadable stops the install."""
+    if not (path.exists() or path.is_symlink()):
+        return ""
+    try:
+        return path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise InstallError(f"cannot read {path} ({type(exc).__name__}); fix it first") from exc
+
+
 def _json_change(path: Path, events: dict[str, str], timeout: int) -> tuple[str, str]:
-    before = path.read_text(encoding="utf-8") if path.exists() else ""
+    before = _read(path)
     try:
         cfg = json.loads(before or "{}")
     except json.JSONDecodeError as exc:
@@ -121,7 +131,7 @@ def _json_change(path: Path, events: dict[str, str], timeout: int) -> tuple[str,
 
 
 def _md_change(path: Path, block: str) -> tuple[str, str]:
-    before = path.read_text(encoding="utf-8") if path.exists() else ""
+    before = _read(path)
     wrapped = f"{BEGIN}\n{block.strip()}\n{END}\n"
     n_begin, n_end = before.count(BEGIN), before.count(END)
     if n_begin == 0 and n_end == 0:
@@ -136,7 +146,7 @@ def _md_change(path: Path, block: str) -> tuple[str, str]:
 def _kiro_change() -> tuple[Path, str, str]:
     path = HOME / ".kiro" / "agents" / "beast-default.json"
     exists = path.exists() or path.is_symlink()
-    before = path.read_text(encoding="utf-8") if path.exists() else ""
+    before = _read(path)
     if exists:
         try:
             current = json.loads(before)
@@ -213,12 +223,25 @@ def plan(*, kiro: bool) -> list[tuple[Path, str, str]]:
         HOME / ".kiro" / "steering" / "beast-harness.md",
     ):
         changes.append((md, *_md_change(md, block)))
-    return changes
+    # Symlinked dotfiles can make two targets one file: write each real file once.
+    seen: dict[Path, Path] = {}
+    unique: list[tuple[Path, str, str]] = []
+    for path, before, after in changes:
+        real = path.resolve()
+        if real in seen:
+            if path.suffix != ".md":
+                raise InstallError(f"{path} and {seen[real]} are the same file; not supported")
+            continue  # the guidance block is already in that file's planned content
+        seen[real] = path
+        unique.append((path, before, after))
+    return unique
 
 
-def _atomic_write(path: Path, text: str, mode: int | None) -> None:
+def _atomic_write(path: Path, before: str, text: str, mode: int | None) -> None:
     path = path.resolve() if path.is_symlink() else path  # keep symlinked dotfiles linked
     path.parent.mkdir(parents=True, exist_ok=True)
+    if _read(path) != before:  # re-check right before replacing: never clobber a fresh edit
+        raise InstallError(f"{path} changed while installing; nothing more written, re-run")
     if path.exists():
         # Settings files can hold secrets: the backup is created exclusively and private.
         backup = path.with_name(f"{path.name}.bak-beast-peer-{STAMP}")
@@ -265,9 +288,16 @@ def main() -> int:
     if not args.apply:
         print("\nDry run. Re-run with --apply to make these changes (backups are written first).")
         return 0
-    for path, before, after in changes:
-        if before != after:
-            _atomic_write(path, after, 0o755 if path == BIN else None)
+    pending = [(p, b, a) for p, b, a in changes if b != a]
+    try:
+        for path, before, _after in pending:  # nothing changed since planning?
+            if _read(path) != before:
+                raise InstallError(f"{path} changed while planning; nothing written, re-run")
+        for path, before, after in pending:
+            _atomic_write(path, before, after, 0o755 if path == BIN else None)
+    except InstallError as exc:
+        print(f"install_agent_hooks: {exc}")
+        return 2
     if args.kiro:
         try:
             ok, current = _kiro_default_agent()
