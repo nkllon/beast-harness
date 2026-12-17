@@ -151,7 +151,8 @@ def _md_change(path: Path, block: str) -> tuple[str | None, str]:
     before = _read(path)
     text = before or ""
     nl = _newline(text)
-    wrapped = f"{BEGIN}\n{block.strip()}\n{END}\n".replace("\n", nl)
+    block = block.replace("\r\n", "\n").strip()  # the checkout itself may be CRLF
+    wrapped = f"{BEGIN}\n{block}\n{END}\n".replace("\n", nl)
     n_begin, n_end = text.count(BEGIN), text.count(END)
     if n_begin == 0 and n_end == 0:
         return before, (text.rstrip("\r\n") + nl + nl if text.strip() else "") + wrapped
@@ -186,7 +187,8 @@ def _kiro_change() -> tuple[Path, str | None, str]:
             "userPromptSubmit": [{"command": _cmd("kiro-prompt"), "timeout_ms": 30000}],
         },
     }
-    return path, before, json.dumps(agent, indent=2) + "\n"
+    after = json.dumps(agent, indent=2) + "\n"
+    return path, before, after.replace("\n", _newline(before or ""))
 
 
 def plan(*, kiro: bool) -> list[tuple[Path, str | None, str]]:
@@ -254,6 +256,15 @@ def plan(*, kiro: bool) -> list[tuple[Path, str | None, str]]:
     return unique
 
 
+def _unchanged(path: Path, before: str | None) -> bool:
+    """Is the target still as planned? One planned as absent is never opened or followed."""
+    return not os.path.lexists(path) if before is None else _read(path) == before
+
+
+def _needs_exec_bit(path: Path) -> bool:
+    return path == BIN and path.exists() and path.stat().st_mode & 0o755 != 0o755
+
+
 def _atomic_write(path: Path, before: str | None, text: str, mode: int | None) -> None:
     """Stage the new file, then check the target is still exactly as planned and swap.
 
@@ -318,17 +329,20 @@ def main() -> int:
         print(f"install_agent_hooks: {exc}")
         return 2
     for path, before, after in changes:
-        state = "unchanged" if before == after else ("create" if before is None else "update")
+        if before is None:
+            state = "create"
+        else:
+            state = "update" if before != after or _needs_exec_bit(path) else "unchanged"
         print(f"{state:>9}  {path}")
     if args.kiro:
         print(f"{'set':>9}  kiro-cli settings chat.defaultAgent beast-default (if unset)")
     if not args.apply:
         print("\nDry run. Re-run with --apply to make these changes (backups are written first).")
         return 0
-    pending = [(p, b, a) for p, b, a in changes if b != a]
+    pending = [(p, b, a) for p, b, a in changes if b != a or _needs_exec_bit(p)]
     try:
         for path, before, _after in pending:  # nothing changed since planning?
-            if _read(path) != before:
+            if not _unchanged(path, before):
                 raise InstallError(f"{path} changed while planning; nothing written, re-run")
         for path, before, after in pending:
             _atomic_write(path, before, after, 0o755 if path == BIN else None)

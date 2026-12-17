@@ -56,7 +56,9 @@ def env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
             "BEAST_PEER_POLL_SECONDS": "0",
         }
     )
-    e.pop("BEAST_PEER_ID", None)
+    # Explicit database paths beat the state dir: never touch a developer's live registry.
+    for name in ("BEAST_PEER_ID", "BEAST_HARNESS_PEERS_DB", "BEAST_HARNESS_DB"):
+        e.pop(name, None)
     e.pop("CLAUDE_ENV_FILE", None)
     return e
 
@@ -637,6 +639,8 @@ def test_installer_never_replaces_a_file_that_changed_after_planning(tmp_path: P
     data = crlf.read_bytes()
     assert data.startswith(b"# mine\r\nline\r\n\r\n<!--")
     assert data.count(b"\n") == data.count(b"\r\n")  # no mixed endings
+    _, multi = inst._md_change(crlf, "one\r\ntwo\r\n")  # CRLF source block too
+    assert "one\r\ntwo\r\n" in multi and "\r\r" not in multi
     crlf.write_bytes(data + b"after\r\n")
     for _ in range(2):  # an existing CRLF block is replaced without drift
         before, after = inst._md_change(crlf, "block")
@@ -655,10 +659,27 @@ def test_installer_never_replaces_a_file_that_changed_after_planning(tmp_path: P
     with pytest.raises(inst.InstallError, match="appeared while installing"):
         inst._atomic_write(link, None, "new\n", 0o755)
     assert not elsewhere.exists() and link.is_symlink()
+    assert not inst._unchanged(link, None)  # preflight refuses it without opening it
     assert oct(fresh.stat().st_mode & 0o777) == "0o600"
     os.mkfifo(tmp_path / "fifo")
     with pytest.raises(inst.InstallError, match="not a regular file"):
         inst._read(tmp_path / "fifo")
+
+
+def test_installer_repairs_exec_bit_and_keeps_kiro_crlf(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    (home / ".kiro" / "steering").mkdir(parents=True)
+    assert _install(home, "--apply").returncode == 0
+    helper = home / ".local" / "bin" / "beast-peer"
+    helper.chmod(0o644)  # e.g. restored from a backup: same content, not runnable
+    assert _install(home, "--apply").returncode == 0
+    assert oct(helper.stat().st_mode & 0o777) == "0o755"
+    assert "update" not in _install(home).stdout
+
+    _install(home, "--apply", "--kiro")  # kiro-cli is not on this PATH; the file is written
+    agent = home / ".kiro" / "agents" / "beast-default.json"
+    agent.write_bytes(agent.read_bytes().replace(b"\n", b"\r\n"))
+    assert "update" not in _install(home, "--kiro").stdout
 
 
 def test_installer_writes_symlinked_guidance_once(tmp_path: Path) -> None:
