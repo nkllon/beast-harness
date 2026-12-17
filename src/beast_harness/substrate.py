@@ -23,6 +23,7 @@ from beast_harness.drivers.claude_driver import ClaudeManagedDriver, ClaudeSdkDr
 from beast_harness.drivers.codex_driver import CodexAppServerDriver
 from beast_harness.drivers.kiro_driver import KiroCliDriver
 from beast_harness.ledger import SessionLedger
+from beast_harness.peers import PeerRegistry
 from beast_harness.ref_verifier import PublishedRefVerifier
 from beast_harness.secrets import (
     SCRUBBED_DRIVER_ENV_KEYS,
@@ -76,8 +77,12 @@ class HarnessSubstrate:
         beast_peer_driver: BeastPeerDriver | None = None,
         admitted_capability_digests: Mapping[str, str | Collection[str]] | None = None,
         caller_inbox_notifier: Any | None = None,
+        peer_registry: PeerRegistry | None = None,
     ) -> None:
         self._ledger = ledger
+        self.peer_registry = peer_registry
+        if peer_registry is not None:
+            METRICS.register_collector("interactive_peers", peer_registry.prometheus_lines)
         self._ref_verifier = ref_verifier
         self._drivers_by_id: dict[str, HarnessDriver] = {d.driver_id: d for d in drivers}
         self._beast_peer_driver = beast_peer_driver
@@ -625,10 +630,9 @@ def create_default_substrate(
 
     driver_base_env = _scrub_driver_base_env(env_source)
 
-    codex_allow_cli_login = (
-        env_source.get("BEAST_HARNESS_CODEX_ALLOW_CLI_LOGIN", "").strip().lower()
-        in {"1", "true", "yes"}
-    )
+    codex_allow_cli_login = env_source.get(
+        "BEAST_HARNESS_CODEX_ALLOW_CLI_LOGIN", ""
+    ).strip().lower() in {"1", "true", "yes"}
     codex_oauth_max_age_seconds: int | None = None
     raw_codex_max_age = env_source.get("BEAST_HARNESS_CODEX_OAUTH_MAX_AGE_SECONDS", "").strip()
     if raw_codex_max_age:
@@ -679,6 +683,9 @@ def create_default_substrate(
     wt_root = Path(env_wt_root) if env_wt_root else (root / "worktrees")
     return HarnessSubstrate(
         ledger=SessionLedger(db_path),
+        peer_registry=PeerRegistry(
+            Path(env_source.get("BEAST_HARNESS_PEERS_DB", "").strip() or (root / "peers.sqlite3"))
+        ),
         ref_verifier=PublishedRefVerifier(wt_root, secrets=effective_secrets),
         drivers=effective_drivers,
         beast_peer_driver=(

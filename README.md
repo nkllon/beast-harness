@@ -17,7 +17,19 @@ uv sync --extra all --extra dev
 ## Entrypoints
 
 - `beast-harness-mcp` — Stdio/SSE Model Context Protocol server (`harness_discover`, `harness_start`, `harness_send`, `harness_status`, `harness_wait`, `harness_result`, `harness_cancel`, `harness_review`).
+- Interactive peer tools on the same server: `peer_register`, `peer_heartbeat`, `peer_notify`, `peer_inbox`, `peer_ack` (see below).
 - `beast-harness-bridge` — Hosts any local/cloud `HarnessDriver` as a live capability-announcing node on the Beast Network (`beast-mailbox-core` + Redis Streams).
+
+## Interactive peers and doorbells
+
+The interactive agent sessions an operator runs (Claude Code, Codex, Antigravity, Kiro) cannot host a `BaseAgent` daemon on the Redis Beast Network, so the MCP server keeps its own peer registry (`src/beast_harness/peers.py`, SQLite at `$BEAST_HARNESS_STATE_DIR/peers.sqlite3` or `BEAST_HARNESS_PEERS_DB`):
+
+- `peer_register(peer_id, family, label, ttl_seconds)` returns a lease; `peer_heartbeat`, `peer_inbox` and `peer_notify` renew it. Peers whose lease lapses drop out of `harness_discover` → `live_peers` but keep their inbox. Re-registering a peer id bumps `lease_generation` and invalidates the old lease.
+- `peer_notify(from_peer, lease_id, to, url, note)` rings a **doorbell**: a pointer to a GitHub issue/PR comment under `github.com/energration/*` or `github.com/nkllon/*`, with a note of at most 200 characters. The GitHub comment is the record; a doorbell never carries content, approvals or authority. Sender identity is the bearer-authenticated requester connection plus the sender's live lease; receivers confirm it against the comment's GitHub author.
+- `peer_inbox` / `peer_ack` read and acknowledge doorbells.
+- `/metrics` exposes `beast_harness_peer_live`, `beast_harness_peer_doorbells_sent_total`, `..._acked_total`, `..._rejected_total`, `beast_harness_peer_doorbells_unacked` and `beast_harness_peer_doorbell_oldest_unacked_age_seconds` (ids and counts only, never URLs).
+
+Agent-side polling guidance lives in `ops/agent-guidance/` (`beast-peers.md` for `~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`, `~/.gemini/GEMINI.md` and `~/.kiro/steering/`, plus a Claude Code SessionStart hook).
 
 ## Terms of Service & Distribution Notes
 
