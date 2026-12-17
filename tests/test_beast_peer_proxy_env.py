@@ -9,6 +9,8 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -113,6 +115,10 @@ def test_blank_shell_url_with_no_config_url_leaves_proxy_default(
         _entry(ref=7),
         _entry(url="file:///etc/passwd"),
         _entry(url=["http://x"]),
+        _entry(ref="op://vault/item/cred\u0000ential"),
+        _entry(url="http://h\u0000ost/mcp"),
+        _entry(url="http://host/mc p"),
+        _entry(ref="op://vault/item/cred\nential"),
     ],
 )
 def test_malformed_first_config_falls_through_to_the_next(home: Path, content: object) -> None:
@@ -157,3 +163,65 @@ def test_proxy_env_never_carries_a_bearer_from_config(home: Path) -> None:
     assert env is not None
     assert "bearer-in-config" not in env.values()
     assert "sa-in-config" not in env.values()
+
+
+def test_invalid_utf8_config_falls_through(home: Path) -> None:
+    (home / ".gemini" / "config").mkdir(parents=True)
+    (home / ".gemini" / "config" / "mcp_config.json").write_bytes(b"\xff\xfe{")
+    _write(home, KIRO, _entry())
+    env = beast_peer._proxy_env()
+    assert env is not None and env["BEAST_HARNESS_TOKEN_REF"] == REF
+
+
+def test_symlinked_config_is_followed(home: Path, tmp_path: Path) -> None:
+    real = tmp_path / "dotfiles" / "claude.json"
+    real.parent.mkdir()
+    real.write_text(json.dumps(_entry()))
+    (home / ".claude.json").symlink_to(real)
+    env = beast_peer._proxy_env()
+    assert env is not None and env["BEAST_HARNESS_TOKEN_REF"] == REF
+
+
+def test_symlink_to_fifo_does_not_block(home: Path, tmp_path: Path) -> None:
+    fifo = tmp_path / "fifo"
+    os.mkfifo(fifo)
+    (home / ".claude.json").symlink_to(fifo)
+    _write(home, KIRO, _entry())
+    env = beast_peer._proxy_env()  # a blocking open would hang here
+    assert env is not None and env["BEAST_HARNESS_TOKEN_REF"] == REF
+
+
+def test_vault_and_item_names_may_contain_spaces(home: Path) -> None:
+    _write(home, CLAUDE, _entry(ref="op://My Vault/Beast Harness/credential"))
+    env = beast_peer._proxy_env()
+    assert env is not None
+    assert env["BEAST_HARNESS_TOKEN_REF"] == "op://My Vault/Beast Harness/credential"
+
+
+def test_blank_shell_url_takes_config_url(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _write(home, CLAUDE, _entry())
+    monkeypatch.setenv("BEAST_HARNESS_URL", "  ")
+    env = beast_peer._proxy_env()
+    assert env is not None and env["BEAST_HARNESS_URL"] == URL
+
+
+def test_shell_url_equal_after_strip_is_fine(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _write(home, CLAUDE, _entry())
+    monkeypatch.setenv("BEAST_HARNESS_URL", f"  {URL}  ")
+    env = beast_peer._proxy_env()
+    assert env is not None and env["BEAST_HARNESS_URL"] == URL
+
+
+def test_proxy_env_is_accepted_by_popen(home: Path) -> None:
+    """Whatever _proxy_env returns must be a valid Popen env (no NUL, all str)."""
+    _write(home, CLAUDE, _entry())
+    env = beast_peer._proxy_env()
+    assert env is not None
+    out = subprocess.run(
+        [sys.executable, "-c", "import os; print(os.environ['BEAST_HARNESS_TOKEN_REF'])"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert out.stdout.strip() == REF

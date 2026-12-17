@@ -120,9 +120,12 @@ class HookBudgetExceeded(BaseException):
     """Raised by SIGALRM. Not an Exception, so no handler inside the hook can swallow it."""
 
 
-def _read_regular(path: Path | str, limit: int = 1024 * 1024) -> str:
-    """Read a small regular file without following a symlink or blocking on a FIFO."""
-    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+def _read_regular(
+    path: Path | str, limit: int = 1024 * 1024, *, follow_symlinks: bool = False
+) -> str:
+    """Read a small regular file without blocking on a FIFO (and, by default, no symlink)."""
+    flags = os.O_RDONLY | os.O_NONBLOCK | (0 if follow_symlinks else os.O_NOFOLLOW)
+    fd = os.open(path, flags)
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise OSError(f"{path} is not a regular file")
@@ -153,13 +156,17 @@ MCP_CONFIG_PATHS = (
 )
 # ~/.claude.json carries per-project history and grows; bound the read, never block on it.
 MCP_CONFIG_READ_LIMIT = 16 * 1024 * 1024
-_OP_REF_RE = re.compile(r"op://[^/\s]+/[^/\s]+/\S+")
+# Vault and item names may contain spaces; nothing may contain a control character (a NUL
+# would make Popen raise ValueError, which is not the OSError the caller handles).
+_OP_REF_RE = re.compile(r"op://[^/\x00-\x1f\x7f]+/[^/\x00-\x1f\x7f]+/[^\x00-\x1f\x7f]+")
+_URL_BAD_CHAR_RE = re.compile(r"[\x00-\x20\x7f]")
 
 
 def _config_harness_ref(path: Path) -> tuple[str, str] | None:
     """(ref, url) from one MCP config's beast-harness entry, or None. Never raises."""
     try:
-        data = json.loads(_read_regular(path, MCP_CONFIG_READ_LIMIT))
+        # Dotfile managers symlink these user-owned configs; a FIFO is still refused.
+        data = json.loads(_read_regular(path, MCP_CONFIG_READ_LIMIT, follow_symlinks=True))
     except (OSError, ValueError, RecursionError):
         return None
     servers = data.get("mcpServers") if isinstance(data, dict) else None
@@ -173,7 +180,7 @@ def _config_harness_ref(path: Path) -> tuple[str, str] | None:
     ref, url = ref.strip(), url.strip()
     if not _OP_REF_RE.fullmatch(ref):
         return None
-    if url and not url.startswith(("http://", "https://")):
+    if url and (not url.startswith(("http://", "https://")) or _URL_BAD_CHAR_RE.search(url)):
         return None
     return ref, url
 
