@@ -1066,7 +1066,17 @@ def test_a_failed_registration_still_counts_as_a_peer_of_its_directory(
 def test_a_registered_state_that_lost_its_lease_is_not_re_registered(
     env: dict[str, str], tmp_path: Path
 ) -> None:
-    _seed_state(env, "shared", "codex", tmp_path)
-    _patch_state(env, "shared", lease_id="")
-    with pytest.raises(beast_peer.PeerCliError, match="lease is missing"):
-        beast_peer.load_state("shared")
+    # Damaged registrations: a family without a lease, a lease without a family.
+    for damage in ({"lease_id": ""}, {"family": None}, {"family": "nope"}, {"label": None}):
+        _seed_state(env, "shared", "codex", tmp_path)
+        _patch_state(env, "shared", **damage)
+        with pytest.raises(beast_peer.PeerCliError, match="partly registered"):
+            beast_peer.load_state("shared")  # explicit --as and the hook
+        with pytest.raises(beast_peer.PeerCliError, match="pass --as"):
+            beast_peer.find_states_for_cwd(str(tmp_path))  # implicit lookup
+
+
+def test_a_deleted_state_file_keeps_the_lease_on_the_next_write() -> None:
+    latest: dict[str, object] = {}
+    beast_peer._merge_lease(latest, {"lease_id": "L1", "lease_generation": 1}, "L1")
+    assert latest["lease_id"] == "L1"  # never "registered but lease missing"

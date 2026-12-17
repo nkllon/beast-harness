@@ -353,6 +353,29 @@ def _locked(peer_id: str, timeout: float = LOCK_TIMEOUT_SECONDS) -> Iterator[Non
         os.close(fd)
 
 
+def _state_problem(st: Any, peer_id: str) -> str | None:
+    """Why this parsed state cannot be trusted for ``peer_id``, or None if it can.
+
+    A state is either a failed attempt (no family, lease or label: the server never
+    granted this id to anyone here) or a registration (family, lease and label all
+    present). Anything in between is damaged: using it could re-register over a live
+    lease or act on another family's lease, so every reader refuses it.
+    """
+    if not isinstance(st, dict) or st.get("peer_id") != peer_id:
+        return "not this peer's state"
+    held = [k for k in ("family", "lease_id", "label") if st.get(k)]
+    if not held:
+        return None
+    if (
+        len(held) == 3
+        and st["family"] in FAMILIES
+        and isinstance(st["lease_id"], str)
+        and isinstance(st["label"], str)
+    ):
+        return None
+    return "partly registered: family, lease and label must all be present"
+
+
 def load_state(peer_id: str) -> dict[str, Any]:
     d = _state_dir()
     if d.is_dir() or d.is_symlink():
@@ -366,11 +389,10 @@ def load_state(peer_id: str) -> dict[str, Any]:
         st, why = None, type(exc).__name__
     else:
         why = "not this peer's state"
-    if isinstance(st, dict) and st.get("peer_id") == peer_id:
-        if not st.get("family") or st.get("lease_id"):
+    if st is not None:
+        why = _state_problem(st, peer_id) or ""
+        if not why:
             return st
-        why = "registered but its lease is missing"  # damaged: re-registering would cut
-        # off whichever session still holds the live lease
     # Unreadable, corrupt or someone else's file: never mistake that for "not registered"
     # and re-register over a lease another session may hold. Callers report it.
     raise PeerCliError(f"peer state {path} is unusable ({why}); delete it to start over")
@@ -391,9 +413,15 @@ def _merge_lease(latest: dict[str, Any], mine: dict[str, Any], loaded_lease: Any
     the generation after pruning a long-idle peer. If another process replaced it, ours
     wins only with a strictly newer generation.
     """
-    if not mine.get("lease_id") or mine["lease_id"] in (latest.get("lease_id"), loaded_lease):
+    if not mine.get("lease_id") or mine["lease_id"] == latest.get("lease_id"):
+        return
+    if not latest.get("lease_id"):  # e.g. the file was deleted meanwhile: keep ours
+        latest["lease_id"] = mine["lease_id"]
+        latest["lease_generation"] = mine.get("lease_generation")
+        return
+    if mine["lease_id"] == loaded_lease:
         return  # nothing new from us: never push an old lease over someone else's
-    if latest.get("lease_id") in (None, "", loaded_lease) or _gen(mine) > _gen(latest):
+    if latest.get("lease_id") == loaded_lease or _gen(mine) > _gen(latest):
         latest["lease_id"] = mine["lease_id"]
         latest["lease_generation"] = mine.get("lease_generation")
 
@@ -425,8 +453,8 @@ def find_states_for_cwd(cwd: str) -> list[dict[str, Any]]:
         except (OSError, ValueError, RecursionError):
             st = None
         if (
-            not isinstance(st, dict)
-            or st.get("peer_id") != path.stem
+            st is None
+            or _state_problem(st, path.stem)
             or not isinstance(st.get("cwd"), str)
             or not st["cwd"]
         ):
