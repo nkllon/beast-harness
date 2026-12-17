@@ -144,6 +144,43 @@ def _one_line(text: str, limit: int = 120) -> str:
     return re.sub(r"[^\x20-\x7e]+", " ", str(text)).strip()[:limit]
 
 
+def _proxy_env() -> dict[str, str] | None:
+    """Propagate non-secret op:// BEAST_HARNESS_TOKEN_REF from MCP config when unset in shell."""
+    if os.environ.get("BEAST_HARNESS_TOKEN_REF", "").strip() or os.environ.get(
+        "BEAST_HARNESS_TOKEN", ""
+    ).strip():
+        return None
+    for raw_path in (
+        "~/.gemini/config/mcp_config.json",
+        "~/.claude.json",
+        "~/.kiro/settings/mcp.json",
+    ):
+        cfg_path = _expand(raw_path)
+        if cfg_path is None or not cfg_path.is_file():
+            continue
+        try:
+            data = json.loads(cfg_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        srv = (data.get("mcpServers") or {}).get("beast-harness") if isinstance(data, dict) else None
+        srv_env = srv.get("env") if isinstance(srv, dict) else None
+        if not isinstance(srv_env, dict):
+            continue
+        ref = srv_env.get("BEAST_HARNESS_TOKEN_REF")
+        if isinstance(ref, str) and ref.strip().startswith("op://"):
+            merged = dict(os.environ)
+            merged["BEAST_HARNESS_TOKEN_REF"] = ref.strip()
+            url = srv_env.get("BEAST_HARNESS_URL")
+            if (
+                not merged.get("BEAST_HARNESS_URL")
+                and isinstance(url, str)
+                and url.strip().startswith(("http://", "https://"))
+            ):
+                merged["BEAST_HARNESS_URL"] = url.strip()
+            return merged
+    return None
+
+
 # --------------------------------------------------------------------------- MCP
 class StdioMcp:
     """Minimal newline-delimited JSON-RPC MCP client with a hard overall deadline."""
@@ -158,6 +195,7 @@ class StdioMcp:
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
+                env=_proxy_env(),
                 bufsize=0,
             )
         except OSError as exc:
