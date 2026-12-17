@@ -201,6 +201,40 @@ def test_hook_survives_fifo_state_and_env_files(env: dict[str, str], tmp_path: P
     assert "offline" in out
 
 
+def test_hook_budget_cannot_be_swallowed_and_holds_against_a_held_lock(
+    env: dict[str, str], tmp_path: Path
+) -> None:
+    import fcntl
+
+    # SIGALRM's exception is not an Exception: no `except Exception` inside the hook eats it.
+    assert not issubclass(beast_peer.HookBudgetExceeded, Exception)
+    work = tmp_path / "w"
+    work.mkdir()
+    peers = Path(env["BEAST_PEER_STATE_DIR"])
+    peers.mkdir(mode=0o700)
+    lock = os.open(peers / f".{_peer_id('codex', work)}.lock", os.O_RDWR | os.O_CREAT, 0o600)
+    fcntl.flock(lock, fcntl.LOCK_EX)  # another process holds this peer's state lock
+    try:
+        env["BEAST_PEER_HOOK_BUDGET_SECONDS"] = "1"
+        env["BEAST_PEER_MCP_CMD"] = "/nonexistent/proxy"
+        started = time.monotonic()
+        proc = _run(env, ["hook", "--family", "codex", "--event", "session-start"], cwd=work)
+        assert time.monotonic() - started < 8 and proc.stderr == ""
+    finally:
+        os.close(lock)
+    # Optimised Python (no docstrings) must not break the hook either.
+    proc = subprocess.run(
+        [sys.executable, "-OO", str(CLI), "hook", "--family", "codex", "--event", "prompt"],
+        capture_output=True,
+        text=True,
+        cwd=work,
+        env=env,
+        timeout=60,
+        stdin=subprocess.DEVNULL,
+    )
+    assert proc.returncode == 0 and proc.stderr == ""
+
+
 def test_lease_cache_recovers_after_server_resets_generation() -> None:
     latest = {"lease_id": "old", "lease_generation": 5}
     mine = {"lease_id": "new", "lease_generation": 1}  # server pruned and re-created the peer
@@ -469,6 +503,26 @@ def test_installer_refuses_damaged_markers_and_unmanaged_kiro_agent(tmp_path: Pa
     assert json.loads((home / ".claude" / "settings.json").read_text()) == {
         "hooks": {"SessionStart": None}
     }
+
+
+def test_installer_never_replaces_a_file_that_changed_after_planning(tmp_path: Path) -> None:
+    spec = importlib.util.spec_from_file_location("install_agent_hooks", INSTALLER)
+    assert spec and spec.loader
+    inst = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(inst)
+    target = tmp_path / "settings.json"
+    target.write_text("user edit\n")
+    with pytest.raises(inst.InstallError, match="changed while installing"):
+        inst._atomic_write(target, "planned\n", "new\n", None)
+    assert target.read_text() == "user edit\n"
+    created = tmp_path / "new.json"
+    created.write_text("appeared\n")  # planned as absent, created meanwhile
+    with pytest.raises(inst.InstallError, match="changed while installing"):
+        inst._atomic_write(created, "", "new\n", None)
+    assert created.read_text() == "appeared\n"
+    fresh = tmp_path / "fresh.json"
+    inst._atomic_write(fresh, "", "new\n", None)
+    assert fresh.read_text() == "new\n" and not list(tmp_path.glob(".fresh.json.*"))
 
 
 def test_installer_writes_symlinked_guidance_once(tmp_path: Path) -> None:

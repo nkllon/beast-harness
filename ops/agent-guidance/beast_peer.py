@@ -73,6 +73,7 @@ CALL_TIMEOUT_SECONDS = _env_float("BEAST_PEER_TIMEOUT_SECONDS", 15.0, 600.0)
 # Hard wall-clock budget for one hook run. Installed hooks have a 30 s timeout and never set
 # this; the override exists only so tests can start a cold local server on a slow disk.
 HOOK_BUDGET_SECONDS = _env_float("BEAST_PEER_HOOK_BUDGET_SECONDS", 20.0, 600.0) or 20.0
+OUTPUT_BUDGET_SECONDS = 2.0
 FAIL_BACKOFF_SECONDS = 60.0  # after a failed poll, prompt hooks use the cache for this long
 MAX_BODY_BYTES = 60_000  # GitHub's comment limit is 65,536 characters
 STDIN_TIMEOUT_SECONDS = 1.0
@@ -101,12 +102,15 @@ EVENT_NAME_OVERRIDE = ""  # set by --event-name (Gemini CLI calls the per-prompt
 _HOOK_OUTPUT: list[str] = []  # hook output is written once, inside the time budget
 
 
+DESCRIPTION = "beast-peer: automatic Beast Network peer membership and one-call doorbells."
+
+
 class PeerCliError(RuntimeError):
     pass
 
 
-class HookBudgetExceeded(PeerCliError):
-    pass
+class HookBudgetExceeded(BaseException):
+    """Raised by SIGALRM. Not an Exception, so no handler inside the hook can swallow it."""
 
 
 def _read_regular(path: Path | str, limit: int = 1024 * 1024) -> str:
@@ -241,12 +245,16 @@ class StdioMcp:
         with contextlib.suppress(Exception):
             if self._proc.stdin:
                 self._proc.stdin.close()
+        grace = min(1.0, max(0.05, self._deadline - time.monotonic()))  # none once late
         try:
-            self._proc.wait(timeout=1)
-        except BaseException:
-            self._proc.kill()
-            with contextlib.suppress(BaseException):
-                self._proc.wait(timeout=1)
+            self._proc.wait(timeout=grace)
+        except subprocess.TimeoutExpired:
+            pass
+        finally:  # also when the hook budget fires here: kill, then let it propagate
+            if self._proc.returncode is None:
+                self._proc.kill()
+                with contextlib.suppress(Exception):
+                    self._proc.wait(timeout=1)
 
 
 @contextlib.contextmanager
@@ -547,6 +555,11 @@ def _hook(args: argparse.Namespace) -> None:
                 _merge_lease(latest, state, loaded_lease)  # keep a lease we did obtain
                 latest["last_fail"] = time.time()
                 save_state(peer_id, latest)  # later prompts back off instead of stalling
+            # Offline: still show doorbells the agent already had (they stay until acked).
+            cached = [b for b in state.get("unread") or [] if _valid_bell(b)]
+            cached = [b for b in cached if b["doorbell_id"] not in acked]
+            if cached:
+                _emit(args.format, args.event, render_doorbells(peer_id, cached))
             return
         try:
             with _locked(peer_id):
@@ -580,14 +593,25 @@ def _budget_exhausted(_signum: int, _frame: Any) -> None:
     raise HookBudgetExceeded("beast-peer hook time budget exhausted")
 
 
+def _run_bounded(seconds: float, fn: Any, *args: Any) -> None:
+    signal.setitimer(signal.ITIMER_REAL, seconds)
+    try:
+        fn(*args)
+    except (HookBudgetExceeded, Exception):  # never fail or block the agent's session
+        pass
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+
+
 def cmd_hook(args: argparse.Namespace) -> int:
     # Hard backstop: whatever blocks (a pipe, a lock, a slow disk), the hook ends in time.
+    # The work and the output each get their own one-shot alarm, so output produced
+    # before the budget ran out is still delivered, and a blocked stdout cannot stall.
     previous = signal.signal(signal.SIGALRM, _budget_exhausted)
-    signal.setitimer(signal.ITIMER_REAL, HOOK_BUDGET_SECONDS)
     try:
-        _hook(args)
-        _flush_hook_output()
-    except Exception:  # never fail or block the agent's session
+        _run_bounded(HOOK_BUDGET_SECONDS, _hook, args)
+        _run_bounded(OUTPUT_BUDGET_SECONDS, _flush_hook_output)
+    except HookBudgetExceeded:  # an alarm landing between statements
         pass
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
@@ -779,7 +803,7 @@ def cmd_ack(args: argparse.Namespace) -> int:
     # The server ack already happened; updating the local cache is best-effort.
     with contextlib.suppress(PeerCliError, OSError), _locked(state["peer_id"]):
         latest = load_state(state["peer_id"]) or dict(state)
-        done = set(reply["acked"]) | set(reply.get("not_found_or_already_acked") or [])
+        done = set(reply.get("acked") or []) | set(reply.get("not_found_or_already_acked") or [])
         latest["acked_ids"] = (list(latest.get("acked_ids") or []) + sorted(done))[-500:]
         latest["unread"] = [
             b for b in latest.get("unread") or [] if b.get("doorbell_id") not in done
@@ -789,8 +813,8 @@ def cmd_ack(args: argparse.Namespace) -> int:
         json.dumps(
             {
                 "peer_id": state["peer_id"],
-                "acked": reply["acked"],
-                "unacked_doorbells": reply["unacked_doorbells"],
+                "acked": reply.get("acked") or [],
+                "unacked_doorbells": reply.get("unacked_doorbells"),
             }
         )
     )
@@ -827,7 +851,7 @@ def cmd_peers(_args: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="beast-peer", description=__doc__.splitlines()[0])
+    parser = argparse.ArgumentParser(prog="beast-peer", description=DESCRIPTION)
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     hook = sub.add_parser("hook", help="run from an agent hook (session start / each prompt)")

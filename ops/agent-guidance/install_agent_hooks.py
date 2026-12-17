@@ -48,6 +48,9 @@ BIN_MARKER = '"""beast-peer: automatic Beast Network peer membership and one-cal
 STAMP = f"{time.strftime('%Y%m%d%H%M%S')}-{os.getpid()}"
 
 
+DESCRIPTION = "Install beast-peer hooks and guidance for every interactive agent family."
+
+
 class InstallError(RuntimeError):
     pass
 
@@ -173,14 +176,15 @@ def _kiro_change() -> tuple[Path, str, str]:
 
 def plan(*, kiro: bool) -> list[tuple[Path, str, str]]:
     changes: list[tuple[Path, str, str]] = []
-    src = (HERE / "beast_peer.py").read_text(encoding="utf-8")
-    assert BIN_MARKER in src
+    src = _read(HERE / "beast_peer.py")
+    if BIN_MARKER not in src:
+        raise InstallError("run this from a beast-harness checkout (beast_peer.py not found)")
     current_bin = ""
     if BIN.exists() or BIN.is_symlink():
         try:
             current_bin = BIN.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError):
-            current_bin = ""
+        except (OSError, UnicodeDecodeError) as exc:
+            raise InstallError(f"cannot read {BIN} ({type(exc).__name__})") from exc
         if BIN_MARKER not in current_bin:
             raise InstallError(
                 f"{BIN} exists and is not a beast-peer installed by this script; not touching it"
@@ -215,7 +219,9 @@ def plan(*, kiro: bool) -> list[tuple[Path, str, str]]:
         changes.append((path, *_json_change(path, events, timeout)))
     if kiro:
         changes.append(_kiro_change())
-    block = (HERE / "beast-peers.md").read_text(encoding="utf-8")
+    block = _read(HERE / "beast-peers.md")
+    if not block.strip():
+        raise InstallError("beast-peers.md not found next to this script")
     for md in (
         HOME / ".claude" / "CLAUDE.md",
         HOME / ".codex" / "AGENTS.md",
@@ -238,22 +244,39 @@ def plan(*, kiro: bool) -> list[tuple[Path, str, str]]:
 
 
 def _atomic_write(path: Path, before: str, text: str, mode: int | None) -> None:
+    """Stage the new file, then check the target is still exactly as planned and swap.
+
+    The last check and the swap are adjacent (no backup or temp-file work in between); a
+    write racing that gap of microseconds is the remaining, documented limitation.
+    An absent target is created exclusively, so a file created meanwhile is never lost.
+    """
     path = path.resolve() if path.is_symlink() else path  # keep symlinked dotfiles linked
     path.parent.mkdir(parents=True, exist_ok=True)
-    if _read(path) != before:  # re-check right before replacing: never clobber a fresh edit
-        raise InstallError(f"{path} changed while installing; nothing more written, re-run")
-    if path.exists():
-        # Settings files can hold secrets: the backup is created exclusively and private.
-        backup = path.with_name(f"{path.name}.bak-beast-peer-{STAMP}")
-        bfd = os.open(backup, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-        with os.fdopen(bfd, "wb") as fh:
-            fh.write(path.read_bytes())
-        mode = mode if mode is not None else path.stat().st_mode & 0o777
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(text)
-        os.chmod(tmp, mode if mode is not None else 0o644)
+        if not path.exists():
+            if before:
+                raise InstallError(f"{path} disappeared while installing; re-run")
+            os.chmod(tmp, mode if mode is not None else 0o644)
+            try:
+                os.link(tmp, path)  # exclusive create
+            except FileExistsError as exc:
+                raise InstallError(f"{path} appeared while installing; re-run") from exc
+            os.unlink(tmp)
+            return
+        current = path.read_bytes()
+        if current.decode("utf-8", errors="replace") != before:
+            raise InstallError(f"{path} changed while installing; it was left as is, re-run")
+        os.chmod(tmp, mode if mode is not None else path.stat().st_mode & 0o777)
+        # Settings files can hold secrets: the backup is created exclusively and private.
+        backup = path.with_name(f"{path.name}.bak-beast-peer-{STAMP}")
+        bfd = os.open(backup, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(bfd, "wb") as fh:
+            fh.write(current)
+        if path.read_bytes() != current:  # last look, immediately before the swap
+            raise InstallError(f"{path} changed while installing; it was left as is, re-run")
         os.replace(tmp, path)
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
@@ -271,13 +294,13 @@ def _kiro_default_agent() -> tuple[bool, str]:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser = argparse.ArgumentParser(description=DESCRIPTION)
     parser.add_argument("--apply", action="store_true", help="make the changes (default: dry run)")
     parser.add_argument("--kiro", action="store_true", help="also install the Kiro CLI agent hooks")
     args = parser.parse_args()
     try:
         changes = plan(kiro=args.kiro)  # validates everything before any write
-    except InstallError as exc:
+    except (InstallError, OSError) as exc:
         print(f"install_agent_hooks: {exc}")
         return 2
     for path, before, after in changes:
@@ -295,8 +318,8 @@ def main() -> int:
                 raise InstallError(f"{path} changed while planning; nothing written, re-run")
         for path, before, after in pending:
             _atomic_write(path, before, after, 0o755 if path == BIN else None)
-    except InstallError as exc:
-        print(f"install_agent_hooks: {exc}")
+    except (InstallError, OSError) as exc:
+        print(f"install_agent_hooks: {exc} (files written before this point have backups)")
         return 2
     if args.kiro:
         try:
