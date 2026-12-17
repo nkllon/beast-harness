@@ -314,9 +314,7 @@ def _check_state_dir(d: Path) -> None:
     """Refuse a state dir someone else could write: its files steer identity and context."""
     st = os.stat(d, follow_symlinks=False)
     if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o022:
-        raise PeerCliError(
-            f"{d} must be a directory owned by you and not group/world-writable (chmod 700)"
-        )
+        raise PeerCliError(f"state dir must be yours and not group/world-writable (chmod 700 {d})")
 
 
 def _ensure_state_dir() -> Path:
@@ -356,6 +354,9 @@ def _locked(peer_id: str, timeout: float = LOCK_TIMEOUT_SECONDS) -> Iterator[Non
 
 
 def load_state(peer_id: str) -> dict[str, Any]:
+    d = _state_dir()
+    if d.is_dir() or d.is_symlink():
+        _check_state_dir(d)  # every trusted read, not only writes
     try:
         st = json.loads(_read_regular(_state_path(peer_id)))
         return st if isinstance(st, dict) and st.get("peer_id") == peer_id else {}
@@ -585,8 +586,13 @@ def _hook(args: argparse.Namespace) -> None:
     peer_id = default_peer_id(args.family, cwd)
     override = bool(os.environ.get("BEAST_PEER_ID", "").strip())  # set by the user only
 
-    with _locked(peer_id):
-        state = load_state(peer_id)
+    try:
+        with _locked(peer_id):
+            state = load_state(peer_id)
+    except PeerCliError as exc:  # e.g. an unsafe state dir: say so once, never fail silently
+        if args.event == "session-start":
+            _emit(args.format, args.event, f"Beast Network peer offline ({_one_line(exc)}).")
+        return
     if state.get("cwd") and state["cwd"] != real and not override:
         # Hash collision with another directory: fall back to a longer, distinct id.
         digest = hashlib.sha256(real.encode("utf-8")).hexdigest()[:16]
@@ -640,6 +646,8 @@ def _hook(args: argparse.Namespace) -> None:
         try:
             with _locked(peer_id):
                 latest = load_state(peer_id)  # merge: an ack may have landed meanwhile
+                if latest.get("family") not in (None, args.family):
+                    raise PeerCliError("peer id taken by another family meanwhile")
                 acked |= set(_valid_ids(latest.get("acked_ids")))
                 latest.update(
                     {k: state[k] for k in ("peer_id", "family", "cwd", "label") if k in state}
@@ -669,6 +677,8 @@ def _note_failure(peer_id: str, state: dict[str, Any], loaded_lease: Any) -> Non
     """Record a failed poll (keeping any lease obtained) so prompt hooks back off."""
     with contextlib.suppress(Exception), _locked(peer_id, timeout=0.5):
         latest = load_state(peer_id)
+        if latest.get("family") not in (None, state.get("family")):
+            return  # another family took this id meanwhile: never overwrite its cache
         latest.update({k: state[k] for k in ("peer_id", "family", "cwd", "label") if k in state})
         _merge_lease(latest, state, loaded_lease)
         latest["last_fail"] = time.time()

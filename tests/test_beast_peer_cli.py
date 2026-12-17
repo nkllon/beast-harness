@@ -967,3 +967,28 @@ def test_installer_repairs_a_world_writable_helper_and_empty_kiro_reply(
         inst.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0, "\n", "")
     )
     assert inst._kiro_default_agent()[0] is False  # empty success: indeterminate
+
+
+def test_a_failed_hook_never_overwrites_another_familys_cache(
+    env: dict[str, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("BEAST_PEER_STATE_DIR", env["BEAST_PEER_STATE_DIR"])
+    _seed_state(env, "shared", "codex", tmp_path)  # Codex won the race and cached its lease
+    state = _patch_state(env, "shared", unread=[_bell(9)])
+    before = state.read_text()
+    kiro = {"peer_id": "shared", "family": "kiro", "cwd": str(tmp_path), "label": "k"}
+    beast_peer._note_failure("shared", kiro, None)  # Kiro read empty state, then failed
+    assert state.read_text() == before
+
+
+def test_explicit_sender_is_refused_from_a_writable_state_dir(
+    env: dict[str, str], tmp_path: Path
+) -> None:
+    _seed_state(env, "shared", "codex", tmp_path)
+    Path(env["BEAST_PEER_STATE_DIR"]).chmod(0o777)
+    for argv in (["inbox", "--as", "shared"], ["ack", "--as", "shared", "db-0123456789abcdef"]):
+        proc = _run(env, argv, cwd=tmp_path, ok=False)
+        assert proc.returncode == 2 and "not group/world-writable" in proc.stderr
+    env["BEAST_PEER_MCP_CMD"] = "/nonexistent/proxy"
+    out = _hook(env, "codex", "session-start", tmp_path, fmt="plain")
+    assert "not group/world-writable" in out  # the hook says so instead of failing silently
