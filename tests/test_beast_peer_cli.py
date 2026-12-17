@@ -344,11 +344,48 @@ def test_corrupt_state_does_not_silence_the_hook(env: dict[str, str], tmp_path: 
         assert "offline" in _hook(env, "codex", "session-start", tmp_path)
 
 
-def test_an_older_poll_never_overwrites_a_newer_cached_one() -> None:
+def test_overlapping_polls_never_hide_a_doorbell() -> None:
+    now = time.time()
+    # Newer reply cached first, then an older (empty) reply lands: nothing is lost.
     latest: dict[str, object] = {}
-    beast_peer._store_poll(latest, [_bell(2)], started=200.0)  # B started later, finished first
-    beast_peer._store_poll(latest, [], started=100.0)  # A's older, empty result lands after
-    assert latest["unread"] == [_bell(2)] and latest["last_poll_started"] == 200.0
+    beast_peer._store_poll(latest, [_bell(2)], read_at=now)
+    beast_peer._store_poll(latest, [], read_at=now - 5)
+    assert latest["unread"] == [_bell(2)]
+    # Reversed: a slow poll that read later sees a new doorbell; it replaces the cache.
+    latest = {}
+    beast_peer._store_poll(latest, [], read_at=now - 5)
+    beast_peer._store_poll(latest, [_bell(3)], read_at=now)
+    assert latest["unread"] == [_bell(3)]
+    # And an older reply carrying a doorbell the newer one lacks is merged, not dropped.
+    beast_peer._store_poll(latest, [_bell(4)], read_at=now - 9)
+    assert [b["doorbell_id"] for b in latest["unread"]] == [
+        _bell(3)["doorbell_id"],
+        _bell(4)["doorbell_id"],
+    ]
+    # A corrupt or future stamp never freezes the cache.
+    for bad in (float("inf"), now + 3600, "x"):
+        latest = {"last_poll_read_at": bad, "unread": []}
+        beast_peer._store_poll(latest, [_bell(5)], read_at=now)
+        assert latest["unread"] == [_bell(5)]
+
+
+def test_inherited_peer_id_of_another_family_is_never_used(
+    env: dict[str, str], tmp_path: Path
+) -> None:
+    claude_dir, codex_dir = tmp_path / "claude-repo", tmp_path / "other-repo"
+    claude_dir.mkdir()
+    codex_dir.mkdir()
+    claude_id = _peer_id("claude-code", claude_dir)
+    _seed_state(env, claude_id, "claude-code", claude_dir)
+    claude_state = _patch_state(env, claude_id, unread=[_bell(7)])
+    before = claude_state.read_text()
+    env["BEAST_PEER_ID"] = claude_id  # exported by Claude, inherited by a Codex it started
+    env["BEAST_PEER_MCP_CMD"] = "/nonexistent/proxy"
+    out = _hook(env, "codex", "session-start", codex_dir)
+    assert _bell(7)["doorbell_id"] not in out and claude_id not in out
+    assert claude_state.read_text() == before  # Claude's lease and inbox untouched
+    proc = _run(env, ["ack", _bell(7)["doorbell_id"]], cwd=codex_dir, ok=False)
+    assert proc.returncode == 2 and "belongs to" in proc.stderr
 
 
 def test_installed_helper_is_lf_even_from_a_crlf_checkout(tmp_path: Path) -> None:
@@ -707,6 +744,18 @@ def test_installer_never_replaces_a_file_that_changed_after_planning(tmp_path: P
     os.mkfifo(tmp_path / "fifo")
     with pytest.raises(inst.InstallError, match="not a regular file"):
         inst._read(tmp_path / "fifo")
+
+
+def test_installer_keeps_hand_written_beast_peer_hooks_for_other_events(tmp_path: Path) -> None:
+    spec = importlib.util.spec_from_file_location("install_scope", INSTALLER)
+    assert spec and spec.loader
+    inst = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(inst)
+    custom = {"type": "command", "command": inst._cmd("codex-start")}
+    cfg = {"hooks": {"SessionStart": [{"matcher": "resume", "hooks": [custom]}]}}
+    out = inst._merge_hooks(cfg, {"SessionStart": inst._cmd("claude-start")}, 30)
+    assert out["hooks"]["SessionStart"][0] == {"matcher": "resume", "hooks": [custom]}
+    assert len(out["hooks"]["SessionStart"]) == 2
 
 
 def test_installer_repairs_exec_bit_and_keeps_kiro_crlf(tmp_path: Path) -> None:

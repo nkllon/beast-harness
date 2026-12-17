@@ -31,6 +31,7 @@ import contextlib
 import fcntl
 import hashlib
 import json
+import math
 import os
 import re
 import select
@@ -284,6 +285,17 @@ def default_peer_id(family: str, cwd: str) -> str:
         if not PEER_ID_RE.fullmatch(override):
             raise PeerCliError("BEAST_PEER_ID must match [a-z0-9][a-z0-9._-]{1,62}")
         return override
+    return _computed_peer_id(family, cwd)
+
+
+def _same_family(state: dict[str, Any], peer_id: str, family: str) -> bool:
+    """May a hook of ``family`` act as ``peer_id``? Its cached family, or else its prefix."""
+    if state.get("family"):
+        return state["family"] == family
+    return peer_id.startswith(FAMILY_PREFIX[family] + "-")
+
+
+def _computed_peer_id(family: str, cwd: str) -> str:
     real = os.path.realpath(cwd)
     tag = hashlib.sha256(real.encode("utf-8")).hexdigest()[:8]
     base = _slug(os.path.basename(real.rstrip("/")))[:40].rstrip("-._")
@@ -411,15 +423,28 @@ def ensure_registered(mcp: StdioMcp, state: dict[str, Any]) -> None:
     state["lease_generation"] = reply.get("lease_generation")
 
 
-def _store_poll(latest: dict[str, Any], bells: list[dict[str, Any]], started: float) -> None:
-    """Cache a poll result unless a poll that started later has already been cached."""
+def _stamp(value: Any) -> float:
     try:
-        newer = float(latest.get("last_poll_started") or 0) > started
+        v = float(value or 0)
     except (TypeError, ValueError):
-        newer = False
-    if newer:
+        return 0.0
+    return v if math.isfinite(v) and v <= time.time() + 60 else 0.0  # no future stamps
+
+
+def _store_poll(latest: dict[str, Any], bells: list[dict[str, Any]], read_at: float) -> None:
+    """Cache a poll result without ever losing a doorbell to an out-of-order write.
+
+    ``read_at`` is when the inbox reply arrived. The newest reply replaces the cache
+    (doorbells acked meanwhile are gone from it). An older reply that lands later is
+    merged in rather than dropped, so neither order of two overlapping polls can hide a
+    doorbell; anything already acked is still filtered by acked_ids.
+    """
+    if _stamp(latest.get("last_poll_read_at")) > read_at:
+        known = {b["doorbell_id"] for b in _valid_bells(latest.get("unread"))}
+        extra = [b for b in bells if b["doorbell_id"] not in known]
+        latest["unread"] = _valid_bells(latest.get("unread")) + extra
         return
-    latest["last_poll_started"] = started
+    latest["last_poll_read_at"] = read_at
     latest["last_poll"] = time.time()
     latest["unread"] = bells
 
@@ -550,10 +575,18 @@ def _hook(args: argparse.Namespace) -> None:
     cwd = str(payload.get("cwd") or os.getcwd())
     real = os.path.realpath(cwd)
     peer_id = default_peer_id(args.family, cwd)
+    override = bool(os.environ.get("BEAST_PEER_ID", "").strip())
 
     with _locked(peer_id):
         state = load_state(peer_id)
-    if state.get("cwd") and state["cwd"] != real and not os.environ.get("BEAST_PEER_ID"):
+    if override and not _same_family(state, peer_id, args.family):
+        # Inherited from another agent's shell (Claude exports its id): never take over
+        # that agent's lease or inbox. Use this family's own id for this directory.
+        override = False
+        peer_id = _computed_peer_id(args.family, real)
+        with _locked(peer_id):
+            state = load_state(peer_id)
+    if state.get("cwd") and state["cwd"] != real and not override:
         # Hash collision with another directory: fall back to a longer, distinct id.
         digest = hashlib.sha256(real.encode("utf-8")).hexdigest()[:16]
         peer_id = f"{FAMILY_PREFIX[args.family]}-{digest}"
@@ -582,10 +615,10 @@ def _hook(args: argparse.Namespace) -> None:
     if args.event == "prompt" and (backing_off or (fresh and state.get("lease_id"))):
         bells = cached
     else:
-        poll_started = time.time()
         try:
             with _mcp(min(CALL_TIMEOUT_SECONDS, max(1.0, HOOK_BUDGET_SECONDS - 4))) as mcp:
                 bells = poll_inbox(mcp, state)
+                read_at = time.time()
                 _HOOK_CONTEXT["bells"] = [b for b in bells if b["doorbell_id"] not in acked]
         except Exception as exc:
             _note_failure(peer_id, state, loaded_lease)
@@ -608,7 +641,7 @@ def _hook(args: argparse.Namespace) -> None:
                 )
                 _merge_lease(latest, state, loaded_lease)
                 latest["last_fail"] = 0
-                _store_poll(latest, bells, poll_started)
+                _store_poll(latest, bells, read_at)
                 save_state(peer_id, latest)
         except (PeerCliError, OSError):
             pass  # still show this turn's doorbells; the next prompt polls again
@@ -696,6 +729,16 @@ def _resolve_sender(args: argparse.Namespace) -> dict[str, Any]:
         st = load_state(explicit)
         if not st:
             raise PeerCliError(f"no local state for peer {explicit!r} (has its hook run?)")
+        if not getattr(args, "as_peer", None):
+            # BEAST_PEER_ID is inherited by child processes, including other agents
+            # started from a Claude shell: only honour it inside the directory it names.
+            scwd = str(st.get("cwd") or "")
+            here = os.path.realpath(os.getcwd())
+            if not scwd or not (here == scwd or here.startswith(scwd.rstrip("/") + "/")):
+                raise PeerCliError(
+                    f"BEAST_PEER_ID={explicit} belongs to {scwd or 'another session'}, not "
+                    "this directory; pass --as <peer_id> to act as a peer explicitly"
+                )
         return st
     states = find_states_for_cwd(os.getcwd())
     if not states:
@@ -900,13 +943,14 @@ def cmd_ack(args: argparse.Namespace) -> int:
 def cmd_inbox(args: argparse.Namespace) -> int:
     state = _resolve_sender(args)
     loaded_lease = state.get("lease_id")
-    poll_started = time.time()
     with _mcp() as mcp:
         bells = poll_inbox(mcp, state)
-    with _locked(state["peer_id"]):
+    read_at = time.time()
+    # Caching is best-effort: listing the doorbells is the point of this command.
+    with contextlib.suppress(PeerCliError, OSError), _locked(state["peer_id"]):
         latest = load_state(state["peer_id"]) or dict(state)
         _merge_lease(latest, state, loaded_lease)
-        _store_poll(latest, bells, poll_started)
+        _store_poll(latest, bells, read_at)
         save_state(state["peer_id"], latest)
     pid = state["peer_id"]
     print(render_doorbells(pid, bells, None) if bells else f"{pid}: no doorbells")

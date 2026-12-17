@@ -78,15 +78,15 @@ def _cmd(key: str) -> str:
     return " ".join(shlex.quote(p) for p in _argv(key))
 
 
-def _is_ours(hook: Any) -> bool:
-    """True only for a hook whose command is exactly one this installer writes."""
+def _is_ours(hook: Any, command: str) -> bool:
+    """True only for a hook running exactly the command this installer writes for this
+    file and event; a hand-written beast-peer hook (other family, matcher) is kept."""
     if not isinstance(hook, dict) or not isinstance(hook.get("command"), str):
         return False
     try:
-        argv = shlex.split(hook["command"])
+        return shlex.split(hook["command"]) == shlex.split(command)
     except ValueError:
         return False
-    return any(argv == _argv(key) for key in HOOK_SPECS)
 
 
 def _merge_hooks(cfg: dict[str, Any], events: dict[str, str], timeout: int) -> dict[str, Any]:
@@ -102,7 +102,7 @@ def _merge_hooks(cfg: dict[str, Any], events: dict[str, str], timeout: int) -> d
             if not isinstance(entry, dict) or not isinstance(entry.get("hooks"), list):
                 kept.append(entry)
                 continue
-            others = [h for h in entry["hooks"] if not _is_ours(h)]
+            others = [h for h in entry["hooks"] if not _is_ours(h, command)]
             if others:
                 kept.append({**entry, "hooks": others})  # keep matcher and sibling hooks
             elif len(others) == len(entry["hooks"]):
