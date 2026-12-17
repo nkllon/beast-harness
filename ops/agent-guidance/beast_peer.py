@@ -359,9 +359,17 @@ def load_state(peer_id: str) -> dict[str, Any]:
         _check_state_dir(d)  # every trusted read, not only writes
     try:
         st = json.loads(_read_regular(_state_path(peer_id)))
-        return st if isinstance(st, dict) and st.get("peer_id") == peer_id else {}
-    except (OSError, ValueError):
+    except FileNotFoundError:
         return {}
+    except ValueError:
+        return {}  # corrupt JSON: start over rather than wedge every prompt
+    except OSError as exc:
+        # Unreadable (permissions, a FIFO, a symlink): never mistake that for "not
+        # registered" and re-register over a valid lease. Callers report it.
+        raise PeerCliError(
+            f"peer state for {peer_id} is unreadable ({type(exc).__name__})"
+        ) from None
+    return st if isinstance(st, dict) and st.get("peer_id") == peer_id else {}
 
 
 def _gen(state: dict[str, Any]) -> int:
@@ -741,6 +749,17 @@ def cmd_hook(args: argparse.Namespace) -> int:
     return 0
 
 
+def _registered(st: dict[str, Any]) -> dict[str, Any]:
+    """A sender must be a peer a hook has registered, not just a failed attempt."""
+    if st.get("family") not in FAMILIES or not isinstance(st.get("label"), str):
+        raise PeerCliError(
+            f"peer {st.get('peer_id')!r} has not registered yet (its hook could not reach "
+            "the server); nothing was posted. Run: beast-peer hook --family <family> "
+            "--event session-start --format plain"
+        )
+    return st
+
+
 def _resolve_sender(args: argparse.Namespace) -> dict[str, Any]:
     explicit = getattr(args, "as_peer", None) or os.environ.get("BEAST_PEER_ID", "").strip()
     if explicit:
@@ -749,7 +768,7 @@ def _resolve_sender(args: argparse.Namespace) -> dict[str, Any]:
         st = load_state(explicit)
         if not st:
             raise PeerCliError(f"no local state for peer {explicit!r} (has its hook run?)")
-        return st
+        return _registered(st)
     states = find_states_for_cwd(os.getcwd())
     if not states:
         raise PeerCliError(
@@ -761,7 +780,7 @@ def _resolve_sender(args: argparse.Namespace) -> dict[str, Any]:
         raise PeerCliError(
             f"several peers use this directory or a parent of it ({ids}); pass --as <peer_id>"
         )
-    return states[0]
+    return _registered(states[0])
 
 
 def _sender_lease_lost(peer_id: str, message: Any) -> bool:

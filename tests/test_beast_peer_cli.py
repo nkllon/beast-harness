@@ -1004,3 +1004,32 @@ def test_explicit_sender_is_refused_from_a_writable_state_dir(
     env["BEAST_PEER_MCP_CMD"] = "/nonexistent/proxy"
     out = _hook(env, "codex", "session-start", tmp_path, fmt="plain")
     assert "not group/world-writable" in out  # the hook says so instead of failing silently
+
+
+def test_a_failed_registration_is_never_used_as_a_sender(
+    env: dict[str, str], tmp_path: Path
+) -> None:
+    peers = Path(env["BEAST_PEER_STATE_DIR"])
+    peers.mkdir(mode=0o700, parents=True)
+    (peers / "shared.json").write_text(json.dumps({"peer_id": "shared", "last_fail": 1}))
+    env["PATH"] = f"{tmp_path / 'nogh'}{os.pathsep}{env['PATH']}"  # gh must never run
+    (tmp_path / "nogh").mkdir()
+    (tmp_path / "nogh" / "gh").write_text('#!/bin/sh\ntouch "$0.ran"\nexit 1\n')
+    (tmp_path / "nogh" / "gh").chmod(0o755)
+    argv = ["ring", "--as", "shared", "--to", "kiro-x", "--issue", "nkllon/x#1", "--body", "hi"]
+    proc = _run(env, argv, cwd=tmp_path, ok=False)
+    assert proc.returncode == 2 and "has not registered yet" in proc.stderr
+    assert not (tmp_path / "nogh" / "gh.ran").exists()
+
+
+def test_an_unreadable_state_file_is_reported_not_treated_as_new(
+    env: dict[str, str], tmp_path: Path
+) -> None:
+    _seed_state(env, "shared", "codex", tmp_path)
+    state = Path(env["BEAST_PEER_STATE_DIR"]) / "shared.json"
+    state.chmod(0o000)
+    try:
+        with pytest.raises(beast_peer.PeerCliError, match="unreadable"):
+            beast_peer.load_state("shared")
+    finally:
+        state.chmod(0o600)
