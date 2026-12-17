@@ -120,9 +120,12 @@ class HookBudgetExceeded(BaseException):
     """Raised by SIGALRM. Not an Exception, so no handler inside the hook can swallow it."""
 
 
-def _read_regular(path: Path | str, limit: int = 1024 * 1024) -> str:
-    """Read a small regular file without following a symlink or blocking on a FIFO."""
-    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+def _read_regular(
+    path: Path | str, limit: int = 1024 * 1024, *, follow_symlinks: bool = False
+) -> str:
+    """Read a small regular file without blocking on a FIFO (and, by default, no symlink)."""
+    flags = os.O_RDONLY | os.O_NONBLOCK | (0 if follow_symlinks else os.O_NOFOLLOW)
+    fd = os.open(path, flags)
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise OSError(f"{path} is not a regular file")
@@ -144,40 +147,77 @@ def _one_line(text: str, limit: int = 120) -> str:
     return re.sub(r"[^\x20-\x7e]+", " ", str(text)).strip()[:limit]
 
 
-def _proxy_env() -> dict[str, str] | None:
-    """Propagate non-secret op:// BEAST_HARNESS_TOKEN_REF from MCP config when unset in shell."""
-    if os.environ.get("BEAST_HARNESS_TOKEN_REF", "").strip() or os.environ.get(
-        "BEAST_HARNESS_TOKEN", ""
-    ).strip():
+# MCP configs that may name the beast-harness proxy's credential reference, most specific
+# first. Each is read as written by its owner; a ref is taken only with the URL beside it.
+MCP_CONFIG_PATHS = (
+    "~/.gemini/config/mcp_config.json",
+    "~/.claude.json",
+    "~/.kiro/settings/mcp.json",
+)
+# ~/.claude.json carries per-project history and grows; bound the read, never block on it.
+MCP_CONFIG_READ_LIMIT = 16 * 1024 * 1024
+# Vault and item names may contain spaces; nothing may contain a control character (a NUL
+# would make Popen raise ValueError, which is not the OSError the caller handles).
+_OP_REF_RE = re.compile(r"op://[^/\x00-\x1f\x7f]+/[^/\x00-\x1f\x7f]+/[^\x00-\x1f\x7f]+")
+_URL_BAD_CHAR_RE = re.compile(r"[\x00-\x20\x7f]")
+
+
+def _config_harness_ref(path: Path) -> tuple[str, str] | None:
+    """(ref, url) from one MCP config's beast-harness entry, or None. Never raises."""
+    try:
+        # Dotfile managers symlink these user-owned configs; a FIFO is still refused.
+        data = json.loads(_read_regular(path, MCP_CONFIG_READ_LIMIT, follow_symlinks=True))
+    except (OSError, ValueError, RecursionError):
         return None
-    for raw_path in (
-        "~/.gemini/config/mcp_config.json",
-        "~/.claude.json",
-        "~/.kiro/settings/mcp.json",
+    servers = data.get("mcpServers") if isinstance(data, dict) else None
+    server = servers.get("beast-harness") if isinstance(servers, dict) else None
+    srv_env = server.get("env") if isinstance(server, dict) else None
+    if not isinstance(srv_env, dict):
+        return None
+    ref, url = srv_env.get("BEAST_HARNESS_TOKEN_REF"), srv_env.get("BEAST_HARNESS_URL", "")
+    if not isinstance(ref, str) or not isinstance(url, str):
+        return None
+    ref, url = ref.strip(), url.strip()
+    try:  # Popen encodes env values; a lone surrogate would raise there, not here
+        os.fsencode(ref + url)
+    except UnicodeError:
+        return None
+    if not _OP_REF_RE.fullmatch(ref):
+        return None
+    if url and (not url.startswith(("http://", "https://")) or _URL_BAD_CHAR_RE.search(url)):
+        return None
+    return ref, url
+
+
+def _proxy_env() -> dict[str, str] | None:
+    """Environment for the proxy when the shell names no credential, else None (inherit).
+
+    Forwards the non-secret op:// BEAST_HARNESS_TOKEN_REF from an MCP config, together with
+    that same entry's BEAST_HARNESS_URL. A ref never travels to a destination its config did
+    not name: when the shell sets a different BEAST_HARNESS_URL, nothing is forwarded and
+    the proxy fails closed as before. The proxy still resolves the bearer itself.
+    """
+    if (
+        os.environ.get("BEAST_HARNESS_TOKEN_REF", "").strip()
+        or os.environ.get("BEAST_HARNESS_TOKEN", "").strip()
     ):
+        return None
+    shell_url = os.environ.get("BEAST_HARNESS_URL", "").strip()
+    for raw_path in MCP_CONFIG_PATHS:
         cfg_path = _expand(raw_path)
-        if cfg_path is None or not cfg_path.is_file():
+        found = _config_harness_ref(cfg_path) if cfg_path is not None else None
+        if found is None:
             continue
-        try:
-            data = json.loads(cfg_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            continue
-        srv = (data.get("mcpServers") or {}).get("beast-harness") if isinstance(data, dict) else None
-        srv_env = srv.get("env") if isinstance(srv, dict) else None
-        if not isinstance(srv_env, dict):
-            continue
-        ref = srv_env.get("BEAST_HARNESS_TOKEN_REF")
-        if isinstance(ref, str) and ref.strip().startswith("op://"):
-            merged = dict(os.environ)
-            merged["BEAST_HARNESS_TOKEN_REF"] = ref.strip()
-            url = srv_env.get("BEAST_HARNESS_URL")
-            if (
-                not merged.get("BEAST_HARNESS_URL")
-                and isinstance(url, str)
-                and url.strip().startswith(("http://", "https://"))
-            ):
-                merged["BEAST_HARNESS_URL"] = url.strip()
-            return merged
+        ref, url = found
+        if shell_url and shell_url != url:
+            return None  # the shell points elsewhere: do not pair this ref with it
+        merged = dict(os.environ)
+        merged["BEAST_HARNESS_TOKEN_REF"] = ref
+        if url:
+            merged["BEAST_HARNESS_URL"] = url
+        else:
+            merged.pop("BEAST_HARNESS_URL", None)  # a blank shell value means the default
+        return merged
     return None
 
 
