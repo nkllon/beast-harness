@@ -267,7 +267,8 @@ def _unchanged(path: Path, before: str | None) -> bool:
 
 
 def _needs_exec_bit(path: Path) -> bool:
-    return path == BIN and path.exists() and path.stat().st_mode & 0o755 != 0o755
+    """The helper runs on every prompt: repair a missing exec bit and any extra write bit."""
+    return path == BIN and path.exists() and path.stat().st_mode & 0o7777 != 0o755
 
 
 def _atomic_write(path: Path, before: str | None, text: str, mode: int | None) -> None:
@@ -320,10 +321,11 @@ def _kiro_default_agent() -> tuple[bool, str]:
     # kiro-cli 3.x reports an unset setting as exit 1 with exactly this message; any
     # other failure (permissions, a broken install) must not look like "unset".
     if proc.returncode == 1 and re.fullmatch(
-        r"(?i)error: no value associated with chat\.defaultAgent", proc.stderr.strip()
+        r"[Ee]rror: No value associated with chat\.defaultAgent", proc.stderr.strip()
     ):
         return True, ""
-    return proc.returncode == 0, proc.stdout.strip().strip('"')
+    value = proc.stdout.strip().strip('"')
+    return proc.returncode == 0 and bool(value), value  # empty success is indeterminate
 
 
 def main() -> int:

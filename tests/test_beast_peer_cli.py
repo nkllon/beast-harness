@@ -920,3 +920,50 @@ def test_kiro_lookup_failure_is_not_mistaken_for_unset(
     denied = "No value could be read: permission denied"
     monkeypatch.setattr(inst.subprocess, "run", fake(1, denied))
     assert inst._kiro_default_agent()[0] is False
+
+
+def test_a_peer_id_of_another_family_is_never_reused(env: dict[str, str], tmp_path: Path) -> None:
+    _seed_state(env, "shared", "codex", tmp_path)
+    state = _patch_state(env, "shared", unread=[_bell(8)])
+    before = state.read_text()
+    env["BEAST_PEER_ID"] = "shared"  # one id exported to both Codex and Kiro
+    env["BEAST_PEER_MCP_CMD"] = "/nonexistent/proxy"
+    out = _hook(env, "kiro", "session-start", tmp_path, fmt="plain")
+    assert "belongs to codex" in out and _bell(8)["doorbell_id"] not in out
+    assert state.read_text() == before  # Codex's lease and inbox untouched
+
+
+def test_state_without_its_own_peer_id_is_not_trusted(env: dict[str, str], tmp_path: Path) -> None:
+    peers = Path(env["BEAST_PEER_STATE_DIR"])
+    peers.mkdir(mode=0o700, parents=True)
+    for body in ({"lease_id": "x"}, {"peer_id": None}, {"peer_id": "other"}):
+        (peers / "codex-x-0123abcd.json").write_text(json.dumps(body))
+        proc = _run(env, ["inbox", "--as", "codex-x-0123abcd"], cwd=tmp_path, ok=False)
+        assert proc.returncode == 2 and "no local state" in proc.stderr
+
+
+def test_a_writable_state_dir_is_refused(env: dict[str, str], tmp_path: Path) -> None:
+    peers = Path(env["BEAST_PEER_STATE_DIR"])
+    peers.mkdir(parents=True)
+    peers.chmod(0o777)
+    proc = _run(env, ["inbox"], cwd=tmp_path, ok=False)
+    assert proc.returncode == 2 and "not group/world-writable" in proc.stderr
+
+
+def test_installer_repairs_a_world_writable_helper_and_empty_kiro_reply(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    spec = importlib.util.spec_from_file_location("install_mode", INSTALLER)
+    assert spec and spec.loader
+    inst = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(inst)
+    helper = tmp_path / "beast-peer"
+    helper.write_text("x")
+    monkeypatch.setattr(inst, "BIN", helper)
+    for mode, needs in ((0o755, False), (0o777, True), (0o775, True), (0o644, True)):
+        helper.chmod(mode)
+        assert inst._needs_exec_bit(helper) is needs
+    monkeypatch.setattr(
+        inst.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0, "\n", "")
+    )
+    assert inst._kiro_default_agent()[0] is False  # empty success: indeterminate

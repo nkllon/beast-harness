@@ -310,6 +310,15 @@ def _state_path(peer_id: str) -> Path:
     return _state_dir() / f"{peer_id}.json"
 
 
+def _check_state_dir(d: Path) -> None:
+    """Refuse a state dir someone else could write: its files steer identity and context."""
+    st = os.stat(d, follow_symlinks=False)
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o022:
+        raise PeerCliError(
+            f"{d} must be a directory owned by you and not group/world-writable (chmod 700)"
+        )
+
+
 def _ensure_state_dir() -> Path:
     """Create the private state dir; never chmod a directory we did not create."""
     d = _state_dir()
@@ -317,6 +326,7 @@ def _ensure_state_dir() -> Path:
         d.parent.mkdir(parents=True, exist_ok=True)
         with contextlib.suppress(FileExistsError):
             d.mkdir(mode=0o700)
+    _check_state_dir(d)
     return d
 
 
@@ -348,7 +358,7 @@ def _locked(peer_id: str, timeout: float = LOCK_TIMEOUT_SECONDS) -> Iterator[Non
 def load_state(peer_id: str) -> dict[str, Any]:
     try:
         st = json.loads(_read_regular(_state_path(peer_id)))
-        return st if isinstance(st, dict) and st.get("peer_id") in (None, peer_id) else {}
+        return st if isinstance(st, dict) and st.get("peer_id") == peer_id else {}
     except (OSError, ValueError):
         return {}
 
@@ -394,6 +404,8 @@ def find_states_for_cwd(cwd: str) -> list[dict[str, Any]]:
     real = os.path.realpath(cwd)
     matches: list[dict[str, Any]] = []
     d = _state_dir()
+    if d.is_dir():
+        _check_state_dir(d)
     for path in sorted(d.glob("*.json")) if d.is_dir() else []:
         try:
             st = json.loads(_read_regular(path))
@@ -581,6 +593,18 @@ def _hook(args: argparse.Namespace) -> None:
         peer_id = f"{FAMILY_PREFIX[args.family]}-{digest}"
         with _locked(peer_id):
             state = load_state(peer_id)
+    if state.get("family") not in (None, args.family):
+        # The server pins a peer id to one family; never reuse another family's lease or
+        # show its doorbells (e.g. one BEAST_PEER_ID exported to both Codex and Kiro).
+        if args.event == "session-start":
+            _emit(
+                args.format,
+                args.event,
+                f"Beast Network peer offline: peer id '{peer_id}' belongs to "
+                f"{_one_line(state['family'], 20)}, not {args.family}. "
+                "Give this session its own BEAST_PEER_ID (or unset it).",
+            )
+        return
     loaded_lease = state.get("lease_id")
     state.update({"peer_id": peer_id, "family": args.family, "cwd": real})
     state.setdefault("label", f"{args.family} @ {os.path.basename(real)}"[:120])
@@ -608,7 +632,7 @@ def _hook(args: argparse.Namespace) -> None:
             parts = []
             if args.event == "session-start":
                 detail = _one_line(exc) if isinstance(exc, PeerCliError) else type(exc).__name__
-                parts.append(f"Beast Network peer offline ({detail}).")
+                parts.append(f"Beast Network peer '{peer_id}' offline ({detail}).")
             if cached:
                 parts.append(render_doorbells(peer_id, cached))
             _emit(args.format, args.event, "\n".join(parts))
