@@ -356,7 +356,10 @@ def main() -> int:
     if args.kiro:
         try:
             ok, current = _kiro_default_agent()
-            if ok and current in {"", "kiro_default"}:
+            if not ok:
+                print("kiro-cli could not read chat.defaultAgent; set it by hand.")
+                return 1
+            if current in {"", "kiro_default"}:
                 proc = subprocess.run(
                     ["kiro-cli", "settings", "chat.defaultAgent", "beast-default"],
                     capture_output=True,

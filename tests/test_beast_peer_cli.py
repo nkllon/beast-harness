@@ -866,3 +866,26 @@ def test_peers_reports_a_registry_failure_instead_of_an_empty_list(
     monkeypatch.setattr(beast_peer, "_mcp", lambda *a, **k: Fake({"ok": True, "live_peers": []}))
     assert beast_peer.cmd_peers(None) == 0  # type: ignore[arg-type]
     assert capsys.readouterr().out == ""
+
+
+def test_a_non_lease_inbox_error_never_reregisters() -> None:
+    calls: list[str] = []
+
+    class Fake:
+        def __init__(self, inbox_reply: dict) -> None:
+            self.inbox_reply = inbox_reply
+
+        def call(self, tool: str, args: dict) -> dict:
+            calls.append(tool)
+            if tool == "peer_register":
+                return {"ok": True, "lease_id": "L2", "lease_generation": 2}
+            return self.inbox_reply if len(calls) == 1 else {"ok": True, "doorbells": []}
+
+    state = {"peer_id": "codex-repo-0123abcd", "family": "codex", "label": "x", "lease_id": "L1"}
+    with pytest.raises(beast_peer.PeerCliError, match="database is locked"):
+        beast_peer.poll_inbox(Fake({"ok": False, "message": "database is locked"}), state)
+    assert calls == ["peer_inbox"]
+    calls.clear()
+    lost = {"ok": False, "message": "Lease for peer 'codex-repo-0123abcd' expired; call again."}
+    assert beast_peer.poll_inbox(Fake(lost), dict(state)) == []
+    assert calls == ["peer_inbox", "peer_register", "peer_inbox"]

@@ -70,7 +70,8 @@ STATE_DIR: Path | None = _expand(
 )
 _PROXY = _expand("~/.local/bin/beast-harness-mcp-proxy")
 DEFAULT_MCP_CMD = str(_PROXY) if _PROXY else "beast-harness-mcp-proxy"
-POLL_INTERVAL_SECONDS = _env_float("BEAST_PEER_POLL_SECONDS", 60.0, 3600.0)
+# Capped well below the server's lease TTL: prompt hooks inside the window renew nothing.
+POLL_INTERVAL_SECONDS = _env_float("BEAST_PEER_POLL_SECONDS", 60.0, 600.0)
 CALL_TIMEOUT_SECONDS = _env_float("BEAST_PEER_TIMEOUT_SECONDS", 15.0, 600.0)
 # Hard wall-clock budget for one hook run. Installed hooks have a 30 s timeout and never set
 # this; the override exists only so tests can start a cold local server on a slow disk.
@@ -460,8 +461,12 @@ def poll_inbox(mcp: StdioMcp, state: dict[str, Any]) -> list[dict[str, Any]]:
         )
 
     reply = fetch() if state.get("lease_id") else {}
-    if not reply.get("ok"):
-        ensure_registered(mcp, state)  # missing, expired or superseded lease
+    if not state.get("lease_id") or (
+        not reply.get("ok") and _sender_lease_lost(state["peer_id"], reply.get("message"))
+    ):
+        # Only a missing, expired or superseded lease re-registers: registering bumps the
+        # generation and would cut off every other session holding this peer's lease.
+        ensure_registered(mcp, state)
         reply = fetch()
     if not reply.get("ok"):
         raise PeerCliError(_one_line(reply.get("message") or "peer_inbox failed"))
@@ -617,6 +622,7 @@ def _hook(args: argparse.Namespace) -> None:
                 latest["last_fail"] = 0
                 _store_poll(latest, bells, sent_at, read_at)
                 save_state(peer_id, latest)
+            bells = _valid_bells(latest.get("unread"))  # incl. bells kept from an overlap
         except (PeerCliError, OSError):
             pass  # still show this turn's doorbells; the next prompt polls again
 
@@ -935,8 +941,12 @@ def cmd_inbox(args: argparse.Namespace) -> int:
 def cmd_peers(_args: argparse.Namespace) -> int:
     with _mcp() as mcp:
         reply = mcp.call("harness_discover", {})
-    if reply.get("ok") is False or reply.get("live_peers_error"):
-        detail = reply.get("live_peers_error") or reply.get("message") or "discovery failed"
+    if reply.get("ok") is False or reply.get("live_peers_error") or "live_peers" not in reply:
+        detail = (
+            reply.get("live_peers_error")
+            or reply.get("message")
+            or "this server has no live peer registry"
+        )
         raise PeerCliError(f"could not list live peers: {_one_line(detail, 200)}")
     for p in reply.get("live_peers") or []:
         print(
