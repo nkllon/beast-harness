@@ -119,6 +119,8 @@ def test_blank_shell_url_with_no_config_url_leaves_proxy_default(
         _entry(url="http://h\u0000ost/mcp"),
         _entry(url="http://host/mc p"),
         _entry(ref="op://vault/item/cred\nential"),
+        _entry(ref="op://vault/item/cred\ud800"),
+        _entry(url="http://host/mcp\ud800"),
     ],
 )
 def test_malformed_first_config_falls_through_to_the_next(home: Path, content: object) -> None:
@@ -127,6 +129,7 @@ def test_malformed_first_config_falls_through_to_the_next(home: Path, content: o
     env = beast_peer._proxy_env()
     assert env is not None
     assert env["BEAST_HARNESS_TOKEN_REF"] == "op://vault/kiro/credential"
+    subprocess.run([sys.executable, "-c", "0"], env=env, check=True)  # Popen accepts it
 
 
 def test_first_valid_config_wins(home: Path) -> None:

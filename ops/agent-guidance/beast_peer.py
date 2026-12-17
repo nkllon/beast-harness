@@ -178,6 +178,10 @@ def _config_harness_ref(path: Path) -> tuple[str, str] | None:
     if not isinstance(ref, str) or not isinstance(url, str):
         return None
     ref, url = ref.strip(), url.strip()
+    try:  # Popen encodes env values; a lone surrogate would raise there, not here
+        os.fsencode(ref + url)
+    except UnicodeError:
+        return None
     if not _OP_REF_RE.fullmatch(ref):
         return None
     if url and (not url.startswith(("http://", "https://")) or _URL_BAD_CHAR_RE.search(url)):
