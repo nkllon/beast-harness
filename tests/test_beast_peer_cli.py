@@ -1074,10 +1074,14 @@ def test_a_registered_state_that_lost_its_lease_is_not_re_registered(
         {"label": None},
         {"cwd": "."},
         {"cwd": "/a/../b"},
+        {"cwd": "//a/b"},
+        {"cwd": "/a/b\x00"},
     ):
         _seed_state(env, "shared", "codex", tmp_path)
         _patch_state(env, "shared", **damage)
-        with pytest.raises(beast_peer.PeerCliError, match="partly registered|cwd is not"):
+        with pytest.raises(
+            beast_peer.PeerCliError, match="partly registered|cwd is not a canonical"
+        ):
             beast_peer.load_state("shared")  # explicit --as and the hook
         with pytest.raises(beast_peer.PeerCliError, match="pass --as"):
             beast_peer.find_states_for_cwd(str(tmp_path))  # implicit lookup

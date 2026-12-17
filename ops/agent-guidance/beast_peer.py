@@ -291,7 +291,7 @@ def default_peer_id(family: str, cwd: str) -> str:
 
 def _computed_peer_id(family: str, cwd: str) -> str:
     real = os.path.realpath(cwd)
-    tag = hashlib.sha256(real.encode("utf-8")).hexdigest()[:8]
+    tag = hashlib.sha256(os.fsencode(real)).hexdigest()[:8]
     base = _slug(os.path.basename(real.rstrip("/")))[:40].rstrip("-._")
     return f"{FAMILY_PREFIX[family]}-{base}-{tag}"
 
@@ -353,6 +353,17 @@ def _locked(peer_id: str, timeout: float = LOCK_TIMEOUT_SECONDS) -> Iterator[Non
         os.close(fd)
 
 
+def _canonical_dir(cwd: Any) -> bool:
+    """Exactly the form hooks store (realpath output), so a match can't be dodged."""
+    return (
+        isinstance(cwd, str)
+        and cwd.startswith("/")
+        and not cwd.startswith("//")
+        and "\x00" not in cwd
+        and os.path.normpath(cwd) == cwd
+    )
+
+
 def _state_problem(st: Any, peer_id: str) -> str | None:
     """Why this parsed state cannot be trusted for ``peer_id``, or None if it can.
 
@@ -364,10 +375,8 @@ def _state_problem(st: Any, peer_id: str) -> str | None:
     if not isinstance(st, dict) or st.get("peer_id") != peer_id:
         return "not this peer's state"
     cwd = st.get("cwd")
-    if cwd is not None and not (
-        isinstance(cwd, str) and os.path.isabs(cwd) and os.path.normpath(cwd) == cwd
-    ):
-        return "cwd is not a normalized absolute path"
+    if cwd is not None and not _canonical_dir(cwd):
+        return "cwd is not a canonical absolute path"
     held = [k for k in ("family", "lease_id", "label") if st.get(k) is not None]
     if not held:
         return None
@@ -649,7 +658,7 @@ def _hook(args: argparse.Namespace) -> None:
         return
     if state.get("cwd") and state["cwd"] != real and not override:
         # Hash collision with another directory: fall back to a longer, distinct id.
-        digest = hashlib.sha256(real.encode("utf-8")).hexdigest()[:16]
+        digest = hashlib.sha256(os.fsencode(real)).hexdigest()[:16]
         peer_id = f"{FAMILY_PREFIX[args.family]}-{digest}"
         try:
             with _locked(peer_id):
@@ -676,7 +685,8 @@ def _hook(args: argparse.Namespace) -> None:
     name = "".join(
         c for c in os.path.basename(real) if unicodedata.category(c)[0] not in "CZ" or c == " "
     )  # the server refuses control, format and separator characters in a label
-    state.setdefault("label", f"{args.family} @ {name}"[:120])
+    if not isinstance(state.get("label"), str):
+        state["label"] = f"{args.family} @ {name}"[:120]
     last_poll, last_fail = _stamp(state.get("last_poll")), _stamp(state.get("last_fail"))
     now = time.time()
     fresh = 0 <= now - last_poll < POLL_INTERVAL_SECONDS  # a future timestamp is not fresh
