@@ -38,7 +38,6 @@ from typing import Any
 HERE = Path(__file__).resolve().parent
 HOME = Path.home()
 BIN = HOME / ".local" / "bin" / "beast-peer"
-MARK = "beast-peer hook"
 BEGIN = "<!-- beast-peer:begin -->"
 END = "<!-- beast-peer:end -->"
 KIRO_MANAGED = "managed-by: beast-peer install_agent_hooks.py"
@@ -55,6 +54,17 @@ def _cmd(family: str, event: str, *extra: str) -> str:
     )
 
 
+def _is_ours(hook: Any) -> bool:
+    """True only for a command that runs a beast-peer executable's `hook` subcommand."""
+    if not isinstance(hook, dict):
+        return False
+    try:
+        argv = shlex.split(str(hook.get("command", "")))
+    except ValueError:
+        return False
+    return len(argv) >= 2 and os.path.basename(argv[0]) == "beast-peer" and argv[1] == "hook"
+
+
 def _merge_hooks(cfg: dict[str, Any], events: dict[str, str], timeout: int) -> dict[str, Any]:
     hooks = cfg.setdefault("hooks", {})
     if not isinstance(hooks, dict):
@@ -65,7 +75,7 @@ def _merge_hooks(cfg: dict[str, Any], events: dict[str, str], timeout: int) -> d
             if not isinstance(entry, dict) or not isinstance(entry.get("hooks"), list):
                 kept.append(entry)
                 continue
-            others = [h for h in entry["hooks"] if MARK not in str(h.get("command", ""))]
+            others = [h for h in entry["hooks"] if not _is_ours(h)]
             if others:
                 kept.append({**entry, "hooks": others})  # keep matcher and sibling hooks
             elif len(others) == len(entry["hooks"]):
@@ -169,6 +179,7 @@ def plan(*, kiro: bool) -> list[tuple[Path, str, str]]:
 
 
 def _atomic_write(path: Path, text: str, mode: int | None) -> None:
+    path = path.resolve() if path.is_symlink() else path  # keep symlinked dotfiles linked
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.exists():
         shutil.copy2(path, path.with_name(f"{path.name}.bak-beast-peer-{STAMP}"))

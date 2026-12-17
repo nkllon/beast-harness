@@ -43,19 +43,33 @@ from pathlib import Path
 from typing import Any
 
 
-def _env_float(name: str, default: float) -> float:
+def _env_float(name: str, default: float, upper: float) -> float:
     try:
         value = float(os.environ.get(name, "") or default)
-        return value if value >= 0 else default
     except ValueError:
         return default
+    return value if 0 <= value <= upper else default  # rejects nan, inf, negatives
 
 
-STATE_DIR = Path(os.environ.get("BEAST_PEER_STATE_DIR", "~/.beast-peers")).expanduser()
-DEFAULT_MCP_CMD = str(Path("~/.local/bin/beast-harness-mcp-proxy").expanduser())
-POLL_INTERVAL_SECONDS = _env_float("BEAST_PEER_POLL_SECONDS", 60.0)
-CALL_TIMEOUT_SECONDS = _env_float("BEAST_PEER_TIMEOUT_SECONDS", 20.0)
-STDIN_TIMEOUT_SECONDS = 2.0
+def _expand(raw: str) -> Path | None:
+    try:
+        path = Path(raw).expanduser()
+    except RuntimeError:  # no resolvable home directory
+        return None
+    return path if path.is_absolute() else None
+
+
+# Configuration never raises at import: a hook must fail open, not crash.
+STATE_DIR: Path | None = _expand(
+    os.environ.get("BEAST_PEER_STATE_DIR", "").strip() or "~/.beast-peers"
+)
+_PROXY = _expand("~/.local/bin/beast-harness-mcp-proxy")
+DEFAULT_MCP_CMD = str(_PROXY) if _PROXY else "beast-harness-mcp-proxy"
+POLL_INTERVAL_SECONDS = _env_float("BEAST_PEER_POLL_SECONDS", 60.0, 3600.0)
+CALL_TIMEOUT_SECONDS = _env_float("BEAST_PEER_TIMEOUT_SECONDS", 15.0, 600.0)
+STDIN_TIMEOUT_SECONDS = 1.0
+LOCK_TIMEOUT_SECONDS = 2.0
+MAX_NOTE_CHARS = 200
 FAMILIES = ("claude-code", "codex", "antigravity", "kiro", "other")
 FAMILY_PREFIX = {
     "claude-code": "claude",
@@ -65,7 +79,9 @@ FAMILY_PREFIX = {
     "other": "peer",
 }
 ALLOWED_OWNERS = ("energration", "nkllon")
-ISSUE_REF_RE = re.compile(r"(energration|nkllon)/([A-Za-z0-9_-][A-Za-z0-9._-]{0,99})#([0-9]{1,9})")
+ISSUE_REF_RE = re.compile(
+    r"(energration|nkllon)/([A-Za-z0-9_-][A-Za-z0-9._-]{0,99})#([1-9][0-9]{0,8})"
+)
 DOORBELL_URL_RE = re.compile(
     r"https://github\.com/(?:energration|nkllon)/(?!\.{1,2}/)[A-Za-z0-9._-]{1,100}/"
     r"(?:issues|pull)/[0-9]{1,9}"
@@ -222,25 +238,41 @@ def default_peer_id(family: str, cwd: str) -> str:
             raise PeerCliError("BEAST_PEER_ID must match [a-z0-9][a-z0-9._-]{1,62}")
         return override
     real = os.path.realpath(cwd)
-    tag = hashlib.sha256(real.encode("utf-8")).hexdigest()[:4]
+    tag = hashlib.sha256(real.encode("utf-8")).hexdigest()[:8]
     base = _slug(os.path.basename(real.rstrip("/")))[:40].rstrip("-._")
     return f"{FAMILY_PREFIX[family]}-{base}-{tag}"
 
 
+def _state_dir() -> Path:
+    if STATE_DIR is None:
+        raise PeerCliError(
+            "no usable state directory (set BEAST_PEER_STATE_DIR to an absolute path)"
+        )
+    return STATE_DIR
+
+
 def _state_path(peer_id: str) -> Path:
-    return STATE_DIR / f"{peer_id}.json"
+    if not PEER_ID_RE.fullmatch(peer_id):
+        raise PeerCliError(f"bad peer id {peer_id!r}")
+    return _state_dir() / f"{peer_id}.json"
 
 
-def _ensure_state_dir() -> None:
-    STATE_DIR.mkdir(parents=True, exist_ok=True)
-    os.chmod(STATE_DIR, 0o700)
+def _ensure_state_dir() -> Path:
+    """Create the private state dir; never chmod a directory we did not create."""
+    d = _state_dir()
+    if not d.is_dir():
+        d.parent.mkdir(parents=True, exist_ok=True)
+        with contextlib.suppress(FileExistsError):
+            d.mkdir(mode=0o700)
+    return d
 
 
 @contextlib.contextmanager
-def _locked(peer_id: str, timeout: float = 5.0) -> Iterator[None]:
+def _locked(peer_id: str, timeout: float = LOCK_TIMEOUT_SECONDS) -> Iterator[None]:
     """Serialize read-modify-write of one peer's state file across processes."""
-    _ensure_state_dir()
-    fd = os.open(STATE_DIR / f".{peer_id}.lock", os.O_RDWR | os.O_CREAT, 0o600)
+    d = _ensure_state_dir()
+    _state_path(peer_id)  # validates the id
+    fd = os.open(d / f".{peer_id}.lock", os.O_RDWR | os.O_CREAT, 0o600)
     deadline = time.monotonic() + timeout
     try:
         while True:
@@ -264,13 +296,28 @@ def load_state(peer_id: str) -> dict[str, Any]:
         return {}
 
 
+def _gen(state: dict[str, Any]) -> int:
+    try:
+        return int(state.get("lease_generation") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _merge_lease(latest: dict[str, Any], mine: dict[str, Any]) -> None:
+    """Keep whichever lease is newest, so a slow writer never restores a superseded one."""
+    if mine.get("lease_id") and _gen(mine) >= _gen(latest):
+        latest["lease_id"] = mine["lease_id"]
+        latest["lease_generation"] = mine.get("lease_generation")
+
+
 def save_state(peer_id: str, state: dict[str, Any]) -> None:
-    _ensure_state_dir()
-    fd, tmp = tempfile.mkstemp(dir=STATE_DIR, prefix=f".{peer_id}.", suffix=".tmp")  # 0600
+    d = _ensure_state_dir()
+    path = _state_path(peer_id)
+    fd, tmp = tempfile.mkstemp(dir=d, prefix=f".{peer_id}.", suffix=".tmp")  # 0600
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             json.dump(state, fh, sort_keys=True)
-        os.replace(tmp, _state_path(peer_id))
+        os.replace(tmp, path)
     except BaseException:
         with contextlib.suppress(OSError):
             os.unlink(tmp)
@@ -281,7 +328,8 @@ def find_states_for_cwd(cwd: str) -> list[dict[str, Any]]:
     """Peers registered from this directory or the deepest ancestor that has any."""
     real = os.path.realpath(cwd)
     matches: dict[int, list[dict[str, Any]]] = {}
-    for path in sorted(STATE_DIR.glob("*.json")) if STATE_DIR.is_dir() else []:
+    d = _state_dir()
+    for path in sorted(d.glob("*.json")) if d.is_dir() else []:
         try:
             st = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
@@ -339,7 +387,7 @@ def render_doorbells(peer_id: str, bells: list[dict[str, Any]]) -> str:
             "doorbell_id": b["doorbell_id"],
             "from_peer": b["from_peer"],
             "url": b["url"],
-            "untrusted_note": b.get("note") or "",
+            "untrusted_note": str(b.get("note") or "")[:MAX_NOTE_CHARS],
         }
         lines.append(json.dumps(record, ensure_ascii=True))
     return "\n".join(lines)
@@ -400,6 +448,12 @@ def _hook(args: argparse.Namespace) -> None:
 
     with _locked(peer_id):
         state = load_state(peer_id)
+    if state.get("cwd") and state["cwd"] != real and not os.environ.get("BEAST_PEER_ID"):
+        # Hash collision with another directory: fall back to a longer, distinct id.
+        digest = hashlib.sha256(real.encode("utf-8")).hexdigest()[:16]
+        peer_id = f"{FAMILY_PREFIX[args.family]}-{digest}"
+        with _locked(peer_id):
+            state = load_state(peer_id)
     state.update({"peer_id": peer_id, "family": args.family, "cwd": real})
     state.setdefault("label", f"{args.family} @ {os.path.basename(real)}"[:120])
     try:
@@ -424,12 +478,9 @@ def _hook(args: argparse.Namespace) -> None:
             latest = load_state(peer_id)  # merge: an ack may have landed meanwhile
             acked |= set(latest.get("acked_ids") or [])
             latest.update(
-                {
-                    k: state[k]
-                    for k in ("peer_id", "family", "cwd", "label", "lease_id", "lease_generation")
-                    if k in state
-                }
+                {k: state[k] for k in ("peer_id", "family", "cwd", "label") if k in state}
             )
+            _merge_lease(latest, state)
             latest["last_poll"] = time.time()
             latest["unread"] = bells
             save_state(peer_id, latest)
@@ -458,6 +509,8 @@ def cmd_hook(args: argparse.Namespace) -> int:
 def _resolve_sender(args: argparse.Namespace) -> dict[str, Any]:
     explicit = getattr(args, "as_peer", None) or os.environ.get("BEAST_PEER_ID", "").strip()
     if explicit:
+        if not PEER_ID_RE.fullmatch(explicit):
+            raise PeerCliError(f"bad peer id {explicit!r}")
         st = load_state(explicit)
         if not st:
             raise PeerCliError(f"no local state for peer {explicit!r} (has its hook run?)")
@@ -483,8 +536,7 @@ def _with_lease(mcp: StdioMcp, state: dict[str, Any], tool: str, args: dict[str,
         reply = mcp.call(tool, {**args, "lease_id": state["lease_id"]})
     with _locked(state["peer_id"]):
         latest = load_state(state["peer_id"]) or dict(state)
-        latest["lease_id"] = state.get("lease_id")
-        latest["lease_generation"] = state.get("lease_generation")
+        _merge_lease(latest, state)
         save_state(state["peer_id"], latest)
     if not reply.get("ok"):
         raise PeerCliError(_one_line(reply.get("message") or f"{tool} failed", 300))
@@ -518,8 +570,9 @@ def post_comment(issue: str, body: str, peer_id: str) -> str:
     if proc.returncode != 0:
         raise PeerCliError(f"gh issue comment failed: {_one_line(proc.stderr, 300)}")
     expected = re.compile(
-        rf"https://github\.com/{re.escape(owner)}/{re.escape(repo)}/(?:issues|pull)/{number}"
-        r"#issuecomment-[0-9]{1,15}"
+        rf"https://github\.com/{re.escape(owner)}/{re.escape(repo)}/(?:issues|pull)/{int(number)}"
+        r"#issuecomment-[0-9]{1,15}",
+        re.IGNORECASE,
     )
     for line in proc.stdout.splitlines():
         found = expected.fullmatch(line.strip())
@@ -570,9 +623,10 @@ def cmd_ring(args: argparse.Namespace) -> int:
                         "recipient_live": reply.get("recipient_live"),
                     }
                 )
-    except PeerCliError as exc:
+    except Exception as exc:
         raise PeerCliError(
-            f"{exc}. The comment is at {url}; rung so far: {[r['to'] for r in results]}. "
+            f"{_one_line(exc, 200)}. The comment is at {url}; "
+            f"rung so far: {[r['to'] for r in results]}. "
             "Retry with beast-peer ring --url <that url> (no duplicate comment)."
         ) from exc
     print(json.dumps({"comment_url": url, "from_peer": state["peer_id"], "rung": results}))
@@ -614,7 +668,8 @@ def cmd_inbox(args: argparse.Namespace) -> int:
         bells = poll_inbox(mcp, state)
     with _locked(state["peer_id"]):
         latest = load_state(state["peer_id"]) or dict(state)
-        latest.update({"lease_id": state.get("lease_id"), "last_poll": time.time()})
+        _merge_lease(latest, state)
+        latest["last_poll"] = time.time()
         latest["unread"] = bells
         save_state(state["peer_id"], latest)
     pid = state["peer_id"]
@@ -627,8 +682,10 @@ def cmd_peers(_args: argparse.Namespace) -> int:
         reply = mcp.call("harness_discover", {})
     for p in reply.get("live_peers") or []:
         print(
-            f"{p['peer_id']:<44} {p['family']:<12} unacked={p['unacked_doorbells']} "
-            f"last_seen={p['last_seen_at']}  {_one_line(p.get('label', ''), 60)}"
+            f"{_one_line(p.get('peer_id', ''), 63):<44} {_one_line(p.get('family', ''), 12):<12} "
+            f"unacked={_one_line(p.get('unacked_doorbells', ''), 6)} "
+            f"last_seen={_one_line(p.get('last_seen_at', ''), 40)}  "
+            f"{_one_line(p.get('label', ''), 60)}"
         )
     return 0
 
@@ -684,7 +741,7 @@ def main(argv: list[str] | None = None) -> int:
     except PeerCliError as exc:
         print(f"beast-peer: {exc}", file=sys.stderr)
         return 2
-    except (OSError, ValueError, KeyError) as exc:
+    except Exception as exc:
         print(f"beast-peer: {type(exc).__name__}: {_one_line(exc, 300)}", file=sys.stderr)
         return 2
 

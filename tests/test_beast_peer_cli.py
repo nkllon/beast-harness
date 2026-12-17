@@ -323,3 +323,51 @@ def test_installer_refuses_damaged_markers_and_unmanaged_kiro_agent(tmp_path: Pa
     assert json.loads((home / ".kiro" / "agents" / "beast-default.json").read_text()) == {
         "name": "mine"
     }
+
+
+def test_unsafe_configuration_never_touches_the_working_directory(
+    env: dict[str, str], tmp_path: Path
+) -> None:
+    work = tmp_path / "shared-checkout"
+    work.mkdir()
+    work.chmod(0o755)
+    env["BEAST_PEER_MCP_CMD"] = "/nonexistent/proxy"
+    for bad in ("", "relative/dir", "~no_such_user_78288/x"):
+        env["BEAST_PEER_STATE_DIR"] = bad
+        proc = _run(env, ["hook", "--family", "codex", "--event", "session-start"], cwd=work)
+        assert proc.stderr == ""
+        assert oct(work.stat().st_mode & 0o777) == "0o755"
+    env["BEAST_PEER_STATE_DIR"] = str(tmp_path / "peers")
+    for bad_timeout in ("inf", "nan", "-1"):
+        env["BEAST_PEER_TIMEOUT_SECONDS"] = bad_timeout
+        assert _hook(env, "codex", "prompt", work) == ""
+    env["BEAST_PEER_ID"] = "../../etc/passwd"
+    proc = _run(env, ["ring", "--to", "kiro-x", "--url", COMMENT], cwd=work, ok=False)
+    assert proc.returncode == 2 and "bad peer id" in proc.stderr
+    env.pop("BEAST_PEER_ID")
+    proc = _run(
+        env, ["ring", "--to", "kiro-x", "--url", COMMENT, "--as", "../x"], cwd=work, ok=False
+    )
+    assert proc.returncode == 2 and "bad peer id" in proc.stderr
+
+
+def test_installer_idempotent_with_spaces_in_home(tmp_path: Path) -> None:
+    home = tmp_path / "Test User"
+    for rel in (".claude", ".codex", ".gemini", ".kiro/steering"):
+        (home / rel).mkdir(parents=True)
+    (home / ".claude" / "settings.json").write_text(
+        json.dumps({"hooks": {"SessionStart": [{"hooks": ["not-a-dict", {"command": "x"}]}]}})
+    )
+    assert _install(home, "--apply").returncode == 0
+    assert _install(home, "--apply").returncode == 0
+    settings = json.loads((home / ".claude" / "settings.json").read_text())
+    ours = [
+        h
+        for e in settings["hooks"]["SessionStart"]
+        for h in e["hooks"]
+        if isinstance(h, dict) and "hook --family" in h.get("command", "")
+    ]
+    assert len(ours) == 1
+    assert ["not-a-dict", {"command": "x"}] in [
+        e["hooks"] for e in settings["hooks"]["SessionStart"]
+    ]
