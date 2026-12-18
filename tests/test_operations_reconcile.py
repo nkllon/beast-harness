@@ -671,6 +671,12 @@ class _FakeOpsClient:
         self.calls.append((tool, arguments))
         if tool == "harness_ops_replacements":
             return {"ok": True, "replacements": self.by_status.get(arguments["status"], [])}
+        if tool == "harness_ops_update_replacement":
+            # The server's own allowlist: a reason or exit status it rejects fails here too.
+            from beast_harness.operations import _REPLACEMENT_TRANSITIONS, replacement_detail
+
+            assert any(arguments["status"] in to for to in _REPLACEMENT_TRANSITIONS.values())
+            replacement_detail(deploy_rc=arguments.get("deploy_rc"), reason=arguments.get("reason"))
         return {"ok": True}
 
     def updates(self) -> list[dict[str, Any]]:
@@ -839,7 +845,7 @@ def test_runner_execute_claims_deploys_through_eudorus_path_and_records_outcome(
     assert "op://x/y/z" not in json.dumps(result)
 
     failing = _FakeOpsClient([_request()])
-    run_fail, _ = _fake_run("img:new", "sha256:old", deploy_rc=3)
+    run_fail, _ = _fake_run("img:new", "sha256:old", deploy_rc=2)
     runner_fail = runner_mod.ReconcileRunner(
         client=failing,
         eudorus_root=tmp_path,
@@ -853,6 +859,7 @@ def test_runner_execute_claims_deploys_through_eudorus_path_and_records_outcome(
     )
     runner_fail._wait_healthy = lambda: True  # type: ignore[method-assign]
     assert runner_fail.run_once()["status"] == "failed"
+    assert failing.updates()[-1]["reason"] == "deploy_failed"
 
     # The model moved while the deploy ran: the old request is superseded, not completed.
     moved = _FakeOpsClient([_request()])
@@ -1283,11 +1290,13 @@ def test_deploy_inherits_the_host_lock_and_runtime_reference_is_validated(tmp_pa
     runner.run_once()
     assert seen and seen[0] and isinstance(seen[0][0], int)
 
+    # The lock directory is created when missing; a path through a regular file cannot be.
+    (tmp_path / "not-a-dir").write_text("")
     with pytest.raises(runner_mod.RunnerError, match="Cannot open the runner lock"):
         runner_mod.ReconcileRunner(
             client=client,
             eudorus_root=tmp_path,
-            lock_file=tmp_path / "missing" / "runner.lock",
+            lock_file=tmp_path / "not-a-dir" / "runner.lock",
             environment="production",
             base_url="http://127.0.0.1:1",
             execute=False,
@@ -1624,7 +1633,8 @@ def test_runner_records_a_refused_deploy_and_passes_the_held_lock(tmp_path: Path
 
 def test_runner_execute_refuses_a_deploy_that_reports_no_host_lock(tmp_path: Path):
     runner_mod = _load_runner()
-    client = _FakeOpsClient([_request(status="claimed", claimed_at="2000-01-01T00:00:00Z")])
+    stale = _request(status="claimed", updated_at="2000-01-01T00:00:00Z")
+    client = _FakeOpsClient([], claimed=[stale])
     base_run, log = _fake_run("img:new", "sha256:old")
 
     def run(cmd, **kwargs):
@@ -1650,3 +1660,35 @@ def test_runner_execute_refuses_a_deploy_that_reports_no_host_lock(tmp_path: Pat
         runner.run_once()
     # Checked first: not even a stale-claim failure was written.
     assert client.updates() == []
+
+
+def test_runner_refused_deploy_after_the_model_moved_is_superseded(tmp_path: Path):
+    runner_mod = _load_runner()
+    client = _FakeOpsClient([_request()])
+    run, _ = _fake_run(
+        "img:new", "sha256:old", deploy_rc=runner_mod.DEPLOY_REFUSED_RC, model_after="img:newer"
+    )
+    runner = runner_mod.ReconcileRunner(
+        client=client,
+        eudorus_root=tmp_path,
+        lock_file=tmp_path / "runner.lock",
+        environment="production",
+        base_url="http://127.0.0.1:1",
+        execute=True,
+        run=run,
+        log=lambda _m: None,
+        log_dir=tmp_path / "logs",
+    )
+
+    def _no_wait() -> bool:
+        raise AssertionError("a refused deploy changed nothing: no health wait")
+
+    runner._wait_healthy = _no_wait  # type: ignore[method-assign]
+    result = runner.run_once()
+    assert result["status"] == "superseded"
+    assert client.updates()[-1] == {
+        "request_id": "ops-" + "a" * 20,
+        "status": "superseded",
+        "reason": "model_moved",
+        "deploy_rc": runner_mod.DEPLOY_REFUSED_RC,
+    }

@@ -510,6 +510,9 @@ class ReconcileRunner:
         once nothing is working on it. A lock file owned by another account cannot be opened,
         which fails closed rather than running a second, unsynchronised runner."""
         try:
+            # The shared lock directory (on zane under the sticky /Users/Shared) is created
+            # once, readable by every account; the lock file itself is private.
+            self.lock_file.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
             fd = os.open(self.lock_file, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
         except OSError as exc:
             raise RunnerError(
