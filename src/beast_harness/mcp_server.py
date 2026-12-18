@@ -14,6 +14,7 @@ import os
 import threading
 import weakref
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -591,6 +592,22 @@ _OPS_HANDLED: contextvars.ContextVar[list[int] | None] = contextvars.ContextVar(
 )
 
 
+# Operator tools run on their own small pool, never asyncio's default executor. A reconcile
+# can block for the ModelOps timeout and concurrent ones queue on its lock; on the default
+# pool they would hold the threads that peer_inbox long-polls and other tools need.
+OPS_MAX_WORKERS = 2
+_OPS_EXECUTOR = ThreadPoolExecutor(max_workers=OPS_MAX_WORKERS, thread_name_prefix="bh-ops")
+
+
+async def _in_ops_thread(fn, /, *args, **kwargs):
+    """Like asyncio.to_thread (context vars included) but on the bounded ops pool."""
+    loop = asyncio.get_running_loop()
+    ctx = contextvars.copy_context()
+    return await loop.run_in_executor(
+        _OPS_EXECUTOR, functools.partial(ctx.run, fn, *args, **kwargs)
+    )
+
+
 def build_ops_mcp_server(service: ReconcileService):
     """Operator-only MCP server. Served solely on /ops/mcp behind the operator bearer."""
     ops = FastMCP("beast-harness-ops")
@@ -620,7 +637,7 @@ def build_ops_mcp_server(service: ReconcileService):
         differs or cannot be verified; the zane host runner carries it out through the
         existing eudorus deploy path. Every call returns and records a receipt.
         """
-        return await asyncio.to_thread(
+        return await _in_ops_thread(
             _run,
             service.reconcile,
             _OPS_PEER.get(),
@@ -631,12 +648,12 @@ def build_ops_mcp_server(service: ReconcileService):
     @ops.tool()
     async def harness_ops_receipts(limit: Any = 20) -> str:
         """Most recent operator receipts, newest first (names, ids and digests only)."""
-        return await asyncio.to_thread(_run, service.receipts, _OPS_PEER.get(), limit=limit)
+        return await _in_ops_thread(_run, service.receipts, _OPS_PEER.get(), limit=limit)
 
     @ops.tool()
     async def harness_ops_replacements(status: Any = None) -> str:
         """Container replacement requests, optionally filtered by status."""
-        return await asyncio.to_thread(_run, service.replacements, _OPS_PEER.get(), status=status)
+        return await _in_ops_thread(_run, service.replacements, _OPS_PEER.get(), status=status)
 
     @ops.tool()
     async def harness_ops_update_replacement(
@@ -647,7 +664,7 @@ def build_ops_mcp_server(service: ReconcileService):
     ) -> str:
         """Advance a replacement request (claimed, completed, failed, superseded,
         already_current) with an optional deploy_rc and reason. Used by the zane host runner."""
-        return await asyncio.to_thread(
+        return await _in_ops_thread(
             _run,
             service.update_replacement,
             _OPS_PEER.get(),
@@ -784,9 +801,13 @@ class _BearerAuthAndHealthASGI:
         ops_app: Any | None = None,
         operator_token: str | None = None,
         ops_service: ReconcileService | None = None,
+        metrics_token: str | None = None,
+        metrics_public: bool = False,
     ) -> None:
         self._app = app
         self._auth_token = auth_token
+        self._metrics_token = metrics_token
+        self._metrics_public = metrics_public
         self._ops_app = ops_app
         self._operator_token = operator_token
         self._ops_service = ops_service
@@ -832,6 +853,14 @@ class _BearerAuthAndHealthASGI:
             return
         method = str(scope.get("method", "GET")).upper()
         if path == "/metrics" and method in {"GET", "HEAD"}:
+            if not self._metrics_authorized(scope):
+                await _send_json(
+                    send,
+                    401,
+                    {"ok": False, "schema_version": SCHEMA_VERSION, "error": "unauthorized"},
+                    extra=((b"www-authenticate", b"Bearer"),),
+                )
+                return
             body = (await asyncio.to_thread(render_prometheus_metrics)).encode("utf-8")
             await send(
                 {
@@ -911,6 +940,16 @@ class _BearerAuthAndHealthASGI:
                 return
 
         await self._app(scope, receive, send)
+
+    def _metrics_authorized(self, scope: dict[str, Any]) -> bool:
+        """/metrics needs a bearer whenever the server has one: the requester bearer or the
+        scrape-only metrics bearer. Open only without auth (local dev) or by explicit opt-in."""
+        if self._auth_token is None or self._metrics_public:
+            return True
+        supplied = _bearer_from_scope(scope)
+        if self._metrics_token is not None and _bearer_matches(supplied, self._metrics_token):
+            return True
+        return _bearer_matches(supplied, self._auth_token)
 
     async def _serve_ops(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
         if self._ops_app is None or self._operator_token is None:
@@ -1005,6 +1044,8 @@ def build_streamable_http_app(
     allow_unauthenticated: bool = False,
     operator_token: str | None = None,
     ops_service: ReconcileService | None = None,
+    metrics_token: str | None = None,
+    metrics_public: bool = False,
 ) -> Any:
     """Build a hardened Streamable HTTP ASGI app with /healthz and Bearer auth.
 
@@ -1024,6 +1065,16 @@ def build_streamable_http_app(
         if cleaned_token is not None and _bearer_matches(cleaned_operator, cleaned_token):
             raise ValueError("The operator token must differ from the requester auth token.")
 
+    cleaned_metrics = (metrics_token or "").strip() or None
+    if cleaned_metrics is not None:
+        if len(cleaned_metrics) < 32:
+            raise ValueError("The metrics token must be at least 32 characters.")
+        if cleaned_operator is not None and _bearer_matches(cleaned_metrics, cleaned_operator):
+            raise ValueError("The metrics token must differ from the operator token.")
+    if metrics_public and cleaned_token is not None:
+        logger.warning("/metrics is served without authentication (metrics_public).")
+    metrics_kwargs = {"metrics_token": cleaned_metrics, "metrics_public": metrics_public}
+
     hosts = list(allowed_hosts) if allowed_hosts else ["127.0.0.1:*", "localhost:*"]
     security = TransportSecuritySettings(
         enable_dns_rebinding_protection=True,
@@ -1036,7 +1087,7 @@ def build_streamable_http_app(
         transport_security=security,
     )
     if cleaned_operator is None:
-        return _BearerAuthAndHealthASGI(inner, auth_token=cleaned_token)
+        return _BearerAuthAndHealthASGI(inner, auth_token=cleaned_token, **metrics_kwargs)
 
     service = ops_service or ReconcileService.from_substrate(active_substrate)
     METRICS.register_collector("operator_reconcile", service.prometheus_lines)
@@ -1054,6 +1105,7 @@ def build_streamable_http_app(
         ops_app=ops_inner,
         operator_token=cleaned_operator,
         ops_service=service,
+        **metrics_kwargs,
     )
 
 
@@ -1084,6 +1136,24 @@ def _resolve_operator_token() -> str | None:
             if val:
                 return val
     return None
+
+
+def _resolve_metrics_token() -> str | None:
+    env_token = os.environ.get("BEAST_HARNESS_METRICS_TOKEN", "").strip()
+    if env_token:
+        return env_token
+    token_file = os.environ.get("BEAST_HARNESS_METRICS_TOKEN_FILE", "").strip()
+    if token_file:
+        path = Path(token_file)
+        if path.exists():
+            val = path.read_text(encoding="utf-8").strip()
+            if val:
+                return val
+    return None
+
+
+def _metrics_public_from_env() -> bool:
+    return os.environ.get("BEAST_HARNESS_METRICS_PUBLIC", "").strip().lower() in {"1", "true"}
 
 
 def main(argv: Sequence[str] | None = None) -> None:
@@ -1137,5 +1207,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         allowed_hosts=list(dict.fromkeys(allowed_hosts)),
         allow_unauthenticated=args.allow_unauthenticated,
         operator_token=_resolve_operator_token(),
+        metrics_token=_resolve_metrics_token(),
+        metrics_public=_metrics_public_from_env(),
     )
     uvicorn.run(app, host=args.host, port=args.port, log_level="info")

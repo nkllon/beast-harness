@@ -246,7 +246,13 @@ class ModelTarget:
 
 
 def parse_deploy_dry_run(stdout: str) -> ModelTarget:
-    data = json.loads(stdout)
+    try:
+        data = json.loads(stdout)
+    except ValueError:
+        # Fixed text: the payload is never echoed into the runner's error or logs.
+        raise RunnerError("Deploy dry-run did not return valid JSON.") from None
+    if not isinstance(data, dict):
+        raise RunnerError("Deploy dry-run returned an unexpected payload.")
     args = data.get("docker_run_args")
     receipt = data.get("receipt") or {}
     if not isinstance(args, list) or len(args) < 3 or "--name" not in args:

@@ -404,7 +404,7 @@ async def test_metrics_endpoint_and_otlp_metadata_only_export(
         assert trace_id in raw_blob
         assert "SECRET_PROMPT_DO_NOT_EXPORT" not in raw_blob
 
-        # Verify unauthenticated /metrics endpoint on Streamable HTTP ASGI app
+        # Verify bearer-gated /metrics endpoint on Streamable HTTP ASGI app
         substrate = HarnessSubstrate(
             ledger=SessionLedger(tmp_path / "sessions.db"),
             ref_verifier=PublishedRefVerifier(tmp_path / "wt"),
@@ -419,7 +419,10 @@ async def test_metrics_endpoint_and_otlp_metadata_only_export(
         async with httpx.AsyncClient(
             transport=transport, base_url="http://127.0.0.1:8127"
         ) as client:
-            resp = await client.get("/metrics")
+            assert (await client.get("/metrics")).status_code == 401
+            resp = await client.get(
+                "/metrics", headers={"Authorization": "Bearer secret-bearer-token"}
+            )
             assert resp.status_code == 200
             assert "beast_harness_up 1" in resp.text
             assert "beast_harness_worktree_fetch_total" in resp.text
