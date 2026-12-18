@@ -1685,3 +1685,96 @@ def test_shown_ids_always_match_what_was_queued(monkeypatch: pytest.MonkeyPatch)
     finally:
         beast_peer._HOOK_OUTPUT.clear()
         beast_peer._HOOK_CONTEXT.clear()
+
+
+def test_a_watcher_publishes_a_renewed_lease_before_it_waits() -> None:
+    pid = "codex-renew-00000000"
+    beast_peer.save_state(
+        pid,
+        {
+            "peer_id": pid,
+            "family": "codex",
+            "label": "x",
+            "lease_id": "OLD",
+            "lease_generation": 1,
+            "cwd": "/",
+        },
+    )
+    on_disk_during_wait: list[object] = []
+
+    class Mcp:
+        def call(self, tool: str, args: dict[str, object]) -> dict[str, object]:
+            if tool == "peer_register":
+                return {"ok": True, "lease_id": "NEW", "lease_generation": 2}
+            if args["lease_id"] == "OLD":
+                return _lease_lost(pid)
+            on_disk_during_wait.append(beast_peer.load_state(pid).get("lease_id"))
+            return {"ok": True, "wait_supported": True, "doorbells": []}
+
+    state = beast_peer.load_state(pid)
+    beast_peer._watch_poll(Mcp(), state, 110.0, [])  # type: ignore[arg-type]
+    # A hook starting while the watcher waits already finds the renewed lease.
+    assert on_disk_during_wait == ["NEW"]
+    assert beast_peer.load_state(pid)["lease_generation"] == 2
+
+
+_FAULT_DRIVER = """
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("bp", sys.argv[1])
+bp = importlib.util.module_from_spec(spec); spec.loader.exec_module(bp)
+mode, calls = sys.argv[2], []
+real_emit = bp._emit
+def emit(*a):
+    calls.append(1)
+    if len(calls) == 1 and mode == "before":
+        raise bp.HookBudgetExceeded("alarm before the output was queued")
+    real_emit(*a)
+    if len(calls) == 1 and mode == "after":
+        raise bp.HookBudgetExceeded("alarm right after the output was queued")
+bp._emit = emit
+raise SystemExit(bp.main(["hook", "--family", "codex", "--event", "prompt", "--format", "plain"]))
+"""
+
+
+@pytest.mark.parametrize("mode", ["before", "after"])
+def test_a_hook_alarm_around_emit_never_records_an_unwritten_doorbell(
+    env: dict[str, str], tmp_path: Path, mode: str
+) -> None:
+    pid = _peer_id("codex", tmp_path)
+    bells = [
+        {"doorbell_id": f"db-{n:016x}", "from_peer": "claude-x-00000000", "url": COMMENT}
+        for n in (1, 2)
+    ]
+    peers = Path(env["BEAST_PEER_STATE_DIR"])
+    peers.mkdir(parents=True, exist_ok=True)
+    (peers / f"{pid}.json").write_text(
+        json.dumps(
+            {
+                "peer_id": pid,
+                "family": "codex",
+                "label": "x",
+                "lease_id": "L",
+                "cwd": os.path.realpath(tmp_path),
+                "unread": bells,
+                "last_poll": time.time(),
+            }
+        )
+    )
+    env = dict(env, BEAST_PEER_POLL_SECONDS="600")  # use the cache: no server needed
+    proc = subprocess.run(
+        [sys.executable, "-c", _FAULT_DRIVER, str(CLI), mode],
+        input=json.dumps({"cwd": str(tmp_path)}),
+        capture_output=True,
+        text=True,
+        cwd=tmp_path,
+        env=env,
+        timeout=120,
+    )
+    assert proc.returncode == 0, proc.stderr
+    written = {b["doorbell_id"] for b in bells if b["doorbell_id"] in proc.stdout}
+    st = json.loads((peers / f"{pid}.json").read_text())
+    recorded = set(st.get("shown_ids") or [])
+    assert written == {b["doorbell_id"] for b in bells}  # delivered either way
+    assert recorded <= written  # never a record of something not written
+    if mode == "before":
+        assert recorded == written  # the fallback wrote them and recorded exactly them

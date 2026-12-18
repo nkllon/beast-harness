@@ -1237,7 +1237,14 @@ def _watch_poll(
             state["lease_generation"] = cached.get("lease_generation")
             reply = fetch()
         if not reply.get("ok") and _sender_lease_lost(state["peer_id"], reply.get("message")):
+            prior = state.get("lease_id")
             ensure_registered(mcp, state)
+            # Publish the new lease before the long wait, so this peer's hooks use it
+            # instead of registering again over it (best effort, like every cache write).
+            with contextlib.suppress(PeerCliError, OSError), _locked(state["peer_id"]):
+                latest = load_state(state["peer_id"]) or dict(state)
+                _merge_lease(latest, state, prior)
+                save_state(state["peer_id"], latest)
             reply = fetch()
     if not reply.get("ok"):
         raise PeerCliError(_one_line(reply.get("message") or "peer_inbox failed"))
