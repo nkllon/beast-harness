@@ -629,8 +629,9 @@ def build_mcp_server(substrate: HarnessSubstrate | None = None):
         body needs a '## Beast Mode review' heading; the harness adds the session list.
 
         Returns a receipt with the review id and URL. A refusal returns error_type
-        VerdictPublishError with a stable error_reason. Never work around one with gh: after
-        post_unconfirmed, wait two minutes and call again with the same arguments.
+        VerdictPublishError with a stable error_reason. Never work around one with gh. After
+        post_unconfirmed, look for the receipt id on the PR and tell your user: the harness
+        will not post that verdict on that head again.
         """
         with bind_trace_context() as trace_id:
             try:

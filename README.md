@@ -78,21 +78,28 @@ Checked against the request and the session ledger, before any credential is fet
 - `session_head_mismatch`: a session reviewed another commit.
 - `unknown_family`, `too_few_families`: the sessions don't prove at least two model families.
 
-Checked with the credential and GitHub:
-- `not_configured`, `credential_unavailable`, `identity_mismatch`: settings are missing, the op broker did not give a usable key, or the key belongs to another App.
-- `app_not_installed`, `app_permission`: the App is not installed on the repository, or lacks `pull_requests: write`.
-- `pr_not_open`, `head_moved`, `self_authored`: the PR is closed, has a newer head, or was written by the bot.
-- `already_published`, `publish_in_progress`: this verdict on this head is already posted, or may be in flight.
-- `github_error`, `github_refused`: GitHub failed before the post, or rejected it. Nothing was posted.
-- `post_unconfirmed`: the answer to the post was lost or unexpected. Wait two minutes and call again with the same arguments.
+Checked by the harness's receipts:
+- `already_published`, `publish_in_progress`, `earlier_unconfirmed`: this verdict on this head was already posted, is being posted, or had an unconfirmed post.
+
+Refused while posting. Nothing was posted, and the same call can be tried again once the cause is fixed:
+- `not_configured`, `credential_unavailable`: settings are missing, or the caller key can't be resolved.
+- `ring1_unreachable`, `ring1_auth`, `ring1_denied`, `ring1_rejected`, `ring1_upstream`: Ring 1 could not be reached, refused the caller key, refused by policy, rejected the request, or failed before it wrote.
+- `app_not_installed`, `app_permission`: the App is not installed on the repository, or could not get a `pull_requests: write` token.
+- `head_moved`, `self_authored`: the PR has a newer head, or was written by the bot.
+- `github_refused`: GitHub rejected the review.
+
+Not known:
+- `post_unconfirmed`: the answer was lost or unexpected, so the review may or may not be on the PR.
 
 **Model family** is the model's vendor, read from the ledger. Kiro serves several vendors' models, so a Kiro review counts only if it was started with an explicit `facets.model`.
 
-**Receipts.** A receipt is written to the sessions database before the post and completed after it. Its state is `publishing`, `published`, `failed` or `unknown`. The receipt id also ends the review body. A retry after an unconfirmed post looks for that id on GitHub first, so it does not post twice. `harness_verdict_receipts(review_pr)` lists a PR's receipts for audit.
+**Receipts.** A receipt is written to the sessions database before the post and completed after it. Its state is `publishing`, `published`, `failed` or `unknown`. `harness_verdict_receipts(review_pr)` lists a PR's receipts for audit. The receipt id is also the session in the review's last line and in Ring 1's audit log, so the three records can be matched.
 
-**Credential.** Each publish reads the App's private key through the off-box op broker and mints an installation token for one repository with `pull_requests: write` only. Nothing is cached, and there is no fallback to `op read`, `GITHUB_TOKEN` or `gh`. All of these settings are required, and publishing stays off without them:
-- `BEAST_HARNESS_GITHUB_APP_ID`, `BEAST_HARNESS_GITHUB_APP_SLUG`, and `BEAST_HARNESS_GITHUB_APP_KEY_REF` (the key's `op://` reference);
-- `EUDORUS_OP_BROKER_URL` (https), `EUDORUS_OP_BROKER_KEY_FILE`, `EUDORUS_OP_BROKER_KEY_ID`, `EUDORUS_OP_BROKER_RUNTIME` and `EUDORUS_OP_BROKER_SUBJECT`: the harness's own broker identity, never an operator's.
+**Unconfirmed posts are never retried.** Ring 1 has no route for looking a review up, so the harness can't tell whether an unconfirmed post landed. It refuses that verdict on that head from then on. Look for the receipt id on the PR.
+
+**Ring 1.** Posts go through the eudorus GitHub broker (`POST /v1/github/reviews`), so the App's private key never reaches this host. There is no other posting path. Ring 1 does not check whether the PR is still open. Publishing stays off until these are set:
+- `BEAST_HARNESS_GITHUB_BROKER_URL` (https), `BEAST_HARNESS_GITHUB_BROKER_KEY_ID` and `BEAST_HARNESS_GITHUB_BROKER_AUDIENCE`; optionally `_RUNTIME` (default `beast-harness-mcp`) and `_SUBJECT` (default `beast-harness-verdict`);
+- `BEAST_HARNESS_OP_REF_GITHUB_BROKER_SIGNING_KEY`: the `op://` reference of the harness's Ring 1 caller key.
 
 `/metrics` exposes `beast_harness_verdicts_published_total{verdict}` and `beast_harness_verdict_refusals_total{reason}`.
 

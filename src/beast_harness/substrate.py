@@ -32,6 +32,7 @@ from beast_harness.review_budget import (
     ReviewBudgetPolicy,
     ReviewReservation,
 )
+from beast_harness.ring1 import Ring1ReviewPoster
 from beast_harness.secrets import (
     SCRUBBED_DRIVER_ENV_KEYS,
     ChainedSecretProvider,
@@ -61,7 +62,7 @@ from beast_harness.types import (
     VerifiedRepoRef,
     ensure_directory,
 )
-from beast_harness.verdict import GitHubAppPoster, ReviewPoster, VerdictPublisher
+from beast_harness.verdict import ReviewPoster, VerdictPublisher
 
 logger = logging.getLogger(__name__)
 
@@ -102,7 +103,9 @@ class HarnessSubstrate:
         self.verdict_publisher = VerdictPublisher(
             ledger,
             self.review_budget,
-            verdict_poster if verdict_poster is not None else GitHubAppPoster.from_env({}),
+            verdict_poster
+            if verdict_poster is not None
+            else Ring1ReviewPoster.from_env({}, secrets),
         )
         self._usage_recorded: set[str] = set()
         self.secrets = secrets
@@ -896,7 +899,7 @@ def create_default_substrate(
     return HarnessSubstrate(
         ledger=ledger,
         review_budget=review_budget,
-        verdict_poster=GitHubAppPoster.from_env(env_source),
+        verdict_poster=Ring1ReviewPoster.from_env(env_source, effective_secrets),
         peer_registry=_default_peer_registry(
             root / "peers.sqlite3"
             if state_dir is not None
