@@ -627,7 +627,8 @@ def test_ops_endpoint_is_operator_only_and_separate_from_requester_mcp(tmp_path:
         last = [r for r in svc.ledger.recent(5) if r["tool"] == "harness_ops_receipts"][0]
         assert last["peer"] == "100.70.0.9"
 
-        metrics = client.get("/metrics").text
+        assert client.get("/metrics").status_code == 401
+        metrics = client.get("/metrics", headers={"Authorization": f"Bearer {REQUESTER}"}).text
         assert "beast_harness_ops_replacements_open 1" in metrics
 
 
@@ -1692,3 +1693,146 @@ def test_runner_refused_deploy_after_the_model_moved_is_superseded(tmp_path: Pat
         "reason": "model_moved",
         "deploy_rc": runner_mod.DEPLOY_REFUSED_RC,
     }
+
+
+# --- Findings from #15 / #16 ----------------------------------------------------------------
+
+
+def test_bad_modelops_url_disables_reconcile_but_not_server_start(tmp_path: Path):
+    env = {
+        "BEAST_HARNESS_MODELOPS_URL": "http://modelops.example.ts.net",
+        "BEAST_HARNESS_MODELOPS_KEY_ID": "kid",
+        "BEAST_HARNESS_MODELOPS_AUDIENCE": "aud",
+    }
+    svc = ReconcileService.from_substrate(_substrate(tmp_path), env=env)
+    with pytest.raises(OperationsError, match="invalid configuration.*https"):
+        svc.reconcile()
+    for malformed in ("https://u:p@[invalid", "https://modelops.example:notaport"):
+        bad = ReconcileService.from_substrate(
+            _substrate(tmp_path), env={**env, "BEAST_HARNESS_MODELOPS_URL": malformed}
+        )
+        with pytest.raises(OperationsError, match="not a valid URL") as info:
+            bad.reconcile()
+        assert "u:p" not in str(info.value) and "notaport" not in str(info.value)
+    assert svc.ledger.recent(1)[0]["outcome"] == "not_configured"
+    # The whole app (review and peer service, /ops) still builds and serves.
+    app = build_streamable_http_app(
+        _substrate(tmp_path),
+        auth_token=REQUESTER,
+        operator_token=OPERATOR,
+        ops_service=svc,
+    )
+    with TestClient(app) as client:
+        assert client.get("/healthz").status_code == 200
+
+
+def test_ops_metrics_labels_are_escaped(tmp_path: Path, monkeypatch):
+    svc, _, _ = _service(tmp_path)
+    monkeypatch.setattr(svc.ledger, "outcome_counts", lambda: {('ev"il\\', "line\nbreak"): 2})
+    (line,) = [
+        ln for ln in svc.prometheus_lines() if ln.startswith("beast_harness_ops_calls_recent{")
+    ]
+    assert line == 'beast_harness_ops_calls_recent{tool="ev\\"il\\\\",outcome="line\\nbreak"} 2'
+
+
+def test_invalid_unmodeled_secret_names_are_counted_not_echoed(tmp_path: Path):
+    sub = _substrate(
+        tmp_path, refs={"B_KEY": REF_B_OLD, "OTHER": REF_UNMODELED, "bad name\n{x}": REF_A}
+    )
+    svc, _, _ = _service(tmp_path, substrate=sub)
+    result = svc.reconcile(mode="report")
+    drift = _by_field(result["drift"])
+    assert drift["secretBinding:BEAST_HARNESS_OP_REF_OTHER"]["status"] == "unmodeled"
+    invalid = drift["secretBinding:invalid-name"]
+    assert invalid["status"] == "invalid_name" and invalid["count"] == 1
+    assert "bad name" not in json.dumps(result)
+
+
+def test_ident_validator_rejects_a_trailing_newline():
+    from beast_harness.operations import _IDENT_RE, _is_ident
+
+    assert _is_ident("pkg-1", _IDENT_RE)
+    assert not _is_ident("pkg-1\n", _IDENT_RE)
+
+
+def test_runner_malformed_dry_run_json_is_a_runner_error_without_echo():
+    runner_mod = _load_runner()
+    for bad in ('{"docker_run_args": [SECRET', "[1, 2]", ""):
+        with pytest.raises(runner_mod.RunnerError) as info:
+            runner_mod.parse_deploy_dry_run(bad)
+        assert "SECRET" not in str(info.value)
+        assert info.value.__cause__ is None
+
+
+def test_metrics_needs_a_bearer_and_accepts_a_scrape_only_token(tmp_path: Path):
+    scrape = "metrics-token-" + "m" * 32
+    app = build_streamable_http_app(
+        _substrate(tmp_path), auth_token=REQUESTER, metrics_token=scrape
+    )
+    with TestClient(app) as client:
+        assert client.get("/metrics").status_code == 401
+        assert client.get("/metrics", headers={"Authorization": "Bearer nope"}).status_code == 401
+        ok = client.get("/metrics", headers={"Authorization": f"Bearer {scrape}"})
+        assert ok.status_code == 200 and "beast_harness_up 1" in ok.text
+        as_requester = client.get("/metrics", headers={"Authorization": f"Bearer {REQUESTER}"})
+        assert as_requester.status_code == 200
+        # The scrape token opens /metrics only, never the requester MCP endpoint.
+        scrape_on_mcp = {**_MCP_HEADERS, "Authorization": f"Bearer {scrape}"}
+        assert client.post("/mcp", json=_INIT, headers=scrape_on_mcp).status_code == 401
+        assert client.get("/healthz").status_code == 200
+    public = build_streamable_http_app(
+        _substrate(tmp_path), auth_token=REQUESTER, metrics_public=True
+    )
+    with TestClient(public) as client:
+        assert client.get("/metrics").status_code == 200
+    with pytest.raises(ValueError, match="metrics token"):
+        build_streamable_http_app(_substrate(tmp_path), auth_token=REQUESTER, metrics_token="x")
+    for same in (REQUESTER, OPERATOR):
+        with pytest.raises(ValueError, match="metrics token must differ"):
+            build_streamable_http_app(
+                _substrate(tmp_path),
+                auth_token=REQUESTER,
+                operator_token=OPERATOR,
+                metrics_token=same,
+            )
+    from beast_harness.secrets import SCRUBBED_DRIVER_ENV_KEYS
+
+    assert {"BEAST_HARNESS_METRICS_TOKEN", "BEAST_HARNESS_METRICS_TOKEN_FILE"} <= (
+        SCRUBBED_DRIVER_ENV_KEYS
+    )
+
+
+@pytest.mark.asyncio
+async def test_ops_tools_never_occupy_the_default_thread_pool(tmp_path: Path):
+    import asyncio
+    import threading
+
+    from beast_harness import mcp_server
+
+    svc, _, _ = _service(tmp_path)
+    release = threading.Event()
+    seen: list[str] = []
+
+    def slow_reconcile(**_kwargs):
+        seen.append(threading.current_thread().name)
+        release.wait(5)
+        return {"ok": True}
+
+    svc.reconcile = slow_reconcile  # type: ignore[method-assign]
+    ops = mcp_server.build_ops_mcp_server(svc)
+    calls = [
+        asyncio.create_task(ops.call_tool("harness_reconcile", {}))
+        for _ in range(mcp_server.OPS_MAX_WORKERS + 3)
+    ]
+    try:
+        await asyncio.sleep(0.2)
+        # The default pool stays free: a to_thread call (what peer_inbox uses) runs at once.
+        name = await asyncio.wait_for(
+            asyncio.to_thread(lambda: threading.current_thread().name), 1.0
+        )
+        assert not name.startswith("bh-ops")
+        assert seen and all(n.startswith("bh-ops") for n in seen)
+        assert len(seen) <= mcp_server.OPS_MAX_WORKERS
+    finally:
+        release.set()
+        await asyncio.gather(*calls)

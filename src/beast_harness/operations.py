@@ -26,6 +26,7 @@ import hashlib
 import hmac
 import ipaddress
 import json
+import logging
 import os
 import re
 import threading
@@ -41,7 +42,10 @@ from urllib.parse import urlparse
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 from beast_harness.secrets import ChainedSecretProvider
+from beast_harness.telemetry import _format_labels
 from beast_harness.types import HarnessError, ensure_directory
+
+logger = logging.getLogger(__name__)
 
 TARGET_GRAPH_ID = "urn:eudorus:beast-harness-zane-deployment"
 BHZD = "urn:eudorus:beast-harness-zane-deployment:"
@@ -154,7 +158,7 @@ def mint_modelops_service_token(
     fields = (key_id, subject, runtime, session_id, audience)
     if not all(f.strip() for f in fields):
         raise OperationsError("ModelOps key id, subject, runtime, session and audience required.")
-    if not _SESSION_ID_RE.match(session_id.strip()):
+    if not _SESSION_ID_RE.fullmatch(session_id.strip()):
         raise OperationsError("ModelOps session id must match [A-Za-z0-9._:/-]{1,128}.")
     if ttl_seconds <= 0:
         raise OperationsError("ModelOps token TTL must be positive.")
@@ -196,11 +200,18 @@ class ModelOpsReaderConfig:
     timeout_seconds: float = 30.0
 
     def __post_init__(self) -> None:
-        parsed = urlparse(self.base_url)
-        loopback_http = parsed.scheme == "http" and _is_loopback(parsed.hostname)
+        try:
+            parsed = urlparse(self.base_url)
+            hostname = parsed.hostname
+            username, password = parsed.username, parsed.password
+            parsed.port  # noqa: B018 - raises ValueError on a malformed port
+        except ValueError:
+            # Fixed text: a malformed URL is never echoed (it may carry credentials).
+            raise OperationsError("BEAST_HARNESS_MODELOPS_URL is not a valid URL.") from None
+        loopback_http = parsed.scheme == "http" and _is_loopback(hostname)
         if not ((parsed.scheme == "https" and parsed.netloc) or loopback_http):
             raise OperationsError("BEAST_HARNESS_MODELOPS_URL must be an https:// URL.")
-        if parsed.username or parsed.password or parsed.query or parsed.fragment:
+        if username or password or parsed.query or parsed.fragment:
             raise OperationsError("BEAST_HARNESS_MODELOPS_URL must not carry credentials.")
         if self.environment not in {"production", "development"}:
             raise OperationsError("BEAST_HARNESS_MODELOPS_ENVIRONMENT is unsupported.")
@@ -555,13 +566,29 @@ def compute_drift(
         items.append(
             {"field": f"secretBinding:{env_var}", "category": "in_place", "status": status}
         )
+    invalid_unmodeled = 0
     for name in sorted(live_names - modeled_names):
+        if not _ENV_VAR_RE.fullmatch(f"{OP_REF_ENV_PREFIX}{name}"):
+            # Deployer-set BEAST_HARNESS_OP_REFS keys are free text: one that is not a valid
+            # env-var name is counted, never echoed into a report or receipt.
+            invalid_unmodeled += 1
+            continue
         items.append(
             {
                 "field": f"secretBinding:{OP_REF_ENV_PREFIX}{name}",
                 "category": "in_place",
                 "status": "unmodeled",
                 "detail": "kept: a reconcile never removes a reference the model does not declare",
+            }
+        )
+    if invalid_unmodeled:
+        items.append(
+            {
+                "field": "secretBinding:invalid-name",
+                "category": "in_place",
+                "status": "invalid_name",
+                "count": invalid_unmodeled,
+                "detail": "unmodeled reference names that are not valid env-var names (not shown)",
             }
         )
 
@@ -694,7 +721,7 @@ def _is_iso_timestamp(value: Any) -> bool:
 
 
 def _is_ident(value: Any, pattern: re.Pattern[str]) -> bool:
-    return isinstance(value, str) and bool(pattern.match(value))
+    return isinstance(value, str) and bool(pattern.fullmatch(value))
 
 
 def _valid_history_entry(entry: Any) -> bool:
@@ -1011,6 +1038,7 @@ class ReconcileService:
         self._env = env
         self._lock = threading.Lock()
         self._metrics_cache: tuple[float, list[str]] | None = None
+        self._config_error: str | None = None
 
     @classmethod
     def from_substrate(
@@ -1026,7 +1054,14 @@ class ReconcileService:
         else:
             root = Path.home() / ".beast-harness" / "ops"
         ledger = OpsReceiptLedger(root)
-        config = ModelOpsReaderConfig.from_env(source)
+        config_error: str | None = None
+        try:
+            config = ModelOpsReaderConfig.from_env(source)
+        except OperationsError as exc:
+            # A bad ModelOps setting disables only the reconcile tool, never server start:
+            # the review and peer services keep running and reconcile says why.
+            logger.error("ModelOps reader disabled: %s", exc)
+            config, config_error = None, str(exc)
         reader: ModelOpsDeploymentReader | None = None
         secrets: ChainedSecretProvider | None = getattr(substrate, "secrets", None)
         if config is not None and secrets is not None:
@@ -1041,7 +1076,9 @@ class ReconcileService:
                 return raw.encode("utf-8")
 
             reader = ModelOpsDeploymentReader(config, signing_key=_signing_key)
-        return cls(substrate=substrate, ledger=ledger, reader=reader, env=source)
+        service = cls(substrate=substrate, ledger=ledger, reader=reader, env=source)
+        service._config_error = config_error
+        return service
 
     def _base_receipt(self, tool: str, receipt_id: str, peer: str | None) -> dict[str, Any]:
         return {"receipt_id": receipt_id, "tool": tool, "caller": "operator", "peer": peer}
@@ -1067,6 +1104,10 @@ class ReconcileService:
                 raise OperationsError(f"mode must be one of {list(RECONCILE_MODES)}.")
             if not isinstance(request_replacement, bool):
                 raise OperationsError("request_replacement must be a boolean.")
+            if self._reader is None and self._config_error is not None:
+                raise OperationsNotConfiguredError(
+                    f"ModelOps reader disabled by invalid configuration: {self._config_error}"
+                )
             if self._reader is None:
                 raise OperationsNotConfiguredError(
                     "ModelOps reader not configured (BEAST_HARNESS_MODELOPS_URL, "
@@ -1280,9 +1321,8 @@ class ReconcileService:
             "# TYPE beast_harness_ops_calls_recent gauge",
         ]
         for (tool, outcome), count in sorted(self.ledger.outcome_counts().items()):
-            lines.append(
-                f'beast_harness_ops_calls_recent{{tool="{tool}",outcome="{outcome}"}} {count}'
-            )
+            labels = _format_labels((("tool", str(tool)), ("outcome", str(outcome))))
+            lines.append(f"beast_harness_ops_calls_recent{labels} {count}")
         open_count = len(
             # Unreadable requests block new ones too, so they count as open here as well.
             [r for r in self.ledger.replacements() if r.get("status") in _OPEN_STATES]
