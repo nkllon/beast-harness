@@ -7,6 +7,7 @@ import hashlib
 import hmac
 import importlib.util
 import json
+import os
 import stat
 import subprocess
 import sys
@@ -670,6 +671,12 @@ class _FakeOpsClient:
         self.calls.append((tool, arguments))
         if tool == "harness_ops_replacements":
             return {"ok": True, "replacements": self.by_status.get(arguments["status"], [])}
+        if tool == "harness_ops_update_replacement":
+            # The server's own allowlist: a reason or exit status it rejects fails here too.
+            from beast_harness.operations import _REPLACEMENT_TRANSITIONS, replacement_detail
+
+            assert any(arguments["status"] in to for to in _REPLACEMENT_TRANSITIONS.values())
+            replacement_detail(deploy_rc=arguments.get("deploy_rc"), reason=arguments.get("reason"))
         return {"ok": True}
 
     def updates(self) -> list[dict[str, Any]]:
@@ -717,12 +724,14 @@ def _fake_run(
             return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
         if "--dry-run" in cmd:
             image = model_after if (state["deployed"] and model_after) else model_image
-            out = json.dumps(
-                {
-                    "receipt": {"package_id": "pkg-1", "source_commit": MODEL_SHA},
-                    "docker_run_args": ["docker", "run", "-d", "--name", "harness", image],
-                }
-            )
+            dry = {
+                "receipt": {"package_id": "pkg-1", "source_commit": MODEL_SHA},
+                "docker_run_args": ["docker", "run", "-d", "--name", "harness", image],
+            }
+            if kwargs.get("cwd") is not None:
+                # Every test runner locks <eudorus_root>/runner.lock: the modeled host lock.
+                dry["host_lock_file"] = str(Path(kwargs["cwd"]) / "runner.lock")
+            out = json.dumps(dry)
             return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
         state["deployed"] = True
         if deploy_rc == 0:
@@ -817,13 +826,16 @@ def test_runner_execute_claims_deploys_through_eudorus_path_and_records_outcome(
     result = runner.run_once()
     assert result["status"] == "completed"
     deploys = [c for c in log if c[0].endswith("beast-harness-zane-deploy.sh")]
-    assert [c for c in deploys if "--dry-run" not in c] == [
-        [
-            str(tmp_path / "ops/beast-harness/zane/beast-harness-zane-deploy.sh"),
-            "--environment",
-            "production",
-        ]
+    real = [c for c in deploys if "--dry-run" not in c]
+    assert len(real) == 1
+    assert real[0][:5] == [
+        str(tmp_path / "ops/beast-harness/zane/beast-harness-zane-deploy.sh"),
+        "--environment",
+        "production",
+        "--expect-package-id",
+        "pkg-1",
     ]
+    assert real[0][5] == "--held-lock-fd" and real[0][6].isdigit()
     updates = client.updates()
     assert [u["status"] for u in updates] == ["claimed", "completed"]
     assert updates[1] == {"request_id": "ops-" + "a" * 20, "status": "completed", "deploy_rc": 0}
@@ -833,7 +845,7 @@ def test_runner_execute_claims_deploys_through_eudorus_path_and_records_outcome(
     assert "op://x/y/z" not in json.dumps(result)
 
     failing = _FakeOpsClient([_request()])
-    run_fail, _ = _fake_run("img:new", "sha256:old", deploy_rc=3)
+    run_fail, _ = _fake_run("img:new", "sha256:old", deploy_rc=2)
     runner_fail = runner_mod.ReconcileRunner(
         client=failing,
         eudorus_root=tmp_path,
@@ -847,6 +859,7 @@ def test_runner_execute_claims_deploys_through_eudorus_path_and_records_outcome(
     )
     runner_fail._wait_healthy = lambda: True  # type: ignore[method-assign]
     assert runner_fail.run_once()["status"] == "failed"
+    assert failing.updates()[-1]["reason"] == "deploy_failed"
 
     # The model moved while the deploy ran: the old request is superseded, not completed.
     moved = _FakeOpsClient([_request()])
@@ -1277,11 +1290,13 @@ def test_deploy_inherits_the_host_lock_and_runtime_reference_is_validated(tmp_pa
     runner.run_once()
     assert seen and seen[0] and isinstance(seen[0][0], int)
 
+    # The lock directory is created when missing; a path through a regular file cannot be.
+    (tmp_path / "not-a-dir").write_text("")
     with pytest.raises(runner_mod.RunnerError, match="Cannot open the runner lock"):
         runner_mod.ReconcileRunner(
             client=client,
             eudorus_root=tmp_path,
-            lock_file=tmp_path / "missing" / "runner.lock",
+            lock_file=tmp_path / "not-a-dir" / "runner.lock",
             environment="production",
             base_url="http://127.0.0.1:1",
             execute=False,
@@ -1539,3 +1554,141 @@ async def test_driver_disabled_while_a_followup_is_prepared_is_not_dispatched(tm
     with pytest.raises(CapabilityValidationError, match="disabled by the operator"):
         await sub.send(session_id="bh-x", prompt="again")
     assert sent == []
+
+
+def test_runner_refuses_a_lock_that_is_not_the_modeled_host_lock(tmp_path: Path):
+    runner_mod = _load_runner()
+    client = _FakeOpsClient([_request()])
+    base_run, log = _fake_run("img:new", "sha256:old")
+
+    def run(cmd, **kwargs):
+        proc = base_run(cmd, **kwargs)
+        if "--dry-run" in cmd:
+            data = json.loads(proc.stdout)
+            data["host_lock_file"] = str(tmp_path / "modeled.lock")
+            proc = subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(data), stderr="")
+        return proc
+
+    runner = runner_mod.ReconcileRunner(
+        client=client,
+        eudorus_root=tmp_path,
+        lock_file=tmp_path / "runner.lock",
+        environment="production",
+        base_url="http://127.0.0.1:1",
+        execute=True,
+        run=run,
+        log=lambda _m: None,
+        log_dir=tmp_path / "logs",
+    )
+    with pytest.raises(runner_mod.RunnerError, match="not the modeled host lock"):
+        runner.run_once()
+    assert client.updates() == []
+    assert not [c for c in log if c[0].endswith("deploy.sh") and "--dry-run" not in c]
+
+
+def test_runner_records_a_refused_deploy_and_passes_the_held_lock(tmp_path: Path):
+    runner_mod = _load_runner()
+    client = _FakeOpsClient([_request()])
+    lock = tmp_path / "modeled.lock"
+    base_run, log = _fake_run("img:new", "sha256:old", deploy_rc=runner_mod.DEPLOY_REFUSED_RC)
+    seen_fds: list[tuple[int, ...]] = []
+
+    def run(cmd, **kwargs):
+        proc = base_run(cmd, **kwargs)
+        if "--dry-run" in cmd:
+            data = json.loads(proc.stdout)
+            data["host_lock_file"] = str(lock)
+            proc = subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(data), stderr="")
+        elif str(cmd[0]).endswith("deploy.sh"):
+            seen_fds.append(tuple(kwargs.get("pass_fds", ())))
+            fd = int(cmd[cmd.index("--held-lock-fd") + 1])
+            assert os.fstat(fd).st_ino == os.stat(lock).st_ino
+        return proc
+
+    runner = runner_mod.ReconcileRunner(
+        client=client,
+        eudorus_root=tmp_path,
+        lock_file=lock,
+        environment="production",
+        base_url="http://127.0.0.1:1",
+        execute=True,
+        run=run,
+        log=lambda _m: None,
+        log_dir=tmp_path / "logs",
+    )
+
+    def _no_wait() -> bool:
+        raise AssertionError("a refused deploy changed nothing: no health wait")
+
+    runner._wait_healthy = _no_wait  # type: ignore[method-assign]
+    result = runner.run_once()
+    assert result["status"] == "failed"
+    assert client.updates()[-1]["reason"] == "deploy_refused"
+    assert len(seen_fds) == 1
+    deploy_cmd = next(c for c in log if c[0].endswith("deploy.sh") and "--dry-run" not in c)
+    assert seen_fds[0] == (int(deploy_cmd[deploy_cmd.index("--held-lock-fd") + 1]),)
+    # Nothing changed, so the runner did not wait for health or reconnect.
+    assert client.connects == 0
+
+
+def test_runner_execute_refuses_a_deploy_that_reports_no_host_lock(tmp_path: Path):
+    runner_mod = _load_runner()
+    stale = _request(status="claimed", updated_at="2000-01-01T00:00:00Z")
+    client = _FakeOpsClient([], claimed=[stale])
+    base_run, log = _fake_run("img:new", "sha256:old")
+
+    def run(cmd, **kwargs):
+        proc = base_run(cmd, **kwargs)
+        if "--dry-run" in cmd:
+            data = json.loads(proc.stdout)
+            data.pop("host_lock_file", None)
+            proc = subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(data), stderr="")
+        return proc
+
+    runner = runner_mod.ReconcileRunner(
+        client=client,
+        eudorus_root=tmp_path,
+        lock_file=tmp_path / "runner.lock",
+        environment="production",
+        base_url="http://127.0.0.1:1",
+        execute=True,
+        run=run,
+        log=lambda _m: None,
+        log_dir=tmp_path / "logs",
+    )
+    with pytest.raises(runner_mod.RunnerError, match="predates the modeled host lock"):
+        runner.run_once()
+    # Checked first: not even a stale-claim failure was written.
+    assert client.updates() == []
+
+
+def test_runner_refused_deploy_after_the_model_moved_is_superseded(tmp_path: Path):
+    runner_mod = _load_runner()
+    client = _FakeOpsClient([_request()])
+    run, _ = _fake_run(
+        "img:new", "sha256:old", deploy_rc=runner_mod.DEPLOY_REFUSED_RC, model_after="img:newer"
+    )
+    runner = runner_mod.ReconcileRunner(
+        client=client,
+        eudorus_root=tmp_path,
+        lock_file=tmp_path / "runner.lock",
+        environment="production",
+        base_url="http://127.0.0.1:1",
+        execute=True,
+        run=run,
+        log=lambda _m: None,
+        log_dir=tmp_path / "logs",
+    )
+
+    def _no_wait() -> bool:
+        raise AssertionError("a refused deploy changed nothing: no health wait")
+
+    runner._wait_healthy = _no_wait  # type: ignore[method-assign]
+    result = runner.run_once()
+    assert result["status"] == "superseded"
+    assert client.updates()[-1] == {
+        "request_id": "ops-" + "a" * 20,
+        "status": "superseded",
+        "reason": "model_moved",
+        "deploy_rc": runner_mod.DEPLOY_REFUSED_RC,
+    }

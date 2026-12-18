@@ -950,6 +950,7 @@ class OpsReceiptLedger:
 REPLACEMENT_REASONS = frozenset(
     {
         "deploy_failed",
+        "deploy_refused",
         "health_timeout",
         "image_revision_unavailable",
         "model_moved",
