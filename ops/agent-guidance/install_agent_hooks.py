@@ -24,8 +24,8 @@ With --kiro (opt in, because Kiro CLI hooks live in an agent config):
 No credentials are read or written. Antigravity IDE has no hook mechanism we could
 verify; it gets the GEMINI.md block and is covered by the unacked-doorbell alert.
 
-Mid-turn doorbells need no extra hook: the installed session-start hook tells Claude Code
-and Codex sessions to keep ``beast-peer watch`` running as a background task (see
+Mid-turn doorbells need no extra hook: the installed session-start hook tells Claude Code,
+Codex and Antigravity sessions to keep ``beast-peer watch`` running as a background task (see
 beast-peers.md). Re-running this installer updates ~/.local/bin/beast-peer and the
 guidance block; the hook commands themselves are unchanged.
 """

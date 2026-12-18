@@ -1237,3 +1237,13 @@ def test_watch_against_a_server_without_long_poll_does_not_spin(
     # by the deadline), so an old server is asked about once a minute, never in a loop.
     assert calls and len(sleeps) == len(calls)
     assert all(s == 60.0 for s in sleeps[:-1])
+
+
+def test_watch_instruction_only_for_families_whose_background_tasks_we_know() -> None:
+    pid = "antigravity-x-00000000"
+    ag = beast_peer.watch_instruction("antigravity", pid)
+    assert f"beast-peer watch --as {pid}" in ag and "WaitMsBeforeAsync 500" in ag
+    assert "run_in_background" in beast_peer.watch_instruction("claude-code", pid)
+    assert "background terminal" in beast_peer.watch_instruction("codex", pid)
+    assert beast_peer.watch_instruction("kiro", pid) == ""
+    assert beast_peer.watch_instruction("other", pid) == ""

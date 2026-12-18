@@ -652,8 +652,8 @@ def render_doorbells(
 def watch_instruction(family: str, peer_id: str) -> str:
     """How this family keeps a doorbell watcher running, so a ring reaches it mid-turn.
 
-    Only families whose background-task behaviour we know get one; the others keep the
-    prompt hooks until their own answer on nkllon/beast-harness#8 says how theirs work.
+    Only families whose background-task behaviour we know get one (Antigravity from its
+    own answer on nkllon/beast-harness#8); Kiro keeps the prompt hooks until it answers.
     """
     cmd = f"beast-peer watch --as {peer_id}"
     if family == "claude-code":
@@ -665,6 +665,14 @@ def watch_instruction(family: str, peer_id: str) -> str:
         how = (
             "start it now in a background terminal and keep working; look at that terminal "
             "between steps. When it has exited it has printed a doorbell"
+        )
+    elif family == "antigravity":
+        # From Antigravity's own answer on nkllon/beast-harness#8: a backgrounded
+        # run_command wakes the agent with its output when it exits, mid-turn or idle.
+        how = (
+            "in the Antigravity IDE start it now with run_command and WaitMsBeforeAsync 500 "
+            "(not as a daemon). You are woken with its output when it exits, even mid-turn; "
+            "after an IDE restart start it again (manage_task list shows whether it runs)"
         )
     else:
         return ""
