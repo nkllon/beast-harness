@@ -428,6 +428,35 @@ def _extract_turn_events_and_answer(
     return answer, audit_events, error_detail
 
 
+def _claude_usage_event(msg: Any) -> dict[str, Any] | None:
+    """Token usage and cost from a Claude SDK ResultMessage, as a token_usage audit event."""
+    raw = getattr(msg, "usage", None)
+    event: dict[str, Any] = {"type": "token_usage"}
+    if isinstance(raw, dict):
+
+        def _count(key: str) -> int | None:
+            value = raw.get(key)
+            if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+                return value
+            return None
+
+        fresh = _count("input_tokens")
+        cache_read = _count("cache_read_input_tokens")
+        cache_write = _count("cache_creation_input_tokens")
+        if fresh is not None or cache_read is not None or cache_write is not None:
+            # Same meaning as OpenAI's input_tokens: every input token, cached ones included.
+            event["input_tokens"] = (fresh or 0) + (cache_read or 0) + (cache_write or 0)
+        if cache_read is not None:
+            event["cached_input_tokens"] = cache_read
+        output = _count("output_tokens")
+        if output is not None:
+            event["output_tokens"] = output
+    cost = getattr(msg, "total_cost_usd", None)
+    if isinstance(cost, int | float) and not isinstance(cost, bool) and cost >= 0:
+        event["cost_usd"] = float(cost)
+    return event if len(event) > 1 else None
+
+
 class ClaudeManagedDriver:
     """Anthropic Managed Agents cloud container driver (/v1/sessions + SSE)."""
 
@@ -1474,6 +1503,9 @@ class ClaudeSdkDriver:
                                 }
                             )
                 elif isinstance(msg, cas.ResultMessage):
+                    usage_ev = _claude_usage_event(msg)
+                    if usage_ev is not None:
+                        audit_events.append(usage_ev)
                     if msg.session_id:
                         resolved_session_id = str(msg.session_id)
                         if initial_session_id and resolved_session_id != initial_session_id:

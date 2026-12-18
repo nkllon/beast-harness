@@ -451,6 +451,15 @@ class _HistogramSeries:
                 self.counts[idx] += 1
 
 
+_REVIEW_REFUSAL_REASONS = (
+    "missing_pr",
+    "round_cap",
+    "not_delta",
+    "head_session_cap",
+    "daily_budget",
+)
+
+
 class MetricsRegistry:
     """Thread-safe in-process Prometheus exposition registry (metadata-only)."""
 
@@ -461,6 +470,12 @@ class MetricsRegistry:
         self._sessions_active: dict[str, int] = {}
         self._driver_turn_durations: dict[tuple[str, str], _HistogramSeries] = {}
         self._driver_retries: dict[tuple[str, str], int] = {}
+        self._review_tokens: dict[tuple[str, str, str], int] = {}
+        self._review_credits: dict[tuple[str, str], float] = {}
+        self._review_tool_calls: dict[tuple[str, str], int] = {}
+        self._review_usage_missing: dict[str, int] = {}
+        self._review_rounds: dict[str, int] = {}
+        self._review_refusals: dict[str, int] = {}
         self._collectors: dict[str, Callable[[], list[str]]] = {}
 
     def register_collector(self, name: str, collector: Callable[[], list[str]]) -> None:
@@ -483,6 +498,12 @@ class MetricsRegistry:
             self._sessions_active.clear()
             self._driver_turn_durations.clear()
             self._driver_retries.clear()
+            self._review_tokens.clear()
+            self._review_credits.clear()
+            self._review_tool_calls.clear()
+            self._review_usage_missing.clear()
+            self._review_rounds.clear()
+            self._review_refusals.clear()
 
     def register_endpoint(self, endpoint: str) -> None:
         cleaned = endpoint.strip()
@@ -534,6 +555,83 @@ class MetricsRegistry:
         with self._lock:
             key = (ep, rsn)
             self._driver_retries[key] = self._driver_retries.get(key, 0) + 1
+
+    def record_review_usage(self, *, endpoint: str, model: str, usage: Mapping[str, Any]) -> None:
+        """Add one finished review session's normalized usage (beast_harness.usage, #14)."""
+        ep = (endpoint or "unknown").strip()
+        mdl = (model or "default").strip()
+        token_kinds = (
+            ("input", "input_tokens"),
+            ("cached_input", "cached_input_tokens"),
+            ("output", "output_tokens"),
+            ("reasoning", "reasoning_tokens"),
+        )
+        with self._lock:
+            reported = False
+            for kind, key in token_kinds:
+                value = usage.get(key)
+                if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+                    tkey = (ep, mdl, kind)
+                    self._review_tokens[tkey] = self._review_tokens.get(tkey, 0) + value
+                    reported = True
+            credits = usage.get("credits")
+            if isinstance(credits, int | float) and not isinstance(credits, bool):
+                ckey = (ep, mdl)
+                self._review_credits[ckey] = self._review_credits.get(ckey, 0.0) + float(credits)
+                reported = True
+            calls = usage.get("tool_calls")
+            if isinstance(calls, int) and not isinstance(calls, bool):
+                ckey = (ep, mdl)
+                self._review_tool_calls[ckey] = self._review_tool_calls.get(ckey, 0) + calls
+            if not reported:
+                self._review_usage_missing[ep] = self._review_usage_missing.get(ep, 0) + 1
+
+    def inc_review_round_started(self, round_number: int) -> None:
+        key = str(int(round_number))
+        with self._lock:
+            self._review_rounds[key] = self._review_rounds.get(key, 0) + 1
+
+    def inc_review_refusal(self, reason: str) -> None:
+        rsn = (reason or "unknown").strip()
+        with self._lock:
+            self._review_refusals[rsn] = self._review_refusals.get(rsn, 0) + 1
+
+    def _review_lines(self) -> list[str]:
+        lines: list[str] = []
+
+        def _header(name: str, help_text: str, kind: str = "counter") -> None:
+            lines.append(f"# HELP {name} {help_text}")
+            lines.append(f"# TYPE {name} {kind}")
+
+        name = "beast_harness_review_tokens_total"
+        _header(name, "Model tokens used by finished independent review sessions (#14).")
+        for (ep, mdl, kind), count in sorted(self._review_tokens.items()):
+            lbl = _format_labels((("endpoint", ep), ("model", mdl), ("kind", kind)))
+            lines.append(f"{name}{lbl} {count}")
+        name = "beast_harness_review_credits_total"
+        _header(name, "Metering credits (Kiro) used by finished independent review sessions.")
+        for (ep, mdl), credits in sorted(self._review_credits.items()):
+            lbl = _format_labels((("endpoint", ep), ("model", mdl)))
+            lines.append(f"{name}{lbl} {round(credits, 6)}")
+        name = "beast_harness_review_tool_calls_total"
+        _header(name, "Tool calls made by finished independent review sessions.")
+        for (ep, mdl), count in sorted(self._review_tool_calls.items()):
+            lbl = _format_labels((("endpoint", ep), ("model", mdl)))
+            lines.append(f"{name}{lbl} {count}")
+        name = "beast_harness_review_usage_missing_total"
+        _header(name, "Finished review sessions whose driver reported no token or credit usage.")
+        for ep, count in sorted(self._review_usage_missing.items()):
+            lines.append(f"{name}{_format_labels((('endpoint', ep),))} {count}")
+        name = "beast_harness_review_rounds_started_total"
+        _header(name, "Review sessions admitted by the per-PR round cap, by round number.")
+        for rnd, count in sorted(self._review_rounds.items()):
+            lines.append(f"{name}{_format_labels((('round', rnd),))} {count}")
+        name = "beast_harness_review_refusals_total"
+        _header(name, "Reviews refused by a spend or round cap, by reason (fail closed).")
+        for rsn in sorted(set(self._review_refusals) | set(_REVIEW_REFUSAL_REASONS)):
+            count = self._review_refusals.get(rsn, 0)
+            lines.append(f"{name}{_format_labels((('reason', rsn),))} {count}")
+        return lines
 
     def render_prometheus_text(self) -> str:
         lines: list[str] = []
@@ -598,6 +696,7 @@ class MetricsRegistry:
             for (endpoint, reason), count in sorted(self._driver_retries.items()):
                 lbl = _format_labels((("endpoint", endpoint), ("reason", reason)))
                 lines.append(f"beast_harness_driver_retries_total{lbl} {count}")
+            lines.extend(self._review_lines())
             collectors = list(self._collectors.items())
 
         for name, collector in collectors:

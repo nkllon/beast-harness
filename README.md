@@ -16,13 +16,41 @@ uv sync --extra all --extra dev
 
 ## Entrypoints
 
-- `beast-harness-mcp` — Stdio/SSE Model Context Protocol server (`harness_discover`, `harness_start`, `harness_send`, `harness_status`, `harness_wait`, `harness_result`, `harness_cancel`, `harness_review`).
+- `beast-harness-mcp` — Stdio/SSE Model Context Protocol server (`harness_discover`, `harness_start`, `harness_send`, `harness_status`, `harness_wait`, `harness_result`, `harness_cancel`, `harness_review`, `harness_review_spend`).
 - Interactive peer tools on the same server: `peer_register`, `peer_heartbeat`, `peer_notify`, `peer_inbox`, `peer_ack` (see below).
 - `beast-harness-bridge` — Hosts any local/cloud `HarnessDriver` as a live capability-announcing node on the Beast Network (`beast-mailbox-core` + Redis Streams).
 
 ## `/metrics` authentication
 
 `/healthz` is open. `/metrics` needs a bearer whenever the server has one: either the requester bearer or a scrape-only token set with `BEAST_HARNESS_METRICS_TOKEN` or `BEAST_HARNESS_METRICS_TOKEN_FILE` (at least 32 characters, different from both the requester and the operator token; both names are scrubbed from driver environments). The scrape-only token opens `/metrics` and nothing else. Give it to Prometheus through `authorization: {type: Bearer, credentials_file: ...}` on the scrape job. A scraper without it gets `401` and the target shows as down. `BEAST_HARNESS_METRICS_PUBLIC=1` serves `/metrics` without authentication (logged as a warning at startup): use it only on a tailnet-bound listener while a scraper is moved over. Without any auth token (`--allow-unauthenticated`, local dev) `/metrics` stays open.
+
+## Review spend and caps (#14)
+
+Every session's model spend is in `session.usage`, worked out from its audit events. Fields a driver does not report are left out. The fields are:
+- `input_tokens`, `cached_input_tokens`, `output_tokens` and `reasoning_tokens`, from Codex `thread/tokenUsage/updated` and from Claude `ResultMessage.usage`;
+- `credits`, from Kiro `meteringUsage`;
+- `cost_usd`, from Claude;
+- `tool_calls`.
+
+`harness_review_spend(review_pr)` adds them up across a whole PR, round by round.
+
+Independent reviews of a repository are capped before any worktree is built or any model is called. A refused review fails with `ReviewBudgetError`, which names the cap.
+- **`review_pr`.** Pass `review_pr="owner/repo#N"`. Without it the review is refused.
+- **Rounds.** A PR gets at most `BEAST_HARNESS_REVIEW_MAX_ROUNDS` (default 2) review rounds. A round is one distinct reviewed head; several families reviewing the same head count as one round.
+- **Delta rule.** Every round after the first must pass `base_ref` set to the previous round's head.
+- **Sessions per head.** One head gets at most `BEAST_HARNESS_REVIEW_MAX_SESSIONS_PER_HEAD` (default 3) sessions.
+- **Rolling budget.** Each endpoint has a rolling 24-hour budget, kept in the unit that endpoint reports. Set it with `BEAST_HARNESS_REVIEW_BUDGETS`, a JSON object such as `{"codex-app-server": {"tokens": 3000000}, "kiro-cli": {"credits": 60}}` (those are also the defaults). Tokens are counted as non-cached input plus output. Once the budget is spent, new reviews on that endpoint are refused.
+
+A malformed setting stops the server at startup.
+
+`/metrics` exposes:
+- `beast_harness_review_tokens_total{endpoint,model,kind}`
+- `beast_harness_review_credits_total`
+- `beast_harness_review_tool_calls_total`
+- `beast_harness_review_usage_missing_total`
+- `beast_harness_review_rounds_started_total{round}`
+- `beast_harness_review_refusals_total{reason}`
+- `beast_harness_review_budget_used_ratio{endpoint,unit}`. Alert on this one at 0.8 or above.
 
 ## Interactive peers and doorbells
 

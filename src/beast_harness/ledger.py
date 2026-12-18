@@ -20,6 +20,7 @@ from beast_harness.types import (
     VerifiedRepoRef,
     ensure_directory,
 )
+from beast_harness.usage import usage_from_audit
 
 
 def _compute_audit_digest(audit_events: list[dict[str, Any]], state: RunState) -> str | None:
@@ -104,6 +105,7 @@ class SessionLedger:
         structured_raw = row["structured_output_json"]
         keys = set(row.keys())
         diag_raw = row["driver_diagnostics_json"] if "driver_diagnostics_json" in keys else None
+        audit_events = json.loads(row["audit_events_json"])
         return SessionRecord(
             session_id=row["session_id"],
             endpoint_id=row["endpoint_id"],
@@ -120,12 +122,13 @@ class SessionLedger:
             status=RunState(row["status"]),
             answer=row["answer"],
             structured_output=json.loads(structured_raw) if structured_raw is not None else None,
-            audit_events=json.loads(row["audit_events_json"]),
+            audit_events=audit_events,
             audit_digest=row["audit_digest"],
             error_detail=row["error_detail"],
             trace_id=row["trace_id"] if "trace_id" in keys else None,
             driver_phase=row["driver_phase"] if "driver_phase" in keys else None,
             driver_diagnostics=json.loads(diag_raw) if diag_raw else {},
+            usage=usage_from_audit(audit_events),
             created_at=datetime.fromisoformat(row["created_at"]),
             updated_at=datetime.fromisoformat(row["created_at"])
             if row["updated_at"] is None
@@ -170,6 +173,7 @@ class SessionLedger:
             trace_id=effective_trace_id,
             driver_phase=initial_run.driver_phase,
             driver_diagnostics=dict(initial_run.driver_diagnostics),
+            usage=usage_from_audit(initial_run.audit_events),
             created_at=now,
             updated_at=now,
         )
@@ -316,4 +320,17 @@ class SessionLedger:
                 "SELECT * FROM harness_sessions ORDER BY created_at DESC LIMIT ?",
                 (max(1, int(limit)),),
             ).fetchall()
+        return [self._row_to_record(r) for r in rows]
+
+    def list_sessions_since(
+        self, since: datetime, *, endpoint_id: str | None = None
+    ) -> list[SessionRecord]:
+        """Sessions created at or after ``since`` (optionally on one endpoint), oldest first."""
+        query = "SELECT * FROM harness_sessions WHERE created_at >= ?"
+        params: list[Any] = [since.astimezone(UTC).isoformat()]
+        if endpoint_id is not None:
+            query += " AND endpoint_id = ?"
+            params.append(endpoint_id)
+        with contextlib.closing(self._connect()) as conn:
+            rows = conn.execute(query + " ORDER BY created_at", params).fetchall()
         return [self._row_to_record(r) for r in rows]
