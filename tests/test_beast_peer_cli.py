@@ -1628,3 +1628,60 @@ def test_a_hook_whose_output_never_got_out_does_not_mark_doorbells_shown(
     _hook(env, "codex", "prompt", codex_dir)
     st = json.loads(state_file.read_text())
     assert st["shown_ids"] == [st["unread"][0]["doorbell_id"]]
+
+
+def test_shown_ids_always_match_what_was_queued(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The budget alarm can land anywhere: the record must match the output written."""
+    a, b = (
+        {"doorbell_id": f"db-{n:016x}", "from_peer": "claude-x-00000000", "url": COMMENT}
+        for n in (1, 2)
+    )
+    beast_peer._HOOK_OUTPUT.clear()
+    try:
+        # _hook computed [a, b] but the alarm fired before it queued anything: the
+        # fallback writes the earlier snapshot [a] and records exactly [a].
+        ctx = {"peer_id": "codex-x-00000000", "bells": [a], "shown": ["db-" + "0" * 15 + "2"]}
+        beast_peer._fallback_output(ctx, "plain", "prompt")
+        assert ctx["shown"] == [a["doorbell_id"]]
+        assert b["doorbell_id"] not in "".join(beast_peer._HOOK_OUTPUT)
+
+        # Output already queued by _hook: the fallback adds nothing and records nothing,
+        # since what _hook would have recorded never got set (a duplicate, not a miss).
+        ctx = {"peer_id": "codex-x-00000000", "bells": [a]}
+        beast_peer._fallback_output(ctx, "plain", "prompt")
+        assert "shown" not in ctx
+    finally:
+        beast_peer._HOOK_OUTPUT.clear()
+        beast_peer._HOOK_CONTEXT.clear()
+
+    # In _hook itself, shown is set only after _emit has queued the text.
+    order: list[str] = []
+    real_emit = beast_peer._emit
+
+    def emit(*args: object) -> None:
+        order.append("emit" if "shown" not in beast_peer._HOOK_CONTEXT else "late")
+        real_emit(*args)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(beast_peer, "_emit", emit)
+    pid = "codex-order-00000000"
+    beast_peer.save_state(
+        pid,
+        {
+            "peer_id": pid,
+            "family": "codex",
+            "label": "x",
+            "lease_id": "L",
+            "cwd": "/",
+            "unread": [a],
+            "last_poll": time.time(),
+        },
+    )
+    monkeypatch.setattr(beast_peer, "_read_hook_stdin", lambda: {"cwd": "/"})
+    monkeypatch.setattr(beast_peer, "default_peer_id", lambda *_a: pid)
+    args = argparse.Namespace(family="codex", event="prompt", format="plain", event_name="")
+    try:
+        beast_peer._hook(args)
+        assert order == ["emit"] and beast_peer._HOOK_CONTEXT["shown"] == [a["doorbell_id"]]
+    finally:
+        beast_peer._HOOK_OUTPUT.clear()
+        beast_peer._HOOK_CONTEXT.clear()

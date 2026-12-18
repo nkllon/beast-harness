@@ -820,8 +820,6 @@ def _hook(args: argparse.Namespace) -> None:
 
     bells = [b for b in bells if b["doorbell_id"] not in acked]
     parts = [render_doorbells(peer_id, bells)] if bells else []
-    if bells:  # recorded by cmd_hook only once the output has actually been written
-        _HOOK_CONTEXT["shown"] = [b["doorbell_id"] for b in bells[:MAX_HOOK_BELLS]]
     if args.event == "session-start":
         if not bells:
             parts.append(
@@ -833,6 +831,17 @@ def _hook(args: argparse.Namespace) -> None:
         if watch and state.get("lease_id"):  # watch needs the registration this hook made
             parts.append(watch)
     _emit(args.format, args.event, "\n".join(parts))
+    # Exactly what was just queued; cmd_hook records it only once the output is written.
+    # Set after _emit: an alarm in between costs a duplicate wake-up, never a hidden bell.
+    _HOOK_CONTEXT["shown"] = [b["doorbell_id"] for b in bells[:MAX_HOOK_BELLS]]
+
+
+def _fallback_output(ctx: dict[str, Any], fmt: str, event: str) -> None:
+    """After the work budget ran out: show the doorbells known so far, and only those."""
+    ctx.pop("shown", None)  # whatever _hook computed was not what gets written now
+    if ctx.get("bells") and not _HOOK_OUTPUT:
+        _emit(fmt, event, render_doorbells(ctx["peer_id"], ctx["bells"]))
+        ctx["shown"] = [b["doorbell_id"] for b in ctx["bells"][:MAX_HOOK_BELLS]]
 
 
 def _note_failure(peer_id: str, state: dict[str, Any], loaded_lease: Any) -> None:
@@ -880,8 +889,8 @@ def cmd_hook(args: argparse.Namespace) -> int:
     try:
         timed_out = _run_bounded(HOOK_BUDGET_SECONDS, _hook, args)
         ctx = dict(_HOOK_CONTEXT)
-        if timed_out and ctx.get("bells") and not _HOOK_OUTPUT:
-            _emit(args.format, args.event, render_doorbells(ctx["peer_id"], ctx["bells"]))
+        if timed_out:
+            _fallback_output(ctx, args.format, args.event)
         _run_bounded(OUTPUT_BUDGET_SECONDS, _flush_hook_output)
         if _HOOK_CONTEXT.get("flushed") and ctx.get("shown"):
             # Only doorbells that reached the agent count as shown: otherwise the watcher
@@ -1170,9 +1179,11 @@ def _record_shown(peer_id: str, ids: list[str]) -> None:
     """Best effort: a lost record costs a duplicate wake-up, never a missed doorbell."""
     with contextlib.suppress(Exception), _locked(peer_id, timeout=0.5):
         latest = load_state(peer_id)
+        before = _valid_ids(latest.get("shown_ids"))
         if latest:
             _shown(latest, ids)
-            save_state(peer_id, latest)
+            if latest["shown_ids"] != before:  # prompts re-show the same ones every turn
+                save_state(peer_id, latest)
 
 
 def _watch_ignore(peer_id: str) -> list[str]:
