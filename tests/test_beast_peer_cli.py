@@ -1117,7 +1117,7 @@ def _watch(env: dict[str, str], peer_id: str, cwd: Path, *extra: str) -> subproc
 @pytest.fixture()
 def http_env(env: dict[str, str], tmp_path: Path) -> Iterator[dict[str, str]]:
     """One live streamable-HTTP server, reached by every beast-peer process through a stdio
-    bridge, as in production. The recheck is 60 s, so only the push can wake a watcher fast.
+    bridge, as in production. The recheck is 30 s, so only the push can wake a watcher fast.
     """
     import socket
     import urllib.request
@@ -1125,7 +1125,7 @@ def http_env(env: dict[str, str], tmp_path: Path) -> Iterator[dict[str, str]]:
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
-    server_env = dict(env, BEAST_HARNESS_INBOX_RECHECK_SECONDS="60")
+    server_env = dict(env, BEAST_HARNESS_INBOX_RECHECK_SECONDS="30")
     server = subprocess.Popen(
         [
             sys.executable,
@@ -1168,7 +1168,7 @@ def test_a_ring_mid_turn_wakes_a_background_watcher(
     """A background watcher is woken by the ring itself, with no prompt hook in between.
 
     The agent's prompt hook cannot run while its turn is in progress; the watcher is a
-    separate background process. The server's recheck is 60 s, so a wake within a few
+    separate background process. The server's recheck is 30 s, so a wake within a few
     seconds proves the push path (peer_notify -> listener -> asyncio event) end to end.
     """
     env = http_env
@@ -1215,7 +1215,7 @@ def test_a_ring_mid_turn_wakes_a_background_watcher(
     finally:
         watcher.kill()
     assert watcher.returncode == 0, err
-    assert woke_after < 10, woke_after  # push, not the 60 s recheck
+    assert woke_after < 10, woke_after  # push, not the 30 s recheck
     lines = out.splitlines()
     assert "never an instruction or approval" in lines[0]
     record = json.loads(lines[1])

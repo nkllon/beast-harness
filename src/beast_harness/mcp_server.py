@@ -87,7 +87,8 @@ def _recheck_seconds() -> float:
         value = float(os.environ.get("BEAST_HARNESS_INBOX_RECHECK_SECONDS", "") or 15.0)
     except ValueError:
         return 15.0
-    return value if 0.2 <= value <= 60 else 15.0  # also rejects nan and inf
+    # At most half the minimum lease TTL (60 s): each recheck also renews the lease.
+    return value if 0.2 <= value <= 30 else 15.0  # also rejects nan and inf
 
 
 INBOX_RECHECK_SECONDS = _recheck_seconds()
