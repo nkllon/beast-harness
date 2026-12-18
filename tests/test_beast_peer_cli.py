@@ -834,6 +834,9 @@ def test_unsafe_configuration_never_touches_the_working_directory(
         (["ring", "--to", secret, "--url", COMMENT], None),
         (["watch"], secret),
         (["ack", "--as", "codex-x-00000000", secret], None),
+        (["watch", "--timeout", secret], None),  # argparse would quote it
+        (["watch", secret], None),  # an unknown argument
+        ([secret], None),  # an unknown command
     ):
         if envvar:
             env["BEAST_PEER_ID"] = envvar
@@ -841,6 +844,8 @@ def test_unsafe_configuration_never_touches_the_working_directory(
         env.pop("BEAST_PEER_ID", None)
         assert proc.returncode == 2, argv
         assert "SENTINEL" not in proc.stdout + proc.stderr and len(proc.stderr) < 300, argv
+    proc = _run(env, ["watch", "--timeout", "soon"], cwd=work, ok=False)
+    assert proc.returncode == 2 and "bad arguments (--timeout)" in proc.stderr
 
 
 def test_installer_idempotent_with_spaces_in_home(tmp_path: Path) -> None:

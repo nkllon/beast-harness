@@ -48,7 +48,7 @@ import time
 import unicodedata
 from collections.abc import Iterator
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 
 def _env_float(name: str, default: float, upper: float) -> float:
@@ -1474,8 +1474,18 @@ def cmd_peers(_args: argparse.Namespace) -> int:
     return 0
 
 
+class _QuietParser(argparse.ArgumentParser):
+    """argparse's errors quote the rejected argument, which may be anything an agent
+    pasted (a secret, a long string). Say only which option or command was wrong."""
+
+    def error(self, message: str) -> NoReturn:
+        option = re.search(r"argument (-[-\w]+|\w+)", message)
+        where = f" ({option.group(1)})" if option else ""
+        self.exit(2, f"{self.prog}: bad arguments{where}; see {self.prog} --help\n")
+
+
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="beast-peer", description=DESCRIPTION)
+    parser = _QuietParser(prog="beast-peer", description=DESCRIPTION)
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     hook = sub.add_parser("hook", help="run from an agent hook (session start / each prompt)")
