@@ -1187,11 +1187,20 @@ def _watch_poll(
     if not reply.get("ok") and _sender_lease_lost(state["peer_id"], reply.get("message")):
         # Another session of this peer may have re-registered: take its cached lease
         # rather than registering again, which would cut that session off.
-        with contextlib.suppress(PeerCliError, OSError):
-            cached = load_state(state["peer_id"]).get("lease_id")
-            if cached and cached != state.get("lease_id"):
-                state["lease_id"] = cached
-                reply = fetch()
+        cached: dict[str, Any] = {}
+        with contextlib.suppress(PeerCliError, OSError):  # only the local read is optional
+            cached = load_state(state["peer_id"])
+        if (
+            cached.get("lease_id")
+            and cached["lease_id"] != state.get("lease_id")
+            and cached.get("family") == state.get("family")
+        ):
+            # The lease and its generation travel together. A transport error on this
+            # fetch propagates to the reconnect loop: it must never fall through to a
+            # re-registration that would cut off the session that owns this lease.
+            state["lease_id"] = cached["lease_id"]
+            state["lease_generation"] = cached.get("lease_generation")
+            reply = fetch()
         if not reply.get("ok") and _sender_lease_lost(state["peer_id"], reply.get("message")):
             ensure_registered(mcp, state)
             reply = fetch()
@@ -1247,16 +1256,23 @@ def cmd_watch(args: argparse.Namespace) -> int:
             backoff, last_error = WATCH_BACKOFF_SECONDS[0], ""
             bells = _valid_bells(reply.get("doorbells"))
             seen = set(ignore)
+            with contextlib.suppress(PeerCliError, OSError):
+                seen |= set(_valid_ids(load_state(pid).get("acked_ids")))
+            new = [b for b in bells if b["doorbell_id"] not in seen]
+            if new:
+                # Print before caching: once cached, a restarted watcher treats the bell
+                # as delivered, so a kill in between must cost a duplicate, never a miss.
+                print(render_doorbells(pid, new))
+                print(
+                    f"After handling it, start the watcher again in the background: {restart}",
+                    flush=True,
+                )
             with contextlib.suppress(PeerCliError, OSError), _locked(pid):
                 latest = load_state(pid) or dict(state)
-                seen |= set(_valid_ids(latest.get("acked_ids")))
                 _merge_lease(latest, state, loaded_lease)
                 _store_poll(latest, bells, sent_at, read_at)
                 save_state(pid, latest)
-            new = [b for b in bells if b["doorbell_id"] not in seen]
             if new:
-                print(render_doorbells(pid, new))
-                print(f"After handling it, start the watcher again in the background: {restart}")
                 return 0
             if not reply.get("wait_supported"):  # an older server answers at once
                 time.sleep(max(0.0, min(WATCH_FALLBACK_POLL_SECONDS, deadline - time.monotonic())))

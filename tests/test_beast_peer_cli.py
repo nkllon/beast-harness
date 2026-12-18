@@ -1247,3 +1247,84 @@ def test_watch_instruction_only_for_families_whose_background_tasks_we_know() ->
     assert "background terminal" in beast_peer.watch_instruction("codex", pid)
     assert beast_peer.watch_instruction("kiro", pid) == ""
     assert beast_peer.watch_instruction("other", pid) == ""
+
+
+def _lease_lost(pid: str) -> dict[str, object]:
+    return {"ok": False, "message": f"Lease for peer {pid!r} expired; call peer_register again."}
+
+
+def test_watch_never_reregisters_when_retrying_with_a_cached_lease_fails() -> None:
+    pid = "codex-shared-00000000"
+    beast_peer.save_state(
+        pid,
+        {
+            "peer_id": pid,
+            "family": "codex",
+            "label": "x",
+            "lease_id": "NEW",
+            "lease_generation": 7,
+            "cwd": "/",
+        },
+    )
+    calls: list[tuple[str, object]] = []
+
+    class Mcp:
+        def call(self, tool: str, args: dict[str, object]) -> dict[str, object]:
+            calls.append((tool, args.get("lease_id")))
+            if tool == "peer_register":
+                raise AssertionError("must not re-register over the other session's lease")
+            if args["lease_id"] == "OLD":
+                return _lease_lost(pid)
+            raise beast_peer.PeerCliError("beast-harness proxy exited")  # transport failure
+
+    state = {
+        "peer_id": pid,
+        "family": "codex",
+        "label": "x",
+        "lease_id": "OLD",
+        "lease_generation": 6,
+    }
+    with pytest.raises(beast_peer.PeerCliError, match="proxy exited"):
+        beast_peer._watch_poll(Mcp(), state, 1.0, [])  # type: ignore[arg-type]
+    assert calls == [("peer_inbox", "OLD"), ("peer_inbox", "NEW")]
+    # The adopted lease brings its own generation along.
+    assert state["lease_id"] == "NEW" and state["lease_generation"] == 7
+
+
+def test_watch_prints_a_doorbell_before_caching_it(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    pid = "codex-printfirst-00000000"
+    beast_peer.save_state(
+        pid, {"peer_id": pid, "family": "codex", "label": "x", "lease_id": "L", "cwd": "/"}
+    )
+    bell = {
+        "doorbell_id": "db-00000000000000aa",
+        "from_peer": "claude-x-00000000",
+        "url": COMMENT,
+        "note": "",
+    }
+
+    class Mcp:
+        def __init__(self, *_a: object, **_k: object) -> None:
+            pass
+
+        def extend(self, _s: float) -> None:
+            pass
+
+        def call(self, tool: str, args: dict[str, object]) -> dict[str, object]:
+            return {"ok": True, "wait_supported": True, "doorbells": [bell]}
+
+        def close(self) -> None:
+            pass
+
+    def killed(*_a: object) -> None:  # the watcher dies while caching
+        raise SystemExit(143)
+
+    monkeypatch.setattr(beast_peer, "StdioMcp", Mcp)
+    monkeypatch.setattr(beast_peer, "save_state", killed)
+    with pytest.raises(SystemExit):
+        beast_peer.cmd_watch(argparse.Namespace(as_peer=pid, timeout=60.0))
+    assert bell["doorbell_id"] in capsys.readouterr().out
+    # Not cached, so a restarted watcher would deliver it again (a duplicate, not a miss).
+    assert beast_peer._watch_ignore(pid) == []

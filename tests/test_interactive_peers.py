@@ -574,3 +574,42 @@ async def test_inbox_long_poll_validates_and_bounds_waiters(tmp_path: Path) -> N
     await asyncio.gather(*tasks, return_exceptions=True)
     body = _json(await mcp.call_tool("peer_inbox", {**base, "wait_seconds": 0.2}))
     assert body["ok"] is True  # cancelled waiters were removed
+
+
+async def test_long_poll_is_not_hidden_by_ignored_doorbells_beyond_limit(tmp_path: Path) -> None:
+    import asyncio
+    import time as _time
+
+    registry = PeerRegistry(tmp_path / "peers.sqlite3")
+    mcp = build_mcp_server(_substrate(tmp_path, registry))
+    a, b = _pair(registry)
+
+    def notify(n: int) -> dict[str, Any]:
+        return registry.notify(
+            from_peer=a["peer_id"],
+            from_lease_id=a["lease_id"],
+            to_peer="codex-eudorus",
+            url=f"{ISSUE}#issuecomment-{n}",
+        )
+
+    old = [notify(n)["doorbell_id"] for n in (1, 2, 3)]
+
+    async def ring_later() -> dict[str, Any]:
+        await asyncio.sleep(0.5)
+        return await asyncio.to_thread(notify, 4)
+
+    args = {
+        "peer_id": "codex-eudorus",
+        "lease_id": b["lease_id"],
+        "limit": 1,  # smaller than the number of ignored doorbells
+        "wait_seconds": 30,
+        "ignore_doorbell_ids": old,
+    }
+    started = _time.monotonic()
+    waited, rung = await asyncio.gather(mcp.call_tool("peer_inbox", args), ring_later())
+    body = _json(waited)
+    assert _time.monotonic() - started < 5
+    assert rung["doorbell_id"] in {d["doorbell_id"] for d in body["doorbells"]}
+
+    bad = _json(await mcp.call_tool("peer_inbox", {**args, "include_acked": True}))
+    assert bad["ok"] is False and "include_acked" in bad["message"]
