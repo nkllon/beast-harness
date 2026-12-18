@@ -648,9 +648,7 @@ class CodexAppServerDriver:
             if self._base_env is not None
             else scrub_driver_env(os.environ)
         )
-        return self._check_cli_oauth_session(
-            env_for_check, mutate=False, raise_on_invalid=False
-        )
+        return self._check_cli_oauth_session(env_for_check, mutate=False, raise_on_invalid=False)
 
     def announce_capabilities_ttl(self) -> list[str]:
         effort_schema = json.dumps(
