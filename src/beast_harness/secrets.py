@@ -225,6 +225,33 @@ class OnePasswordSecretProvider:
             self._cache[name] = stripped
         return stripped
 
+    def reference_names(self) -> frozenset[str]:
+        """Names (not values or references) of the secrets this provider can resolve."""
+        return frozenset(self._refs)
+
+    def reference_matches(self, name: str, ref: str) -> bool:
+        """True when ``name`` is bound to exactly ``ref``; never exposes the bound reference."""
+        return self._refs.get(name) == ref.strip()
+
+    def update_references(self, refs_by_name: Mapping[str, str]) -> list[str]:
+        """Add or rebind ``op://`` references in place, dropping cached values for changed names.
+
+        Names not given are left untouched, so a reconcile never removes a reference the
+        model does not declare. Returns the names whose binding changed.
+        """
+        changed: list[str] = []
+        for name, ref in refs_by_name.items():
+            cleaned = ref.strip()
+            if not name or not cleaned.startswith("op://"):
+                raise SecretResolutionError(
+                    f"Refusing non-op:// reference update for secret {name!r}."
+                )
+            if self._refs.get(name) != cleaned:
+                self._refs[name] = cleaned
+                self._cache.pop(name, None)
+                changed.append(name)
+        return sorted(changed)
+
     def __repr__(self) -> str:
         return f"OnePasswordSecretProvider(keys={sorted(self._refs.keys())!r})"
 
@@ -257,6 +284,17 @@ class ChainedSecretProvider:
             )
         return val
 
+    @property
+    def providers(self) -> tuple[SecretProvider, ...]:
+        return self._providers
+
+    def onepassword_provider(self) -> OnePasswordSecretProvider | None:
+        """The first 1Password provider in the chain, if any (used by operator reconcile)."""
+        for provider in self._providers:
+            if isinstance(provider, OnePasswordSecretProvider):
+                return provider
+        return None
+
     def __repr__(self) -> str:
         return f"ChainedSecretProvider(providers={self._providers!r})"
 
@@ -278,6 +316,8 @@ SCRUBBED_DRIVER_ENV_KEYS: frozenset[str] = frozenset(
         "OP_SERVICE_ACCOUNT_TOKEN_FILE",
         "BEAST_HARNESS_MCP_AUTH_TOKEN",
         "BEAST_HARNESS_MCP_AUTH_TOKEN_FILE",
+        "BEAST_HARNESS_MCP_OPERATOR_TOKEN",
+        "BEAST_HARNESS_MCP_OPERATOR_TOKEN_FILE",
         "BEAST_HARNESS_OP_REFS",
         "GITHUB_TOKEN",
         "CLAUDE_CODE_OAUTH_TOKEN",
@@ -299,6 +339,7 @@ SCRUBBED_DRIVER_ENV_KEYS: frozenset[str] = frozenset(
 
 _SCRUBBED_DRIVER_ENV_PREFIXES: tuple[str, ...] = (
     "BEAST_HARNESS_OP_REF_",
+    "BEAST_HARNESS_MODELOPS_",
     "MCP_",
     "MCP__",
 )

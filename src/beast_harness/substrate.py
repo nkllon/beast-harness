@@ -78,8 +78,15 @@ class HarnessSubstrate:
         admitted_capability_digests: Mapping[str, str | Collection[str]] | None = None,
         caller_inbox_notifier: Any | None = None,
         peer_registry: PeerRegistry | None = None,
+        secrets: ChainedSecretProvider | None = None,
+        state_root: Path | None = None,
     ) -> None:
         self._ledger = ledger
+        self.secrets = secrets
+        self.state_root = state_root
+        # Operator-applied allowlist of local driver ids (None = every registered driver).
+        # Only an operator reconcile against the active ModelOps deployment model sets it.
+        self._enabled_driver_ids: frozenset[str] | None = None
         self.peer_registry = peer_registry
         if peer_registry is not None:
             METRICS.register_collector("interactive_peers", peer_registry.prometheus_lines)
@@ -109,6 +116,11 @@ class HarnessSubstrate:
         for drv in self._drivers_by_id.values():
             if drv is self._beast_peer_driver:
                 continue
+            if (
+                self._enabled_driver_ids is not None
+                and drv.driver_id not in self._enabled_driver_ids
+            ):
+                continue
             drv_alive = drv.is_available()
             for raw_ttl in drv.announce_capabilities_ttl():
                 for ep in parse_and_validate_capability_ttl(raw_ttl, alive=drv_alive):
@@ -129,6 +141,31 @@ class HarnessSubstrate:
                 endpoints_by_id[normalized.endpoint_id] = normalized
 
         return sorted(endpoints_by_id.values(), key=lambda e: e.endpoint_id)
+
+    def local_driver_ids(self) -> list[str]:
+        """Ids of the locally registered drivers (Beast peer federation excluded)."""
+        return sorted(
+            drv_id
+            for drv_id, drv in self._drivers_by_id.items()
+            if drv is not self._beast_peer_driver
+        )
+
+    @property
+    def enabled_driver_allowlist(self) -> frozenset[str] | None:
+        return self._enabled_driver_ids
+
+    def set_enabled_driver_allowlist(self, driver_ids: Collection[str] | None) -> None:
+        """Restrict new sessions to ``driver_ids`` (None restores every registered driver).
+
+        Sessions already running keep their driver; only discovery and new starts change.
+        """
+        if driver_ids is None:
+            self._enabled_driver_ids = None
+            return
+        cleaned = frozenset(str(d).strip() for d in driver_ids if str(d).strip())
+        if not cleaned:
+            raise CapabilityValidationError("An enabled-driver allowlist must not be empty.")
+        self._enabled_driver_ids = cleaned
 
     def _normalize_trust_tier(self, ep: EndpointDescriptor) -> EndpointDescriptor:
         allowed_digests = self._admitted_digests.get(ep.endpoint_id)
@@ -707,4 +744,6 @@ def create_default_substrate(
             else None
         ),
         admitted_capability_digests=effective_admitted,
+        secrets=effective_secrets,
+        state_root=root,
     )
