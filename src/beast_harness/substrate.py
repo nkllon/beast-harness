@@ -334,6 +334,17 @@ class HarnessSubstrate:
 
                 driver = self._resolve_driver(endpoint.driver_id)
                 try:
+                    # Re-checked after the awaits above (ref verification, worktree): an
+                    # operator may have disabled this driver meanwhile. The allowlist applies
+                    # to every session whose dispatch begins after the change.
+                    if endpoint.driver_id != getattr(
+                        self._beast_peer_driver, "driver_id", None
+                    ) and not self._driver_enabled(endpoint.driver_id):
+                        raise CapabilityValidationError(
+                            f"Driver {endpoint.driver_id!r} was disabled by the operator "
+                            "while this session was being prepared.",
+                            trace_id=trace_id,
+                        )
                     initial = await driver.start_run(
                         endpoint=endpoint,
                         prompt=prompt,

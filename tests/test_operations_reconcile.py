@@ -1472,3 +1472,39 @@ def test_host_value_with_a_reference_is_rejected(tmp_path: Path):
     package[1].append(_stmt(PLAN_NODE, "logDriver", "op://vault/item/field"))
     with pytest.raises(OperationsError, match="logDriver"):
         extract_deployment_contract(_active(package))
+
+
+async def test_driver_disabled_while_a_session_is_prepared_is_not_dispatched(tmp_path: Path):
+    from beast_harness.types import CapabilityValidationError, VerifiedRepoRef
+
+    sub = _substrate(tmp_path)
+    cleaned: list[str] = []
+    started: list[str] = []
+
+    class _Verifier:
+        def verify_published_ref(self, repo_url, ref, *, base_ref=None):
+            # The operator disables the driver while the ref is being verified.
+            sub.set_enabled_driver_allowlist(["drv-b"])
+            return VerifiedRepoRef(repo_url=repo_url, requested_ref=ref, commit_sha="a" * 40)
+
+        def materialize_worktree(self, verified, *, session_id, writable):
+            return verified.model_copy(update={"local_worktree_path": str(tmp_path / "wt-1")})
+
+        def cleanup_worktree(self, path):
+            cleaned.append(path)
+
+    async def _start_run(**_kwargs):
+        started.append("drv-a")
+        raise AssertionError("a disabled driver must not be dispatched")
+
+    sub._ref_verifier = _Verifier()  # type: ignore[assignment]
+    sub._resolve_driver("drv-a").start_run = _start_run  # type: ignore[attr-defined]
+    with pytest.raises(CapabilityValidationError, match="disabled by the operator"):
+        await sub.start(
+            prompt="review",
+            repo_url="https://github.com/nkllon/beast-harness",
+            ref="main",
+            target_endpoint_id="drv-a",
+        )
+    assert started == []
+    assert cleaned == [str(tmp_path / "wt-1")]

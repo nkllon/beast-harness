@@ -69,7 +69,7 @@ def _is_safe_literal(value: Any, pattern: re.Pattern[str]) -> bool:
     secret reference in any spelling."""
     return (
         isinstance(value, str)
-        and bool(pattern.match(value))
+        and bool(pattern.fullmatch(value))
         and "op:" not in value.lower()
         and "://" not in value
     )
@@ -415,7 +415,7 @@ def extract_deployment_contract(active: ActivePackage) -> DeploymentContract:
         raise OperationsError("bhzd:enabledDriver must be plain driver ids.")
 
     image_reference = _one(index, PLAN_NODE, "imageReference")
-    if not _IMAGE_REF_RE.match(image_reference):
+    if not _is_safe_literal(image_reference, _IMAGE_REF_RE):
         raise OperationsError("bhzd:imageReference is not a valid image reference.")
     image_revision = _one(index, PLAN_NODE, "imageRevision").lower()
     if not _SHA_RE.match(image_revision):
