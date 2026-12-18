@@ -9,6 +9,7 @@ import functools
 import hmac
 import json
 import os
+import weakref
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -110,7 +111,8 @@ class _InboxWaiters:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._by_peer: dict[str, dict[asyncio.Event, None]] = {}  # insertion-ordered
         self._evicted: set[asyncio.Event] = set()
-        self._hooked: set[int] = set()
+        # Registries already listened to, held weakly: an id() could be reused.
+        self._hooked: weakref.WeakSet[Any] = weakref.WeakSet()
 
     def _wake(self, peer_id: str) -> None:
         for event in list(self._by_peer.get(peer_id, ())):
@@ -139,9 +141,9 @@ class _InboxWaiters:
 
     def add(self, registry: PeerRegistry, peer_id: str) -> asyncio.Event:
         self._loop = asyncio.get_running_loop()
-        if id(registry) not in self._hooked:
+        if registry not in self._hooked:
             registry.add_doorbell_listener(self._on_doorbell)
-            self._hooked.add(id(registry))
+            self._hooked.add(registry)
         waiting = self._by_peer.get(peer_id, {})
         if len(waiting) >= MAX_INBOX_WAITERS_PER_PEER:
             oldest = next(iter(waiting))
