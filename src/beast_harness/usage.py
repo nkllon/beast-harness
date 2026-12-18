@@ -56,7 +56,10 @@ def nonneg_number(value: Any) -> float | None:
     """A finite number >= 0, else None (bools, NaN and infinities are not usage)."""
     if isinstance(value, bool) or not isinstance(value, int | float):
         return None
-    num = float(value)
+    try:
+        num = float(value)
+    except OverflowError:  # an int too large for a float is not plausible usage
+        return None
     if not math.isfinite(num) or num < 0:
         return None
     return num

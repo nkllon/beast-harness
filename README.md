@@ -45,9 +45,11 @@ The checks run before any worktree is built or any model is called, inside one S
   - A running review counts for at least its per-review estimate. So does a finished review that reported nothing. The estimates are set with `BEAST_HARNESS_REVIEW_ESTIMATES`; the defaults are 500,000 tokens for Codex and 5 credits for Kiro. Without an estimate, a review counts for 10% of the cap.
   - A new review is refused if it would take the endpoint past its cap at its estimate.
 
+**Reservation lease.** A reservation that is neither dispatched nor has a ledger session after 10 minutes is an orphan. That happens when a request is cancelled mid-reserve or the process crashes before dispatch. An orphan stops counting and is reaped at the next reserve; `beast_harness_review_reservations_expired_total` counts the reaped ones. If the lease runs out before the driver is called, the review is refused (`lease_expired`). A dispatched reservation with no session still counts for the 24-hour window, because the provider may already have billed it.
+
 **When a driver fails.** If it fails before it is called, the round slot is given back. If it fails after it was called, the provider may already have billed, so the slot is kept and an ERROR session is recorded.
 
-A refusal fails with `ReviewBudgetError`, whose reason is one of `missing_pr`, `pr_mismatch`, `no_repo`, `round_cap`, `not_delta`, `head_session_cap` or `daily_budget`. A malformed setting stops the server at startup.
+A refusal fails with `ReviewBudgetError`, whose reason is one of `missing_pr`, `pr_mismatch`, `no_repo`, `round_cap`, `not_delta`, `head_session_cap`, `daily_budget` or `lease_expired`. A malformed setting stops the server at startup.
 
 `/metrics` exposes:
 - `beast_harness_review_tokens_total{endpoint,model,kind}`

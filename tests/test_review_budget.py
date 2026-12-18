@@ -852,3 +852,133 @@ for raw in sys.stdin:
             "beast_harness_review_tokens_total"
             f'{{endpoint="codex-app-server",model="gpt-5.6-luna",kind="{kind}"}} {value}'
         ) in metrics
+
+
+# -- round 2 findings ---------------------------------------------------------------------
+
+
+def test_orphan_reservation_ages_out_and_is_reaped(tmp_path: Path):
+    """Round 2 High: a reservation that never got a session can't leak forever."""
+    _, gate = _gate(
+        tmp_path,
+        max_sessions_per_head=1,
+        daily_budgets={"kiro-cli": {"credits": 10}},
+        review_estimates={"kiro-cli": {"credits": 3}},
+    )
+    now = datetime.now(UTC)
+    # Within its lease an orphan still counts and holds its head slot.
+    _reserve(gate, "fresh", SHA_A, now=now - timedelta(minutes=5))
+    assert gate.window_usage("kiro-cli") == {"credits": 3.0}
+    with pytest.raises(ReviewBudgetError) as exc:
+        _reserve(gate, "again", SHA_A)
+    assert exc.value.reason == "head_session_cap"
+
+    # Past its lease it stops counting, and the next reserve reaps it and takes the slot.
+    later = now + timedelta(minutes=6)
+    assert gate.window_usage("kiro-cli", now=later) == {}
+    assert _reserve(gate, "again", SHA_A, now=later).round_number == 1
+    assert [s["session_id"] for s in gate.pr_summary(PR)["rounds"][0]["sessions"]] == ["again"]
+    metrics = METRICS.render_prometheus_text()
+    assert "beast_harness_review_reservations_expired_total 1" in metrics
+
+
+def test_dispatched_orphan_keeps_counting_for_the_window(tmp_path: Path):
+    """A crash after dispatch may have been billed: it stays charged for 24h, not forever."""
+    _, gate = _gate(
+        tmp_path,
+        daily_budgets={"kiro-cli": {"credits": 10}},
+        review_estimates={"kiro-cli": {"credits": 3}},
+    )
+    start = datetime.now(UTC) - timedelta(hours=1)
+    _reserve(gate, "crashed", SHA_A, now=start)
+    gate.mark_dispatched("crashed", now=start)
+    assert gate.window_usage("kiro-cli") == {"credits": 3.0}
+    _reserve(gate, "next", SHA_A)  # reaping leaves dispatched rows alone
+    assert len(gate.pr_summary(PR)["rounds"][0]["sessions"]) == 2
+    assert gate.window_usage("kiro-cli", now=start + timedelta(hours=25)) == {}
+
+
+def test_mark_dispatched_fails_closed_once_the_lease_is_lost(tmp_path: Path):
+    _, gate = _gate(tmp_path, daily_budgets={})
+    old = datetime.now(UTC) - timedelta(minutes=20)
+    _reserve(gate, "slow", SHA_A, now=old)
+    _reserve(gate, "other", SHA_A)  # reaps "slow"
+    with pytest.raises(ReviewBudgetError) as exc:
+        gate.mark_dispatched("slow")
+    assert exc.value.reason == "lease_expired"
+
+
+@pytest.mark.asyncio
+async def test_cancellation_mid_reserve_leaves_no_reservation(tmp_path: Path, monkeypatch):
+    """Round 2 High: the worker thread commits after the request was cancelled."""
+    import asyncio
+
+    repo_url, (c0, c1), pr = _published_repo(tmp_path, 2)
+    driver = _MeteredDriver()
+    substrate = _substrate(tmp_path, driver)
+    gate = substrate.review_budget
+    real_reserve = gate.reserve
+    committed = threading.Event()
+    proceed = threading.Event()
+
+    def slow_reserve(**kwargs: Any):
+        reservation = real_reserve(**kwargs)  # commits the row
+        committed.set()
+        proceed.wait(5)
+        return reservation
+
+    monkeypatch.setattr(gate, "reserve", slow_reserve)
+    task = asyncio.create_task(
+        substrate.review(
+            prompt="r", repo_url=repo_url, ref=c1, target_endpoint_id="metered", review_pr=pr
+        )
+    )
+    assert await asyncio.to_thread(committed.wait, 5)
+    assert gate.pr_summary(pr)["rounds_used"] == 1  # committed while the caller waits
+    task.cancel()
+    proceed.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert gate.pr_summary(pr)["rounds_used"] == 0
+    assert gate.window_usage("metered") == {}
+    assert driver.started == []
+
+
+@pytest.mark.asyncio
+async def test_blank_repo_url_is_a_repo_free_review(tmp_path: Path):
+    substrate = _substrate(tmp_path, _MeteredDriver())
+    for blank in ("", "   "):
+        with pytest.raises(ReviewBudgetError) as exc:
+            await substrate.review(
+                prompt="r", repo_url=blank, target_endpoint_id="metered", review_pr=PR
+            )
+        assert exc.value.reason == "no_repo"
+        with pytest.raises(ReviewBudgetError) as exc:
+            await substrate.start(
+                prompt="r",
+                repo_url=blank,
+                target_endpoint_id="metered",
+                independent_review=True,
+                review_pr=PR,
+            )
+        assert exc.value.reason == "no_repo"
+
+
+def test_model_label_falsey_non_strings_are_other(tmp_path: Path):
+    _, gate = _gate(tmp_path)
+    for unset in (None, "", "   "):
+        assert gate.model_label(unset) == "default"
+    for odd in (0, False, [], {}, 5, ["gpt-5.6-luna"]):
+        assert gate.model_label(odd) == "other"
+
+
+def test_huge_integers_are_not_usage():
+    huge = 10**400
+    assert nonneg_number(huge) is None
+    usage = usage_from_audit(
+        [
+            {"type": "token_usage", "input_tokens": huge, "output_tokens": 3},
+            {"type": "metadata", "metering_usage": [{"value": huge, "unit": "credit"}]},
+        ]
+    )
+    assert usage == {"output_tokens": 3, "tool_calls": 0}

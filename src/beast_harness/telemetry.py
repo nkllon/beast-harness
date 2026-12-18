@@ -459,6 +459,7 @@ _REVIEW_REFUSAL_REASONS = (
     "not_delta",
     "head_session_cap",
     "daily_budget",
+    "lease_expired",
 )
 
 
@@ -479,6 +480,7 @@ class MetricsRegistry:
         self._review_admitted: dict[str, int] = {}
         self._review_rounds_opened: dict[str, int] = {}
         self._review_refusals: dict[str, int] = {}
+        self._review_reservations_expired = 0
         self._collectors: dict[str, Callable[[], list[str]]] = {}
 
     def register_collector(self, name: str, collector: Callable[[], list[str]]) -> None:
@@ -508,6 +510,7 @@ class MetricsRegistry:
             self._review_admitted.clear()
             self._review_rounds_opened.clear()
             self._review_refusals.clear()
+            self._review_reservations_expired = 0
 
     def register_endpoint(self, endpoint: str) -> None:
         cleaned = endpoint.strip()
@@ -597,6 +600,10 @@ class MetricsRegistry:
             if new_round:
                 self._review_rounds_opened[key] = self._review_rounds_opened.get(key, 0) + 1
 
+    def inc_review_reservations_expired(self, count: int) -> None:
+        with self._lock:
+            self._review_reservations_expired += max(0, int(count))
+
     def inc_review_refusal(self, reason: str) -> None:
         rsn = (reason or "unknown").strip()
         with self._lock:
@@ -636,6 +643,9 @@ class MetricsRegistry:
         _header(name, "Review rounds opened (a PR's first session on a new head), by round.")
         for rnd, count in sorted(self._review_rounds_opened.items()):
             lines.append(f"{name}{_format_labels((('round', rnd),))} {count}")
+        name = "beast_harness_review_reservations_expired_total"
+        _header(name, "Orphaned review reservations reaped after their lease (never dispatched).")
+        lines.append(f"{name} {self._review_reservations_expired}")
         name = "beast_harness_review_refusals_total"
         _header(name, "Reviews refused by a spend or round cap, by reason (fail closed).")
         for rsn in sorted(set(self._review_refusals) | set(_REVIEW_REFUSAL_REASONS)):

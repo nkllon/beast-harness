@@ -53,6 +53,10 @@ DEFAULT_REVIEW_ESTIMATES: dict[str, dict[str, float]] = {
 # A budgeted unit with no configured estimate reserves this share of its cap per review.
 FALLBACK_ESTIMATE_SHARE = 0.1
 BUDGET_WINDOW = timedelta(hours=24)
+# A reservation must reach dispatch (or get its ledger session) within this lease. An
+# undispatched reservation with no session past it is an orphan (a cancelled request or a
+# crash between reserve and dispatch): it stops counting and is reaped at the next reserve.
+RESERVATION_LEASE = timedelta(minutes=10)
 
 _TERMINAL_STATES = tuple(sorted(s.value for s in RunState if s.is_terminal))
 _PR_RE = re.compile(r"^([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#([1-9][0-9]{0,9})$")
@@ -259,10 +263,15 @@ class ReviewBudgetGate:
                     base_sha TEXT,
                     round_number INTEGER NOT NULL,
                     endpoint_id TEXT NOT NULL,
-                    created_at TEXT NOT NULL
+                    created_at TEXT NOT NULL,
+                    dispatched_at TEXT
                 )
                 """
             )
+            cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(review_rounds)")}
+            if "dispatched_at" not in cols:
+                with contextlib.suppress(sqlite3.OperationalError):
+                    conn.execute("ALTER TABLE review_rounds ADD COLUMN dispatched_at TEXT")
             conn.execute("CREATE INDEX IF NOT EXISTS review_rounds_pr ON review_rounds (review_pr)")
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS review_rounds_endpoint_time "
@@ -270,9 +279,12 @@ class ReviewBudgetGate:
             )
 
     def model_label(self, model: Any) -> str:
-        text = str(model or "").strip().lower()
-        if not text:
+        """Bounded `model` label: allowlisted id; "default" if unset; otherwise "other"."""
+        if model is None or (isinstance(model, str) and not model.strip()):
             return "default"
+        if not isinstance(model, str):
+            return "other"
+        text = model.strip().lower()
         return text if text in self.policy.model_labels else "other"
 
     # -- measuring -----------------------------------------------------------------------
@@ -282,20 +294,26 @@ class ReviewBudgetGate:
     ) -> dict[str, float]:
         """Rolling-window spend of the endpoint's reviews, read through ``conn``.
 
-        A review counts while it was reserved or last updated inside the window, or is still
-        running. A running review, or a finished one that reported nothing in a unit, counts
-        at least the policy's per-review estimate for that unit.
+        A review with a ledger session counts while it was reserved or last updated inside
+        the window, or is still running. A reservation without a session counts only within
+        its lease until it is dispatched, and within the window once dispatched (the provider
+        may have billed it before a crash). A running review, or a finished one that reported
+        nothing in a unit, counts at least the policy's per-review estimate for that unit.
         """
         caps = self.policy.daily_budgets.get(endpoint_id) or {}
         units = tuple(caps) or BUDGET_UNITS
         since = (now - BUDGET_WINDOW).isoformat()
+        lease_since = (now - RESERVATION_LEASE).isoformat()
         placeholders = ",".join("?" for _ in _TERMINAL_STATES)
         rows = conn.execute(
             "SELECT s.status AS status, s.audit_events_json AS audit "
             "FROM review_rounds r LEFT JOIN harness_sessions s ON s.session_id = r.session_id "
-            "WHERE r.endpoint_id = ? AND (r.created_at >= ? OR s.updated_at >= ? "
-            f"OR s.status IS NULL OR s.status NOT IN ({placeholders}))",
-            (endpoint_id, since, since, *_TERMINAL_STATES),
+            "WHERE r.endpoint_id = ? AND ("
+            "(s.session_id IS NULL AND r.dispatched_at IS NULL AND r.created_at >= ?) "
+            "OR (s.session_id IS NULL AND r.dispatched_at IS NOT NULL AND r.created_at >= ?) "
+            "OR (s.session_id IS NOT NULL AND (r.created_at >= ? OR s.updated_at >= ? "
+            f"OR s.status NOT IN ({placeholders}))))",
+            (endpoint_id, lease_since, since, since, since, *_TERMINAL_STATES),
         ).fetchall()
         totals: dict[str, float] = {}
         for row in rows:
@@ -384,6 +402,7 @@ class ReviewBudgetGate:
         with contextlib.closing(self._connect()) as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
+                reaped = self._reap_orphans(conn, at)
                 self._check_daily_budget(conn, endpoint_id, at)
                 rows = conn.execute(
                     "SELECT head_sha, round_number FROM review_rounds "
@@ -443,6 +462,8 @@ class ReviewBudgetGate:
                 with contextlib.suppress(sqlite3.Error):
                     conn.execute("ROLLBACK")
                 raise
+        if reaped:
+            METRICS.inc_review_reservations_expired(reaped)
         METRICS.inc_review_admitted(round_number, new_round=new_round)
         return ReviewReservation(
             session_id=session_id,
@@ -451,6 +472,31 @@ class ReviewBudgetGate:
             round_number=round_number,
             new_round=new_round,
         )
+
+    def _reap_orphans(self, conn: sqlite3.Connection, now: datetime) -> int:
+        """Delete undispatched reservations past their lease that never got a session."""
+        cur = conn.execute(
+            "DELETE FROM review_rounds WHERE dispatched_at IS NULL AND created_at < ? "
+            "AND session_id NOT IN (SELECT session_id FROM harness_sessions)",
+            ((now - RESERVATION_LEASE).isoformat(),),
+        )
+        return max(0, cur.rowcount or 0)
+
+    def mark_dispatched(self, session_id: str, *, now: datetime | None = None) -> None:
+        """Record that the driver is about to be called; fail closed if the lease was lost."""
+        at = _aware(now)
+        with contextlib.closing(self._connect()) as conn:
+            cur = conn.execute(
+                "UPDATE review_rounds SET dispatched_at = ? WHERE session_id = ?",
+                (at.isoformat(), session_id),
+            )
+        if (cur.rowcount or 0) != 1:
+            raise self._refuse(
+                "lease_expired",
+                f"The review reservation for {session_id} expired before dispatch "
+                f"(lease {int(RESERVATION_LEASE.total_seconds())} s); the review was not "
+                "started. Request it again.",
+            )
 
     def release(self, session_id: str) -> None:
         """Drop a reservation whose driver was never dispatched (no model was called)."""

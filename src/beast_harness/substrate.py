@@ -26,7 +26,12 @@ from beast_harness.drivers.kiro_driver import KiroCliDriver
 from beast_harness.ledger import SessionLedger
 from beast_harness.peers import PeerRegistry
 from beast_harness.ref_verifier import PublishedRefVerifier
-from beast_harness.review_budget import ReviewBudgetError, ReviewBudgetGate, ReviewBudgetPolicy
+from beast_harness.review_budget import (
+    ReviewBudgetError,
+    ReviewBudgetGate,
+    ReviewBudgetPolicy,
+    ReviewReservation,
+)
 from beast_harness.secrets import (
     SCRUBBED_DRIVER_ENV_KEYS,
     ChainedSecretProvider,
@@ -50,7 +55,6 @@ from beast_harness.types import (
     LatencyClass,
     NoMatchingEndpointError,
     RankingProfile,
-    RefVerificationError,
     RunState,
     SessionRecord,
     TrustTier,
@@ -319,7 +323,7 @@ class HarnessSubstrate:
             reserved = False
             dispatched = False
             try:
-                if independent_review and repo_url is None:
+                if independent_review and (repo_url is None or not repo_url.strip()):
                     # The caps count rounds per PR head; a review without a repo has neither.
                     METRICS.inc_review_refusal("no_repo")
                     raise ReviewBudgetError(
@@ -339,8 +343,7 @@ class HarnessSubstrate:
                         span.set_attribute("base_sha", verified_ref.base_sha)
                     if independent_review:
                         # Before any worktree or model call: refused reviews cost nothing.
-                        reservation = await asyncio.to_thread(
-                            self.review_budget.reserve,
+                        reservation = await self._reserve_cancel_safe(
                             session_id=session_id,
                             review_pr=review_pr,
                             repo_url=verified_ref.repo_url,
@@ -389,6 +392,9 @@ class HarnessSubstrate:
                             "while this session was being prepared.",
                             trace_id=trace_id,
                         )
+                    if reserved:
+                        # Fails closed if the reservation's lease was lost meanwhile.
+                        await asyncio.to_thread(self.review_budget.mark_dispatched, session_id)
                     dispatched = True
                     initial = await driver.start_run(
                         endpoint=endpoint,
@@ -454,6 +460,18 @@ class HarnessSubstrate:
                     release_worktree=should_release_wt,
                 )
             return record
+
+    async def _reserve_cancel_safe(self, **kwargs: Any) -> ReviewReservation:
+        """Reserve in a worker thread; if the caller is cancelled meanwhile, the thread may
+        still commit, so wait for it and give back whatever it reserved."""
+        call = asyncio.ensure_future(asyncio.to_thread(self.review_budget.reserve, **kwargs))
+        try:
+            return await asyncio.shield(call)
+        except asyncio.CancelledError:
+            with contextlib.suppress(BaseException):
+                await call
+                await asyncio.to_thread(self.review_budget.release, kwargs["session_id"])
+            raise
 
     def _record_failed_dispatch(
         self,
@@ -660,8 +678,12 @@ class HarnessSubstrate:
         review_pr: str | None = None,
     ) -> SessionRecord:
         if not repo_url or not repo_url.strip():
-            raise RefVerificationError(
-                "Independent review requires a non-empty published repo_url."
+            # Same refusal as start() gives a repo-free independent review.
+            METRICS.inc_review_refusal("no_repo")
+            raise ReviewBudgetError(
+                "An independent review needs a published repo_url and review_pr; "
+                "repo-free independent reviews are refused (#14).",
+                reason="no_repo",
             )
 
         resolved_profile = (
