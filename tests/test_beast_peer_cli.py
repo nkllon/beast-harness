@@ -2120,12 +2120,13 @@ def test_watch_output_fits_an_undrained_pipe(tmp_path: Path) -> None:
     env = {**os.environ, "BEAST_PEER_STATE_DIR": str(tmp_path / "state")}
     # A pipe we read only after exit: if the watcher wrote past the buffer, wait() would
     # hang and the timeout would fire.
-    for merged in (False, True):
+    for merged, encoding in ((False, None), (True, None), (True, "utf-16")):
+        run_env = {**env, "PYTHONIOENCODING": encoding} if encoding else env
         proc = subprocess.Popen(
             [sys.executable, str(script), COMMENT],
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT if merged else subprocess.PIPE,
-            env=env,
+            env=run_env,
         )
         try:
             assert proc.wait(timeout=30) == 0

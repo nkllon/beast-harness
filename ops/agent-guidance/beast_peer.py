@@ -1225,9 +1225,24 @@ def _watch_output(
     for n in range(min(len(new), WATCH_MAX_PRINT), 0, -1):
         # The rest are listed as "more not shown"; they wake the next watcher at once.
         text = render_doorbells(peer_id, new, n) + "\n" + tail
-        if n == 1 or len(text.encode("utf-8")) + 1 <= budget:
+        if n == 1 or len(text.encode("ascii", "replace")) + 1 <= budget:
             return text, new[:n]
     return "", []
+
+
+def _watch_write(stream: Any, text: str) -> int:
+    """Write the watcher's (ASCII) output as the exact bytes its budget measured, whatever
+    encoding the stream was opened with (PYTHONIOENCODING may say utf-16)."""
+    data = text.encode("ascii", "replace")
+    buf = getattr(stream, "buffer", None)
+    if buf is None:  # a text-only stream, as in tests
+        stream.write(data.decode("ascii"))
+    else:
+        stream.flush()
+        buf.write(data)
+        buf.flush()
+    stream.flush()
+    return len(data)
 
 
 def _lock_budget(hard_end: float) -> float:
@@ -1363,14 +1378,12 @@ def cmd_watch(args: argparse.Namespace) -> int:
                 retry_lines += 1
                 quiet = " (further retries quiet)" if retry_lines == WATCH_MAX_RETRY_LINES else ""
                 line = f"beast-peer watch: {last_error}; retrying in {backoff:.0f} s{quiet}\n"
-                size = len(line.encode("utf-8"))
+                size = len(line.encode("ascii", "replace"))
                 if (
                     retry_lines <= WATCH_MAX_RETRY_LINES
                     and retry_bytes + size <= WATCH_MAX_RETRY_BYTES
                 ):
-                    retry_bytes += size
-                    sys.stderr.write(line)
-                    sys.stderr.flush()
+                    retry_bytes += _watch_write(sys.stderr, line)
                 time.sleep(max(0.0, min(backoff, deadline - time.monotonic())))
                 backoff = min(backoff * 2, WATCH_BACKOFF_SECONDS[1])
                 continue
@@ -1398,7 +1411,7 @@ def cmd_watch(args: argparse.Namespace) -> int:
                 # Bounded output (see WATCH_MAX_OUTPUT_BYTES). Only the printed ones are
                 # cached; the rest wake the next watcher at once.
                 text, new = _watch_output(pid, new, restart)
-                print(text, flush=True)
+                _watch_write(sys.stdout, text + "\n")
             budget = _lock_budget(hard_end)
             if budget > 0:
                 with contextlib.suppress(PeerCliError, OSError), _locked(pid, budget):
@@ -1428,10 +1441,11 @@ def cmd_watch(args: argparse.Namespace) -> int:
         if mcp is not None:
             mcp.close()
     why = f" (last error: {last_error})" if last_error else ""
-    print(
+    _watch_write(
+        sys.stdout,
         f"beast-peer watch: no new doorbell for '{pid}' in {timeout:.0f} s{why}. "
         f"Doorbells still reach you at your next prompt (or: beast-peer inbox --as {pid}). "
-        f"To keep listening, start it again in the background: {restart}"
+        f"To keep listening, start it again in the background: {restart}\n",
     )
     return 0
 
