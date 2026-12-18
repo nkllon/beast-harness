@@ -481,6 +481,8 @@ class MetricsRegistry:
         self._review_rounds_opened: dict[str, int] = {}
         self._review_refusals: dict[str, int] = {}
         self._review_reservations_expired = 0
+        self._verdicts_published: dict[str, int] = {}
+        self._verdict_refusals: dict[str, int] = {}
         self._collectors: dict[str, Callable[[], list[str]]] = {}
 
     def register_collector(self, name: str, collector: Callable[[], list[str]]) -> None:
@@ -511,6 +513,8 @@ class MetricsRegistry:
             self._review_rounds_opened.clear()
             self._review_refusals.clear()
             self._review_reservations_expired = 0
+            self._verdicts_published.clear()
+            self._verdict_refusals.clear()
 
     def register_endpoint(self, endpoint: str) -> None:
         cleaned = endpoint.strip()
@@ -609,6 +613,14 @@ class MetricsRegistry:
         with self._lock:
             self._review_refusals[rsn] = self._review_refusals.get(rsn, 0) + 1
 
+    def inc_verdict_published(self, verdict: str) -> None:
+        with self._lock:
+            self._verdicts_published[verdict] = self._verdicts_published.get(verdict, 0) + 1
+
+    def inc_verdict_refusal(self, reason: str) -> None:
+        with self._lock:
+            self._verdict_refusals[reason] = self._verdict_refusals.get(reason, 0) + 1
+
     def _review_lines(self) -> list[str]:
         lines: list[str] = []
 
@@ -650,6 +662,14 @@ class MetricsRegistry:
         _header(name, "Reviews refused by a spend or round cap, by reason (fail closed).")
         for rsn in sorted(set(self._review_refusals) | set(_REVIEW_REFUSAL_REASONS)):
             count = self._review_refusals.get(rsn, 0)
+            lines.append(f"{name}{_format_labels((('reason', rsn),))} {count}")
+        name = "beast_harness_verdicts_published_total"
+        _header(name, "Review verdicts published to GitHub as the App bot, by verdict (#19).")
+        for verdict, count in sorted(self._verdicts_published.items()):
+            lines.append(f"{name}{_format_labels((('verdict', verdict),))} {count}")
+        name = "beast_harness_verdict_refusals_total"
+        _header(name, "Verdicts not published, or not confirmed, by reason (fail closed, #19).")
+        for rsn, count in sorted(self._verdict_refusals.items()):
             lines.append(f"{name}{_format_labels((('reason', rsn),))} {count}")
         return lines
 

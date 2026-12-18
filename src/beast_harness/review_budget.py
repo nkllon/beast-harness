@@ -503,6 +503,14 @@ class ReviewBudgetGate:
         with contextlib.closing(self._connect()) as conn:
             conn.execute("DELETE FROM review_rounds WHERE session_id = ?", (session_id,))
 
+    def admitted_pr(self, session_id: str) -> str | None:
+        """The PR a review session was admitted for, or None if it never passed this gate."""
+        with contextlib.closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT review_pr FROM review_rounds WHERE session_id = ?", (session_id,)
+            ).fetchone()
+        return str(row["review_pr"]) if row is not None else None
+
     def pr_summary(self, review_pr: str) -> dict[str, Any]:
         """Rounds, remaining caps and summed spend over every review session of one PR."""
         pr = normalize_review_pr(review_pr)

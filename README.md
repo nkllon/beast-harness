@@ -16,7 +16,7 @@ uv sync --extra all --extra dev
 
 ## Entrypoints
 
-- `beast-harness-mcp` — Stdio/SSE Model Context Protocol server (`harness_discover`, `harness_start`, `harness_send`, `harness_status`, `harness_wait`, `harness_result`, `harness_cancel`, `harness_review`, `harness_review_spend`).
+- `beast-harness-mcp` — Stdio/SSE Model Context Protocol server (`harness_discover`, `harness_start`, `harness_send`, `harness_status`, `harness_wait`, `harness_result`, `harness_cancel`, `harness_review`, `harness_review_spend`, `harness_publish_verdict`, `harness_verdict_receipts`).
 - Interactive peer tools on the same server: `peer_register`, `peer_heartbeat`, `peer_notify`, `peer_inbox`, `peer_ack` (see below).
 - `beast-harness-bridge` — Hosts any local/cloud `HarnessDriver` as a live capability-announcing node on the Beast Network (`beast-mailbox-core` + Redis Streams).
 
@@ -62,6 +62,46 @@ A refusal fails with `ReviewBudgetError`, whose reason is one of `missing_pr`, `
 - `beast_harness_review_budget_used_ratio{endpoint,unit}`. Alert on this one at 0.8 or above.
 
 The `model` label is always a known model id, `default` or `other`. To add ids, set `BEAST_HARNESS_REVIEW_MODEL_LABELS`.
+
+## Publishing review verdicts (#19)
+
+`harness_publish_verdict(review_pr, head_sha, verdict, body, session_ids)` posts a Beast review verdict to GitHub as a GitHub App bot. It works on PRs the requester wrote, where GitHub refuses `REQUEST_CHANGES` from the author. It posts publicly, so the calling agent needs its user's approval first: the tool checks the evidence, not the approval.
+
+A refusal fails with `VerdictPublishError` and one of these `error_reason` values.
+
+Checked against the request and the session ledger, before any credential is fetched:
+- `verdict_not_allowed`: the verdict is not exactly `REQUEST_CHANGES` or `COMMENT`. The harness never approves.
+- `missing_pr`, `bad_head_sha`, `bad_body`, `bad_sessions`: an argument is malformed. The body needs a `## Beast Mode review` heading.
+- `owner_not_allowed`: the PR is not in `energration` or `nkllon`.
+- `unknown_session`, `not_independent`, `session_not_finished`: a session is not a finished, observe-only independent review in this ledger.
+- `pr_mismatch`: a session reviewed another repository, or was admitted for another PR.
+- `session_head_mismatch`: a session reviewed another commit.
+- `unknown_family`, `too_few_families`: the sessions don't prove at least two model families.
+
+Checked by the harness's receipts:
+- `already_published`, `publish_in_progress`, `earlier_unconfirmed`: this verdict on this head was already posted, is being posted, or had an unconfirmed post.
+
+Refused while posting. Nothing was posted, and the same call can be tried again once the cause is fixed:
+- `not_configured`, `credential_unavailable`: settings are missing, or the caller key can't be resolved.
+- `ring1_unreachable`, `ring1_auth`, `ring1_denied`, `ring1_rejected`, `ring1_upstream`: Ring 1 could not be reached, refused the caller key, refused by policy, rejected the request, or failed before it wrote.
+- `app_not_installed`, `app_permission`: the App is not installed on the repository, or could not get a `pull_requests: write` token.
+- `head_moved`, `self_authored`: the PR has a newer head, or was written by the bot.
+- `github_refused`: GitHub rejected the review.
+
+Not known:
+- `post_unconfirmed`: the answer was lost or unexpected, or the post failed in an unexpected way, so the review may or may not be on the PR.
+
+**Model family** is the model's vendor, read from the ledger. Kiro serves several vendors' models, so a Kiro review counts only if it was started with an explicit `facets.model`.
+
+**Receipts.** A receipt is written to the sessions database before the post and completed after it. Its state is `publishing`, `published`, `failed` or `unknown`. `harness_verdict_receipts(review_pr)` lists a PR's receipts for audit. The receipt id is also the session in the review's last line and in Ring 1's audit log, so the three records can be matched.
+
+**Unconfirmed posts are never retried.** Ring 1 has no route for looking a review up, so the harness can't tell whether an unconfirmed post landed. It refuses that verdict on that head from then on. Look for the receipt id on the PR.
+
+**Ring 1.** Posts go through the eudorus GitHub broker (`POST /v1/github/reviews`), so the App's private key never reaches this host. There is no other posting path. Ring 1's error text is never passed on, because it could echo a credential: a refusal has a fixed message for its reason, plus the HTTP status. Ring 1's audit log, under the receipt id, may say more. Ring 1 does not check whether the PR is still open. Publishing stays off until these are set:
+- `BEAST_HARNESS_GITHUB_BROKER_URL` (https, with no spaces, control characters, `@`, query or fragment), `BEAST_HARNESS_GITHUB_BROKER_KEY_ID` and `BEAST_HARNESS_GITHUB_BROKER_AUDIENCE`; optionally `_RUNTIME` (default `beast-harness-mcp`) and `_SUBJECT` (default `beast-harness-verdict`);
+- `BEAST_HARNESS_OP_REF_GITHUB_BROKER_SIGNING_KEY`: the `op://` reference of the harness's Ring 1 caller key.
+
+`/metrics` exposes `beast_harness_verdicts_published_total{verdict}` and `beast_harness_verdict_refusals_total{reason}`.
 
 ## Interactive peers and doorbells
 

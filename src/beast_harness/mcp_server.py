@@ -76,6 +76,8 @@ def _err(exc: Exception, *, trace_id: str | None = None) -> str:
         "error_type": type(exc).__name__,
         "message": str(exc),
     }
+    if getattr(exc, "error_reason", None):
+        body["error_reason"] = exc.error_reason
     if resolved_trace:
         body["trace_id"] = resolved_trace
     return json.dumps(
@@ -255,6 +257,12 @@ def build_mcp_server(substrate: HarnessSubstrate | None = None):
         if registry is None:
             raise PeerError("This harness server has no interactive peer registry configured.")
         return registry
+
+    def _verdicts():
+        publisher = getattr(active_substrate, "verdict_publisher", None)
+        if publisher is None:
+            raise HarnessError("This harness server has no verdict publisher configured.")
+        return publisher
 
     waiters = _InboxWaiters()
     METRICS.register_collector("peer_inbox_waiters", waiters.prometheus_lines)
@@ -600,6 +608,52 @@ def build_mcp_server(substrate: HarnessSubstrate | None = None):
                 if gate is None:
                     raise HarnessError("This harness server has no review budget configured.")
                 return _ok(await _in_thread(gate.pr_summary, review_pr=review_pr))
+            except Exception as exc:
+                return _err(exc, trace_id=trace_id)
+
+    @mcp.tool()
+    async def harness_publish_verdict(
+        review_pr: str,
+        head_sha: str,
+        verdict: str,
+        body: str,
+        session_ids: list[str],
+    ) -> str:
+        """Publish a Beast review verdict on a GitHub PR as the harness's App bot (#19).
+
+        This posts publicly on GitHub: get your user's approval first. The tool checks the
+        evidence, not the approval. verdict is REQUEST_CHANGES or COMMENT; approving is never
+        possible. head_sha must be the PR's current head and the commit every session
+        reviewed. session_ids must be finished independent reviews of this PR, from this
+        harness, by at least two model families (run Kiro with an explicit facets.model).
+        body needs a '## Beast Mode review' heading; the harness adds the session list.
+
+        Returns a receipt with the review id and URL. A refusal returns error_type
+        VerdictPublishError with a stable error_reason. Never work around one with gh. After
+        post_unconfirmed, look for the receipt id on the PR and tell your user: the harness
+        will not post that verdict on that head again.
+        """
+        with bind_trace_context() as trace_id:
+            try:
+                receipt = await _in_thread(
+                    _verdicts().publish,
+                    review_pr=review_pr,
+                    head_sha=head_sha,
+                    verdict=verdict,
+                    body=body,
+                    session_ids=session_ids,
+                )
+                return _ok({"receipt": receipt}, trace_id=trace_id)
+            except Exception as exc:
+                return _err(exc, trace_id=trace_id)
+
+    @mcp.tool()
+    async def harness_verdict_receipts(review_pr: str) -> str:
+        """Every verdict receipt for one PR, oldest first, for audit against GitHub (#19)."""
+        with bind_trace_context() as trace_id:
+            try:
+                receipts = await _in_thread(_verdicts().receipts.for_pr, review_pr=review_pr)
+                return _ok({"receipts": receipts}, trace_id=trace_id)
             except Exception as exc:
                 return _err(exc, trace_id=trace_id)
 
