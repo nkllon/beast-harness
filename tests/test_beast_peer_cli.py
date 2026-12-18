@@ -1251,6 +1251,38 @@ def test_watch_reconnects_quietly_and_gives_up_at_its_timeout(
     assert "retrying in 5 s" in err
 
 
+_STALLING_PROXY = """
+import json, sys, time
+if sys.argv[1] == "init":
+    time.sleep(600)
+for line in sys.stdin:
+    msg = json.loads(line)
+    if msg.get("method") == "initialize":
+        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {}}), flush=True)
+time.sleep(600)
+"""
+
+
+@pytest.mark.parametrize("stall", ["init", "call"])
+def test_watch_timeout_bounds_a_stalled_proxy(
+    env: dict[str, str], tmp_path: Path, stall: str
+) -> None:
+    """A proxy that hangs while starting, or answers initialize and then never answers
+    peer_inbox, cannot keep the watcher past its --timeout, even with a long MCP timeout."""
+    pid = _peer_id("codex", tmp_path)
+    _seed_state(env, pid, "codex", tmp_path)
+    proxy = tmp_path / "stall.py"
+    proxy.write_text(_STALLING_PROXY)
+    env["BEAST_PEER_MCP_CMD"] = f"{sys.executable} {proxy} {stall}"
+    env["BEAST_PEER_TIMEOUT_SECONDS"] = "600"
+    started = time.monotonic()
+    proc = _watch(env, pid, tmp_path, "--timeout", "2")
+    out, err = proc.communicate(timeout=60)
+    assert proc.returncode == 0, err
+    assert time.monotonic() - started < 8
+    assert "no new doorbell" in out and "did not answer in time" in out
+
+
 def test_watch_refuses_an_unregistered_peer_and_a_bad_timeout(
     env: dict[str, str], tmp_path: Path
 ) -> None:
@@ -1848,6 +1880,8 @@ def test_watch_diagnostics_never_echo_a_lease_or_bearer(
 
         def call(self, tool: str, args: dict[str, object]) -> dict[str, object]:
             calls.append(tool)
+            if len(calls) == 3:  # a broken pipe is a reconnect, not the watcher's end
+                raise OSError(9, f"Bad file descriptor {lease}")
             if len(calls) % 2:  # a JSON-RPC error, as StdioMcp raises it
                 raise beast_peer.PeerCliError(
                     f"MCP error: bad lease_id={lease} Authorization: Bearer TOKEN-SENTINEL"
@@ -1868,4 +1902,5 @@ def test_watch_diagnostics_never_echo_a_lease_or_bearer(
     assert "retrying" in out.err and "last error" in out.out
     assert len(calls) >= 2
     assert "returned an MCP error" in out.err and "refused the request" in out.err
+    assert "lost the connection" in out.err and len(calls) >= 3
     assert lease not in text and "TOKEN-SENTINEL" not in text

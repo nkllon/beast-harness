@@ -94,6 +94,8 @@ WATCH_MAX_TIMEOUT_SECONDS = 24 * 3600.0
 WATCH_FALLBACK_POLL_SECONDS = 60.0  # only against a server without the long-poll
 WATCH_BACKOFF_SECONDS = (5.0, 300.0)
 WATCH_EARLY_SECONDS = 2.0  # a long-poll that answers sooner with nothing new is throttled
+# How long past --timeout the watcher waits for a reply already in flight.
+WATCH_REPLY_GRACE_SECONDS = 2.0
 FAMILIES = ("claude-code", "codex", "antigravity", "kiro", "other")
 FAMILY_PREFIX = {
     "claude-code": "claude",
@@ -1263,6 +1265,8 @@ def _watch_diag(exc: BaseException) -> str:
     """A fixed, safe line for a watcher failure. The watcher's output lands in an agent
     transcript, so text that came from the server or the proxy (an MCP error, a tool's
     refusal message) is never echoed: it could quote a lease or a credential."""
+    if isinstance(exc, OSError):
+        return "lost the connection to the beast-harness proxy"
     text = str(exc)
     if text in _WATCH_SAFE_ERRORS:
         return text
@@ -1301,15 +1305,19 @@ def cmd_watch(args: argparse.Namespace) -> int:
             polled = True
             loaded_lease = state.get("lease_id")
             ignore = (_watch_ignore(pid) + sorted(unusable))[-INBOX_LIMIT:]
-            wait = max(0.0, min(WATCH_WAIT_SECONDS, remaining))
             try:
+                # Every MCP step, proxy start included, ends by the watcher's own deadline
+                # (plus a short grace for the reply in flight): --timeout is a hard bound.
+                hard_end = deadline + WATCH_REPLY_GRACE_SECONDS
                 if mcp is None:
-                    mcp = StdioMcp(cmd, CALL_TIMEOUT_SECONDS)
-                mcp.extend(wait + CALL_TIMEOUT_SECONDS)
+                    mcp = StdioMcp(cmd, min(CALL_TIMEOUT_SECONDS, hard_end - time.monotonic()))
+                left = deadline - time.monotonic()
+                wait = max(0.0, min(WATCH_WAIT_SECONDS, left))
+                mcp.extend(min(wait + CALL_TIMEOUT_SECONDS, hard_end - time.monotonic()))
                 sent_at = time.time()
                 reply = _watch_poll(mcp, state, wait, ignore)
                 read_at = time.time()
-            except PeerCliError as exc:  # server, proxy or network trouble: reconnect later
+            except (PeerCliError, OSError) as exc:  # server, proxy or pipe trouble: reconnect
                 if mcp is not None:
                     mcp.close()
                     mcp = None
