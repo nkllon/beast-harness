@@ -304,11 +304,11 @@ class ModelOpsDeploymentReader:
             raise OperationsError("ModelOps returned a package for a different target graph.")
         for key in ("package_id", "manifest_digest"):
             value = package.get(key)
-            if not isinstance(value, str) or not _IDENT_RE.match(value):
+            if not isinstance(value, str) or not _IDENT_RE.fullmatch(value):
                 raise OperationsError(f"ModelOps semantic package carries no valid {key}.")
         commit = package.get("source_commit")
         if commit not in (None, "") and (
-            not isinstance(commit, str) or not _COMMIT_RE.match(commit)
+            not isinstance(commit, str) or not _COMMIT_RE.fullmatch(commit)
         ):
             raise OperationsError("ModelOps semantic package carries an invalid source_commit.")
         if not isinstance(bindings, list):
@@ -389,7 +389,7 @@ def extract_deployment_contract(active: ActivePackage) -> DeploymentContract:
     seen: set[str] = set()
     for node in _values(index, PLAN_NODE, "hasSecretBinding", kind="IRI"):
         env_var = _one(index, node, "envVarName")
-        if not _ENV_VAR_RE.match(env_var):
+        if not _ENV_VAR_RE.fullmatch(env_var):
             raise OperationsError("Deployment model has an invalid secret envVarName.")
         if env_var in seen:
             raise OperationsError("Deployment model has a duplicate secret envVarName.")
@@ -418,7 +418,7 @@ def extract_deployment_contract(active: ActivePackage) -> DeploymentContract:
     if not _is_safe_literal(image_reference, _IMAGE_REF_RE):
         raise OperationsError("bhzd:imageReference is not a valid image reference.")
     image_revision = _one(index, PLAN_NODE, "imageRevision").lower()
-    if not _SHA_RE.match(image_revision):
+    if not _SHA_RE.fullmatch(image_revision):
         raise OperationsError("bhzd:imageRevision must be a full 40-hex commit SHA.")
 
     host_fields: list[tuple[str, str]] = []
@@ -440,11 +440,11 @@ def extract_deployment_contract(active: ActivePackage) -> DeploymentContract:
     source_commit = pkg.get("source_commit") or ""
     if not (
         isinstance(package_id, str)
-        and _IDENT_RE.match(package_id)
+        and _IDENT_RE.fullmatch(package_id)
         and isinstance(manifest_digest, str)
-        and _IDENT_RE.match(manifest_digest)
+        and _IDENT_RE.fullmatch(manifest_digest)
         and isinstance(source_commit, str)
-        and (source_commit == "" or _COMMIT_RE.match(source_commit))
+        and (source_commit == "" or _COMMIT_RE.fullmatch(source_commit))
     ):
         raise OperationsError("Active deployment package identity is invalid.")
     return DeploymentContract(
@@ -474,10 +474,12 @@ def observe_runtime(substrate: Any, env: Mapping[str, str] | None = None) -> Run
     reference = source.get("BEAST_HARNESS_IMAGE_REFERENCE", "").strip() or None
     allow = substrate.enabled_driver_allowlist
     return RuntimeObservation(
-        image_revision=revision if revision and _SHA_RE.match(revision) else None,
+        image_revision=revision if revision and _SHA_RE.fullmatch(revision) else None,
         # Reported back to the operator, so anything that is not a plain image reference
         # (an op:// reference or a pasted credential in the env) is reported as unavailable.
-        image_reference=reference if reference and _IMAGE_REF_RE.match(reference) else None,
+        image_reference=(
+            reference if reference and _is_safe_literal(reference, _IMAGE_REF_RE) else None
+        ),
         local_driver_ids=tuple(substrate.local_driver_ids()),
         enabled_driver_allowlist=tuple(sorted(allow)) if allow is not None else None,
     )
@@ -742,7 +744,7 @@ def _require_request_schema(record: Any, stem: str) -> None:
     commit = record.get("source_commit")
     history = record.get("history")
     checks = (
-        record.get("receipt_id") == stem and bool(_RECEIPT_ID_RE.match(stem)),
+        record.get("receipt_id") == stem and bool(_RECEIPT_ID_RE.fullmatch(stem)),
         isinstance(status, str) and status in REPLACEMENT_STATES,
         _is_iso_timestamp(record.get("created_at")),
         _is_iso_timestamp(record.get("updated_at")),
@@ -826,7 +828,7 @@ class OpsReceiptLedger:
 
     def append(self, receipt: Mapping[str, Any]) -> dict[str, Any]:
         body = {"created_at": _now_iso(), **receipt}
-        if not _RECEIPT_ID_RE.match(str(body.get("receipt_id", ""))):
+        if not _RECEIPT_ID_RE.fullmatch(str(body.get("receipt_id", ""))):
             raise OperationsError("Operations receipt requires a valid receipt_id.")
         line = json.dumps(body, sort_keys=True, separators=(",", ":"), default=str) + "\n"
         with self._lock:
@@ -870,7 +872,7 @@ class OpsReceiptLedger:
         return counts
 
     def _request_path(self, receipt_id: str) -> Path:
-        if not _RECEIPT_ID_RE.match(receipt_id):
+        if not _RECEIPT_ID_RE.fullmatch(receipt_id):
             raise OperationsError("Unknown replacement request id.")
         return self._requests / f"{receipt_id}.json"
 
@@ -1220,7 +1222,7 @@ class ReconcileService:
             **self._base_receipt("harness_ops_update_replacement", receipt_id, peer),
             "request_id": (
                 request_id
-                if isinstance(request_id, str) and _RECEIPT_ID_RE.match(request_id)
+                if isinstance(request_id, str) and _RECEIPT_ID_RE.fullmatch(request_id)
                 else "invalid"
             ),
             "status": (

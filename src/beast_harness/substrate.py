@@ -145,6 +145,15 @@ class HarnessSubstrate:
     def _driver_enabled(self, driver_id: str) -> bool:
         return self._enabled_driver_ids is None or driver_id in self._enabled_driver_ids
 
+    def _require_followup_driver_enabled(self, session: SessionRecord) -> None:
+        if session.driver_id != getattr(self._beast_peer_driver, "driver_id", None) and not (
+            self._driver_enabled(session.driver_id)
+        ):
+            raise CapabilityValidationError(
+                f"Driver {session.driver_id!r} is disabled by the operator; "
+                "this session takes no follow-ups."
+            )
+
     def local_driver_ids(self) -> list[str]:
         """Ids of the locally registered drivers (Beast peer federation excluded)."""
         return sorted(
@@ -433,13 +442,7 @@ class HarnessSubstrate:
         facets: dict[str, Any] | None = None,
     ) -> SessionRecord:
         session = self._ledger.assert_followup_allowed(session_id)
-        if session.driver_id != getattr(self._beast_peer_driver, "driver_id", None) and not (
-            self._driver_enabled(session.driver_id)
-        ):
-            raise CapabilityValidationError(
-                f"Driver {session.driver_id!r} is disabled by the operator; "
-                "this session takes no follow-ups."
-            )
+        self._require_followup_driver_enabled(session)
         facets_dict = dict(facets or {})
 
         all_eps = await self._all_endpoints()
@@ -460,6 +463,9 @@ class HarnessSubstrate:
             facets_dict["extra_repos"] = verified_extras
 
         driver = self._resolve_driver(session.driver_id)
+        # Re-checked after the awaits above (discovery, extra ref verification): the operator
+        # may have disabled this driver meanwhile. No await between this check and dispatch.
+        self._require_followup_driver_enabled(session)
         with bind_trace_context(session.trace_id):
             res = await driver.send_followup(session=session, prompt=prompt, facets=facets_dict)
         if res.state.is_terminal:

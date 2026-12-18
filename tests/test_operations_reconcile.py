@@ -1508,3 +1508,34 @@ async def test_driver_disabled_while_a_session_is_prepared_is_not_dispatched(tmp
         )
     assert started == []
     assert cleaned == [str(tmp_path / "wt-1")]
+
+
+async def test_driver_disabled_while_a_followup_is_prepared_is_not_dispatched(tmp_path: Path):
+    from beast_harness.types import CapabilityValidationError
+
+    sub = _substrate(tmp_path)
+    sent: list[str] = []
+
+    class _Session:
+        driver_id = "drv-a"
+        endpoint_id = "drv-a"
+        posture = "https://nkllon.com/ontology/beast-harness#ObserveOnly"
+        trace_id = None
+
+    async def _send_followup(**_kwargs):
+        sent.append("drv-a")
+        raise AssertionError("a disabled driver must not take a follow-up")
+
+    original_all = sub._all_endpoints
+
+    async def _all_endpoints():
+        eps = await original_all()
+        sub.set_enabled_driver_allowlist(["drv-b"])  # disabled during discovery
+        return eps
+
+    sub._ledger.assert_followup_allowed = lambda _sid: _Session()  # type: ignore[method-assign]
+    sub._all_endpoints = _all_endpoints  # type: ignore[method-assign]
+    sub._resolve_driver("drv-a").send_followup = _send_followup  # type: ignore[attr-defined]
+    with pytest.raises(CapabilityValidationError, match="disabled by the operator"):
+        await sub.send(session_id="bh-x", prompt="again")
+    assert sent == []

@@ -242,11 +242,11 @@ def parse_deploy_dry_run(stdout: str) -> ModelTarget:
     package_id, commit = receipt.get("package_id"), receipt.get("source_commit") or ""
     if not (
         isinstance(image, str)
-        and _IMAGE_REF_RE.match(image)
+        and _IMAGE_REF_RE.fullmatch(image)
         and isinstance(container, str)
-        and _CONTAINER_RE.match(container)
+        and _CONTAINER_RE.fullmatch(container)
         and isinstance(package_id, str)
-        and _IDENT_RE.match(package_id)
+        and _IDENT_RE.fullmatch(package_id)
         and isinstance(commit, str)
     ):
         raise RunnerError("Deploy dry-run returned an invalid image, container or package id.")
@@ -360,7 +360,7 @@ class ReconcileRunner:
         for item in env if isinstance(env, list) else []:
             if isinstance(item, str) and item.startswith("BEAST_HARNESS_IMAGE_REVISION="):
                 value = item.split("=", 1)[1].strip().lower()
-                revision = value if _SHA_RE.match(value) else None
+                revision = value if _SHA_RE.fullmatch(value) else None
         return image_id, revision
 
     def _requested_build_id(self, target: ModelTarget, req: dict[str, Any]) -> str | None:
@@ -419,7 +419,7 @@ class ReconcileRunner:
         The output itself is never stored or printed; rerun the deploy by hand to read it."""
         import hashlib
 
-        if not _RECEIPT_ID_RE.match(request_id):
+        if not _RECEIPT_ID_RE.fullmatch(request_id):
             raise RunnerError("Refusing to log for an invalid request id.")
         self.log_dir.mkdir(parents=True, exist_ok=True)
         os.chmod(self.log_dir, 0o700)
@@ -444,7 +444,7 @@ class ReconcileRunner:
             if not isinstance(req, dict):
                 continue
             request_id = req.get("receipt_id")
-            if not isinstance(request_id, str) or not _RECEIPT_ID_RE.match(request_id):
+            if not isinstance(request_id, str) or not _RECEIPT_ID_RE.fullmatch(request_id):
                 continue
             updated = req.get("updated_at")
             try:
@@ -500,7 +500,7 @@ class ReconcileRunner:
             for r in _replacement_list(pending)
             if isinstance(r, dict)
             and isinstance(r.get("receipt_id"), str)
-            and _RECEIPT_ID_RE.match(r["receipt_id"])
+            and _RECEIPT_ID_RE.fullmatch(r["receipt_id"])
         ]
         if not requests:
             self.log("No pending replacement requests.")
@@ -607,7 +607,7 @@ def _read_token(args: argparse.Namespace) -> str:
         raise RunnerError("Operator bearer is empty.")
     # Checked before it goes into a header: http.client would otherwise put a malformed
     # value (say a second line in the token file) verbatim into an exception message.
-    if not _BEARER_RE.match(token):
+    if not _BEARER_RE.fullmatch(token):
         raise RunnerError("Operator bearer is malformed (expected one line of visible ASCII).")
     return token
 
