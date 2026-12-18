@@ -78,8 +78,15 @@ class HarnessSubstrate:
         admitted_capability_digests: Mapping[str, str | Collection[str]] | None = None,
         caller_inbox_notifier: Any | None = None,
         peer_registry: PeerRegistry | None = None,
+        secrets: ChainedSecretProvider | None = None,
+        state_root: Path | None = None,
     ) -> None:
         self._ledger = ledger
+        self.secrets = secrets
+        self.state_root = state_root
+        # Operator-applied allowlist of local driver ids (None = every registered driver).
+        # Only an operator reconcile against the active ModelOps deployment model sets it.
+        self._enabled_driver_ids: frozenset[str] | None = None
         self.peer_registry = peer_registry
         if peer_registry is not None:
             METRICS.register_collector("interactive_peers", peer_registry.prometheus_lines)
@@ -109,12 +116,17 @@ class HarnessSubstrate:
         for drv in self._drivers_by_id.values():
             if drv is self._beast_peer_driver:
                 continue
+            # Disabled drivers still reserve their endpoint ids, so a remote peer can never
+            # shadow an endpoint the operator turned off.
+            enabled = self._driver_enabled(drv.driver_id)
             drv_alive = drv.is_available()
             for raw_ttl in drv.announce_capabilities_ttl():
                 for ep in parse_and_validate_capability_ttl(raw_ttl, alive=drv_alive):
+                    local_endpoint_ids.add(ep.endpoint_id)
+                    if not enabled:
+                        continue
                     normalized = self._normalize_trust_tier(ep)
                     endpoints_by_id[normalized.endpoint_id] = normalized
-                    local_endpoint_ids.add(normalized.endpoint_id)
 
         if self._beast_peer_driver is not None:
             peer_eps = await self._beast_peer_driver.discover_live_peer_endpoints()
@@ -129,6 +141,44 @@ class HarnessSubstrate:
                 endpoints_by_id[normalized.endpoint_id] = normalized
 
         return sorted(endpoints_by_id.values(), key=lambda e: e.endpoint_id)
+
+    def _driver_enabled(self, driver_id: str) -> bool:
+        return self._enabled_driver_ids is None or driver_id in self._enabled_driver_ids
+
+    def _require_followup_driver_enabled(self, session: SessionRecord) -> None:
+        if session.driver_id != getattr(self._beast_peer_driver, "driver_id", None) and not (
+            self._driver_enabled(session.driver_id)
+        ):
+            raise CapabilityValidationError(
+                f"Driver {session.driver_id!r} is disabled by the operator; "
+                "this session takes no follow-ups."
+            )
+
+    def local_driver_ids(self) -> list[str]:
+        """Ids of the locally registered drivers (Beast peer federation excluded)."""
+        return sorted(
+            drv_id
+            for drv_id, drv in self._drivers_by_id.items()
+            if drv is not self._beast_peer_driver
+        )
+
+    @property
+    def enabled_driver_allowlist(self) -> frozenset[str] | None:
+        return self._enabled_driver_ids
+
+    def set_enabled_driver_allowlist(self, driver_ids: Collection[str] | None) -> None:
+        """Restrict new sessions to ``driver_ids`` (None restores every registered driver).
+
+        Discovery and new starts change at once. Existing sessions on a disabled driver can
+        still be polled, waited on and cancelled, but take no follow-ups.
+        """
+        if driver_ids is None:
+            self._enabled_driver_ids = None
+            return
+        cleaned = frozenset(str(d).strip() for d in driver_ids if str(d).strip())
+        if not cleaned:
+            raise CapabilityValidationError("An enabled-driver allowlist must not be empty.")
+        self._enabled_driver_ids = cleaned
 
     def _normalize_trust_tier(self, ep: EndpointDescriptor) -> EndpointDescriptor:
         allowed_digests = self._admitted_digests.get(ep.endpoint_id)
@@ -293,6 +343,17 @@ class HarnessSubstrate:
 
                 driver = self._resolve_driver(endpoint.driver_id)
                 try:
+                    # Re-checked after the awaits above (ref verification, worktree): an
+                    # operator may have disabled this driver meanwhile. The allowlist applies
+                    # to every session whose dispatch begins after the change.
+                    if endpoint.driver_id != getattr(
+                        self._beast_peer_driver, "driver_id", None
+                    ) and not self._driver_enabled(endpoint.driver_id):
+                        raise CapabilityValidationError(
+                            f"Driver {endpoint.driver_id!r} was disabled by the operator "
+                            "while this session was being prepared.",
+                            trace_id=trace_id,
+                        )
                     initial = await driver.start_run(
                         endpoint=endpoint,
                         prompt=prompt,
@@ -381,6 +442,7 @@ class HarnessSubstrate:
         facets: dict[str, Any] | None = None,
     ) -> SessionRecord:
         session = self._ledger.assert_followup_allowed(session_id)
+        self._require_followup_driver_enabled(session)
         facets_dict = dict(facets or {})
 
         all_eps = await self._all_endpoints()
@@ -401,6 +463,9 @@ class HarnessSubstrate:
             facets_dict["extra_repos"] = verified_extras
 
         driver = self._resolve_driver(session.driver_id)
+        # Re-checked after the awaits above (discovery, extra ref verification): the operator
+        # may have disabled this driver meanwhile. No await between this check and dispatch.
+        self._require_followup_driver_enabled(session)
         with bind_trace_context(session.trace_id):
             res = await driver.send_followup(session=session, prompt=prompt, facets=facets_dict)
         if res.state.is_terminal:
@@ -707,4 +772,6 @@ def create_default_substrate(
             else None
         ),
         admitted_capability_digests=effective_admitted,
+        secrets=effective_secrets,
+        state_root=root,
     )

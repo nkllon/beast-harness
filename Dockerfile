@@ -72,6 +72,13 @@ RUN groupadd -g 10000 beast \
 
 ARG BEAST_HARNESS_OTLP_ENDPOINT=""
 ARG BEAST_HARNESS_OTLP_SERVICE_NAME="beast-harness-mcp"
+# Build identity read by the operator reconcile (harness_reconcile) to compare the running
+# image with the ModelOps deployment model. Build with:
+#   --build-arg BEAST_HARNESS_IMAGE_REVISION=$(git rev-parse HEAD)
+#   --build-arg BEAST_HARNESS_IMAGE_REFERENCE=eudorus-beast-harness-mcp:zane-<short sha>
+# Left empty, the reconcile reports the image as unverifiable and the host runner decides.
+ARG BEAST_HARNESS_IMAGE_REVISION=""
+ARG BEAST_HARNESS_IMAGE_REFERENCE=""
 
 ENV HOME=/var/lib/beast-harness/home \
     XDG_DATA_HOME=/var/lib/beast-harness/home/.local/share \
@@ -81,6 +88,8 @@ ENV HOME=/var/lib/beast-harness/home \
     BEAST_HARNESS_WORKTREE_ROOT=/var/lib/beast-harness/worktrees \
     BEAST_HARNESS_OTLP_ENDPOINT="${BEAST_HARNESS_OTLP_ENDPOINT}" \
     BEAST_HARNESS_OTLP_SERVICE_NAME="${BEAST_HARNESS_OTLP_SERVICE_NAME}" \
+    BEAST_HARNESS_IMAGE_REVISION="${BEAST_HARNESS_IMAGE_REVISION}" \
+    BEAST_HARNESS_IMAGE_REFERENCE="${BEAST_HARNESS_IMAGE_REFERENCE}" \
     PATH="/app/.venv/bin:/usr/local/bin:/usr/bin:/bin"
 
 USER 10000:10000

@@ -4,13 +4,19 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
+import contextvars
 import functools
 import hmac
 import json
+import logging
 import os
+import threading
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
+
+import anyio
 
 try:
     from mcp.server.fastmcp import FastMCP  # type: ignore[import-not-found]
@@ -19,10 +25,12 @@ except ImportError:
 
 from mcp.server.transport_security import TransportSecuritySettings
 
+from beast_harness.operations import ReconcileService, public_error_message
 from beast_harness.peers import DEFAULT_TTL_SECONDS, PeerError
 from beast_harness.secrets import OnePasswordSecretProvider
 from beast_harness.substrate import HarnessSubstrate, create_default_substrate
 from beast_harness.telemetry import (
+    METRICS,
     bind_trace_context,
     get_current_trace_id,
     render_prometheus_metrics,
@@ -406,19 +414,257 @@ def build_mcp_server(substrate: HarnessSubstrate | None = None):
     return mcp
 
 
-class _BearerAuthAndHealthASGI:
-    """ASGI wrapper adding unauthenticated /healthz and fail-closed Bearer auth."""
+logger = logging.getLogger(__name__)
+OPS_MCP_PATH = "/ops/mcp"
+_OPS_PEER: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "beast_harness_ops_peer", default=None
+)
+# Per-request counter of tool calls that reached a handler (and so wrote their own receipt).
+_OPS_HANDLED_LOCK = threading.Lock()
+_OPS_HANDLED: contextvars.ContextVar[list[int] | None] = contextvars.ContextVar(
+    "beast_harness_ops_handled", default=None
+)
 
-    def __init__(self, app: Any, *, auth_token: str | None) -> None:
+
+def build_ops_mcp_server(service: ReconcileService):
+    """Operator-only MCP server. Served solely on /ops/mcp behind the operator bearer."""
+    ops = FastMCP("beast-harness-ops")
+
+    def _run(fn, peer: str | None, **kwargs) -> str:
+        handled = _OPS_HANDLED.get()
+        if handled is not None:
+            with _OPS_HANDLED_LOCK:
+                handled[0] += 1
+        with bind_trace_context() as trace_id:
+            try:
+                return _ok(fn(peer=peer, **kwargs), trace_id=trace_id)
+            except Exception as exc:
+                # Only this module's own messages go back; anything else is named by type.
+                return _err(RuntimeError(public_error_message(exc)), trace_id=trace_id)
+
+    @ops.tool()
+    async def harness_reconcile(
+        mode: Any = "report",
+        request_replacement: Any = False,
+    ) -> str:
+        """Compare the running harness with its active ModelOps deployment model.
+
+        mode="report" only reports drift. mode="apply" also reloads in place what the
+        process owns (1Password secret references, enabled-driver allowlist).
+        request_replacement=True records a container replacement request when the image
+        differs or cannot be verified; the zane host runner carries it out through the
+        existing eudorus deploy path. Every call returns and records a receipt.
+        """
+        return await asyncio.to_thread(
+            _run,
+            service.reconcile,
+            _OPS_PEER.get(),
+            mode=mode,
+            request_replacement=request_replacement,
+        )
+
+    @ops.tool()
+    async def harness_ops_receipts(limit: Any = 20) -> str:
+        """Most recent operator receipts, newest first (names, ids and digests only)."""
+        return await asyncio.to_thread(_run, service.receipts, _OPS_PEER.get(), limit=limit)
+
+    @ops.tool()
+    async def harness_ops_replacements(status: Any = None) -> str:
+        """Container replacement requests, optionally filtered by status."""
+        return await asyncio.to_thread(_run, service.replacements, _OPS_PEER.get(), status=status)
+
+    @ops.tool()
+    async def harness_ops_update_replacement(
+        request_id: Any = None,
+        status: Any = None,
+        deploy_rc: Any = None,
+        reason: Any = None,
+    ) -> str:
+        """Advance a replacement request (claimed, completed, failed, superseded,
+        already_current) with an optional deploy_rc and reason. Used by the zane host runner."""
+        return await asyncio.to_thread(
+            _run,
+            service.update_replacement,
+            _OPS_PEER.get(),
+            request_id=request_id,
+            status=status,
+            deploy_rc=deploy_rc,
+            reason=reason,
+        )
+
+    return ops
+
+
+# Parameters are typed Any on purpose: argument validation happens in the service, so a
+# malformed call still produces a receipt instead of failing before any handler runs.
+OPS_TOOL_NAMES = frozenset(
+    {
+        "harness_reconcile",
+        "harness_ops_receipts",
+        "harness_ops_replacements",
+        "harness_ops_update_replacement",
+    }
+)
+_MAX_OPS_BODY = 1024 * 1024
+
+
+class _BodyTooLarge(Exception):
+    pass
+
+
+async def _read_body(receive: Any) -> bytes | None:
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        message = await receive()
+        if message.get("type") == "http.disconnect":
+            return None
+        body = message.get("body", b"")
+        total += len(body)
+        if total > _MAX_OPS_BODY:
+            raise _BodyTooLarge
+        chunks.append(body)
+        if not message.get("more_body", False):
+            return b"".join(chunks)
+
+
+def _classify_ops_body(body: bytes) -> tuple[list[str], int]:
+    """Split an /ops POST body into the reasons the ops tools would never see each call, and
+    the number of tools/call messages that should reach a tool handler."""
+    if not body.strip():
+        return ["malformed_request"], 0
+    try:
+        decoded = json.loads(body)
+    except (ValueError, RecursionError):
+        return ["malformed_request"], 0
+    messages = decoded if isinstance(decoded, list) else [decoded]
+    if not messages:
+        return ["malformed_request"], 0
+    rejections: list[str] = []
+    accepted = 0
+    for message in messages:
+        if not isinstance(message, dict):
+            rejections.append("malformed_request")
+            continue
+        if message.get("method") != "tools/call":
+            continue
+        params = message.get("params")
+        name = params.get("name") if isinstance(params, dict) else None
+        if not isinstance(name, str) or name not in OPS_TOOL_NAMES:
+            rejections.append("unknown_tool")
+            continue
+        arguments = params.get("arguments")
+        if arguments is not None and not isinstance(arguments, dict):
+            rejections.append("invalid_arguments")
+            continue
+        accepted += 1
+    return rejections, accepted
+
+
+def _bearer_from_scope(scope: dict[str, Any]) -> str:
+    for key, val in scope.get("headers") or ():
+        if key.lower() == b"authorization":
+            auth_header = val.decode("latin-1").strip()
+            if auth_header.lower().startswith("bearer "):
+                return auth_header[7:].strip()
+            return ""
+    return ""
+
+
+def _bearer_matches(supplied: str, expected: str) -> bool:
+    """Constant-time comparison on bytes, so non-ASCII input is a plain mismatch."""
+    if not supplied:
+        return False
+    return hmac.compare_digest(
+        supplied.encode("utf-8", "surrogateescape"), expected.encode("utf-8")
+    )
+
+
+def _client_host(scope: dict[str, Any]) -> str | None:
+    client = scope.get("client")
+    if isinstance(client, (list, tuple)) and client:
+        return str(client[0])
+    return None
+
+
+async def _send_json(send: Any, status: int, payload: dict[str, Any], extra=()) -> None:
+    body = json.dumps(payload, sort_keys=True).encode("utf-8")
+    await send(
+        {
+            "type": "http.response.start",
+            "status": status,
+            "headers": [
+                (b"content-type", b"application/json"),
+                *extra,
+                (b"content-length", str(len(body)).encode("ascii")),
+            ],
+        }
+    )
+    await send({"type": "http.response.body", "body": body})
+
+
+class _BearerAuthAndHealthASGI:
+    """ASGI wrapper adding unauthenticated /healthz and fail-closed Bearer auth.
+
+    With an operator token it also serves the operator-only MCP app on /ops/mcp. That
+    path accepts only the operator bearer; the requester bearer never reaches it, and the
+    requester /mcp app never lists or serves the ops tools.
+    """
+
+    def __init__(
+        self,
+        app: Any,
+        *,
+        auth_token: str | None,
+        ops_app: Any | None = None,
+        operator_token: str | None = None,
+        ops_service: ReconcileService | None = None,
+    ) -> None:
         self._app = app
         self._auth_token = auth_token
+        self._ops_app = ops_app
+        self._operator_token = operator_token
+        self._ops_service = ops_service
+
+    async def _lifespan(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        # Run both inner apps' lifespans (each owns an MCP session manager).
+        message = await receive()
+        if message.get("type") != "lifespan.startup":
+            return
+        stack = contextlib.AsyncExitStack()
+        try:
+            for inner in (self._app, self._ops_app):
+                await stack.enter_async_context(inner.router.lifespan_context(inner))
+        except BaseException as exc:
+            await stack.aclose()
+            await send({"type": "lifespan.startup.failed", "message": str(exc)})
+            return
+        await send({"type": "lifespan.startup.complete"})
+        await receive()
+        try:
+            await stack.aclose()
+        except BaseException as exc:
+            await send({"type": "lifespan.shutdown.failed", "message": str(exc)})
+            return
+        await send({"type": "lifespan.shutdown.complete"})
 
     async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") == "lifespan" and self._ops_app is not None:
+            await self._lifespan(scope, receive, send)
+            return
         if scope.get("type") != "http":
             await self._app(scope, receive, send)
             return
 
         path = scope.get("path", "")
+        if path == OPS_MCP_PATH or path.startswith(OPS_MCP_PATH + "/") or path == "/ops":
+            await self._serve_ops(scope, receive, send)
+            return
+        if path.startswith("/ops/"):
+            await _send_json(
+                send, 404, {"ok": False, "schema_version": SCHEMA_VERSION, "error": "not_found"}
+            )
+            return
         method = str(scope.get("method", "GET")).upper()
         if path == "/metrics" and method in {"GET", "HEAD"}:
             body = (await asyncio.to_thread(render_prometheus_metrics)).encode("utf-8")
@@ -476,7 +722,7 @@ class _BearerAuthAndHealthASGI:
             supplied = ""
             if auth_header.lower().startswith("bearer "):
                 supplied = auth_header[7:].strip()
-            if not supplied or not hmac.compare_digest(supplied, self._auth_token):
+            if not _bearer_matches(supplied, self._auth_token):
                 body = json.dumps(
                     {
                         "ok": False,
@@ -501,6 +747,89 @@ class _BearerAuthAndHealthASGI:
 
         await self._app(scope, receive, send)
 
+    async def _serve_ops(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if self._ops_app is None or self._operator_token is None:
+            await _send_json(
+                send, 404, {"ok": False, "schema_version": SCHEMA_VERSION, "error": "not_found"}
+            )
+            return
+        peer = _client_host(scope)
+        supplied = _bearer_from_scope(scope)
+        if not _bearer_matches(supplied, self._operator_token):
+            if self._ops_service is not None:
+                await asyncio.to_thread(
+                    self._ops_service.record_denied,
+                    peer=peer,
+                    reason="missing_bearer" if not supplied else "bad_bearer",
+                )
+            await _send_json(
+                send,
+                401,
+                {"ok": False, "schema_version": SCHEMA_VERSION, "error": "unauthorized"},
+                extra=((b"www-authenticate", b"Bearer"),),
+            )
+            return
+        replay_receive = receive
+        expected_calls = 0
+        if scope.get("method") == "POST":
+            try:
+                body = await _read_body(receive)
+            except _BodyTooLarge:
+                if self._ops_service is not None:
+                    await asyncio.to_thread(
+                        self._ops_service.record_call_rejected,
+                        peer=peer,
+                        reason="malformed_request",
+                    )
+                await _send_json(
+                    send,
+                    413,
+                    {"ok": False, "schema_version": SCHEMA_VERSION, "error": "too_large"},
+                )
+                return
+            if body is None:
+                return
+            rejections, expected_calls = _classify_ops_body(body)
+            if self._ops_service is not None:
+                for reason in rejections:
+                    await asyncio.to_thread(
+                        self._ops_service.record_call_rejected, peer=peer, reason=reason
+                    )
+            replayed = False
+
+            async def replay_receive() -> dict[str, Any]:
+                nonlocal replayed
+                if not replayed:
+                    replayed = True
+                    return {"type": "http.request", "body": body, "more_body": False}
+                return await receive()
+
+        handled = [0]
+        token = _OPS_PEER.set(peer)
+        handled_token = _OPS_HANDLED.set(handled)
+        try:
+            await self._ops_app(scope, replay_receive, send)
+        finally:
+            _OPS_HANDLED.reset(handled_token)
+            _OPS_PEER.reset(token)
+            # A recognised tool call the transport refused (bad envelope, Accept header, ...)
+            # never reached a handler: receipt it here so every tools/call leaves a record.
+            with _OPS_HANDLED_LOCK:
+                missing = expected_calls - handled[0]
+            if missing > 0 and self._ops_service is not None:
+                # Shielded so a cancelled request still leaves its receipts; a ledger failure
+                # is logged rather than replacing the response the client already has.
+                with anyio.CancelScope(shield=True):
+                    try:
+                        for _ in range(missing):
+                            await asyncio.to_thread(
+                                self._ops_service.record_call_rejected,
+                                peer=peer,
+                                reason="transport_rejected",
+                            )
+                    except Exception:
+                        logger.exception("Could not record a transport_rejected ops receipt.")
+
 
 def build_streamable_http_app(
     substrate: HarnessSubstrate | None = None,
@@ -509,25 +838,58 @@ def build_streamable_http_app(
     allowed_hosts: Sequence[str] | None = None,
     streamable_http_path: str = "/mcp",
     allow_unauthenticated: bool = False,
+    operator_token: str | None = None,
+    ops_service: ReconcileService | None = None,
 ) -> Any:
-    """Build a hardened Streamable HTTP ASGI app with /healthz and Bearer auth."""
+    """Build a hardened Streamable HTTP ASGI app with /healthz and Bearer auth.
+
+    ``operator_token`` enables the operator-only /ops/mcp endpoint. It must be distinct from
+    the requester ``auth_token``; without it /ops/mcp answers 404.
+    """
     cleaned_token = (auth_token or "").strip() or None
     if cleaned_token is None and not allow_unauthenticated:
         raise ValueError(
             "Streamable HTTP MCP requires an auth token "
             "(set BEAST_HARNESS_MCP_AUTH_TOKEN or pass --allow-unauthenticated)."
         )
+    cleaned_operator = (operator_token or "").strip() or None
+    if cleaned_operator is not None:
+        if len(cleaned_operator) < 32:
+            raise ValueError("The operator token must be at least 32 characters.")
+        if cleaned_token is not None and _bearer_matches(cleaned_operator, cleaned_token):
+            raise ValueError("The operator token must differ from the requester auth token.")
 
     hosts = list(allowed_hosts) if allowed_hosts else ["127.0.0.1:*", "localhost:*"]
-    mcp = build_mcp_server(substrate)
+    security = TransportSecuritySettings(
+        enable_dns_rebinding_protection=True,
+        allowed_hosts=hosts,
+    )
+    active_substrate = substrate if substrate is not None else create_default_substrate()
+    mcp = build_mcp_server(active_substrate)
     inner = mcp.streamable_http_app(
         streamable_http_path=streamable_http_path,
-        transport_security=TransportSecuritySettings(
-            enable_dns_rebinding_protection=True,
-            allowed_hosts=hosts,
-        ),
+        transport_security=security,
     )
-    return _BearerAuthAndHealthASGI(inner, auth_token=cleaned_token)
+    if cleaned_operator is None:
+        return _BearerAuthAndHealthASGI(inner, auth_token=cleaned_token)
+
+    service = ops_service or ReconcileService.from_substrate(active_substrate)
+    METRICS.register_collector("operator_reconcile", service.prometheus_lines)
+    # Stateless: every operator request runs in its own context, so receipts are attributed
+    # to the request that made the call, not to whoever opened a session first.
+    ops_inner = build_ops_mcp_server(service).streamable_http_app(
+        streamable_http_path=OPS_MCP_PATH,
+        transport_security=security,
+        stateless_http=True,
+        json_response=True,
+    )
+    return _BearerAuthAndHealthASGI(
+        inner,
+        auth_token=cleaned_token,
+        ops_app=ops_inner,
+        operator_token=cleaned_operator,
+        ops_service=service,
+    )
 
 
 def _resolve_auth_token() -> str | None:
@@ -542,6 +904,20 @@ def _resolve_auth_token() -> str | None:
     op_provider = OnePasswordSecretProvider.from_env()
     if op_provider is not None and op_provider.has_secret("BEAST_HARNESS_MCP_AUTH_TOKEN"):
         return op_provider.get_secret("BEAST_HARNESS_MCP_AUTH_TOKEN")
+    return None
+
+
+def _resolve_operator_token() -> str | None:
+    env_token = os.environ.get("BEAST_HARNESS_MCP_OPERATOR_TOKEN", "").strip()
+    if env_token:
+        return env_token
+    token_file = os.environ.get("BEAST_HARNESS_MCP_OPERATOR_TOKEN_FILE", "").strip()
+    if token_file:
+        path = Path(token_file)
+        if path.exists():
+            val = path.read_text(encoding="utf-8").strip()
+            if val:
+                return val
     return None
 
 
@@ -595,5 +971,6 @@ def main(argv: Sequence[str] | None = None) -> None:
         auth_token=_resolve_auth_token(),
         allowed_hosts=list(dict.fromkeys(allowed_hosts)),
         allow_unauthenticated=args.allow_unauthenticated,
+        operator_token=_resolve_operator_token(),
     )
     uvicorn.run(app, host=args.host, port=args.port, log_level="info")
