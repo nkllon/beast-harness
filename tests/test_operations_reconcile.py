@@ -1337,3 +1337,53 @@ def test_running_build_is_checked_by_immutable_id_not_by_tag(tmp_path: Path):
     req = _request()
     assert runner._requested_build_id(target, req) == "sha256:new"
     assert runner._running_requested_build(target, req) is False
+
+
+def test_reference_drift_with_the_same_revision_requests_replacement(tmp_path: Path):
+    svc, _, _ = _service(
+        tmp_path,
+        _package(image_revision=RUNNING_SHA),
+        env={
+            "BEAST_HARNESS_IMAGE_REVISION": RUNNING_SHA,
+            "BEAST_HARNESS_IMAGE_REFERENCE": "eudorus-beast-harness-mcp:zane-older",
+        },
+    )
+    out = svc.reconcile(mode="report", request_replacement=True)
+    assert out["replacement_needed"] is True
+    assert out["replacement"]["status"] == "pending"
+
+
+def test_completion_requires_the_exact_image_verified_before_the_deploy(tmp_path: Path):
+    runner_mod = _load_runner()
+    client = _FakeOpsClient([_request()])
+    # The tag moves to another image with the same revision while the deploy runs.
+    ids = {"img:new": "sha256:new", "img:old": "sha256:old"}
+    run, _ = _fake_run("img:new", "sha256:old", image_ids=ids, image_revisions={"img:new": REV_NEW})
+
+    def moving_run(cmd, **kwargs):
+        proc = run(cmd, **kwargs)
+        if str(cmd[0]).endswith("deploy.sh") and "--dry-run" not in cmd:
+            ids["img:new"] = "sha256:rebuilt"
+            ids["img:rebuilt-same-rev"] = "sha256:new"
+        return proc
+
+    runner = runner_mod.ReconcileRunner(
+        client=client,
+        eudorus_root=tmp_path,
+        lock_file=tmp_path / "runner.lock",
+        environment="production",
+        base_url="http://127.0.0.1:1",
+        execute=True,
+        run=moving_run,
+        log=lambda _m: None,
+        log_dir=tmp_path / "logs",
+    )
+    runner._wait_healthy = lambda: True  # type: ignore[method-assign]
+    # Force the container to run the rebuilt image after the deploy.
+    original = runner._running_image_id
+    runner._running_image_id = lambda t: (  # type: ignore[method-assign]
+        "sha256:rebuilt" if client.updates() else original(t)
+    )
+    result = runner.run_once()
+    assert result["status"] == "failed"
+    assert client.updates()[-1]["reason"] == "post_deploy_mismatch"

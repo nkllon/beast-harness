@@ -158,7 +158,10 @@ class OpsMcpClient:
             raise RunnerError(f"Operator endpoint unreachable ({type(exc).__name__}).") from None
         except ValueError:
             raise RunnerError("Operator request could not be built (malformed header).") from None
-        return _parse_mcp_body(body, resp_headers.get("content-type", "")), resp_headers
+        try:
+            return _parse_mcp_body(body, resp_headers.get("content-type", "")), resp_headers
+        except (ValueError, UnicodeDecodeError):
+            raise RunnerError("Operator endpoint returned a malformed response.") from None
 
     def _request(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
         self._next_id += 1
@@ -194,7 +197,12 @@ class OpsMcpClient:
         texts = [c.get("text", "") for c in result.get("content", []) if c.get("type") == "text"]
         if not texts:
             raise RunnerError(f"{tool} returned no text content.")
-        payload = json.loads(texts[0])
+        try:
+            payload = json.loads(texts[0])
+        except ValueError:
+            raise RunnerError(f"{tool} returned malformed JSON.") from None
+        if not isinstance(payload, dict):
+            raise RunnerError(f"{tool} returned an unexpected payload.")
         if not payload.get("ok"):
             raise RunnerError(
                 f"{tool} failed: {_safe_text(payload.get('error_type'), 60)}: "
@@ -487,7 +495,8 @@ class ReconcileRunner:
         if not self._matches_request(final_target, req):
             self._update(request_id, "superseded", reason="model_moved")
             return {**decision, "executed": True, "status": "superseded"}
-        if self._requested_build_id(final_target, req) is None:
+        final_build_id = self._requested_build_id(final_target, req)
+        if final_build_id is None:
             # The local tag moved since the first inspection.
             self._update(request_id, "failed", reason="image_revision_unavailable")
             return {**decision, "executed": True, "status": "failed"}
@@ -516,7 +525,11 @@ class ReconcileRunner:
             after = self.model_target()
             if not self._matches_request(after, req):
                 status, reason = "superseded", "model_moved"
-            elif self._running_requested_build(after, req):
+            elif self._running_image_id(after) == final_build_id and (
+                self._running_requested_build(after, req)
+            ):
+                # Exactly the image verified just before the deploy, not merely another
+                # image that carries the same revision.
                 status, reason = "completed", None
             else:
                 status, reason = "failed", "post_deploy_mismatch"
@@ -534,10 +547,13 @@ class ReconcileRunner:
 
 
 def _read_token(args: argparse.Namespace) -> str:
-    if args.operator_token_file:
-        token = Path(args.operator_token_file).read_text(encoding="utf-8").strip()
-    else:
-        token = sys.stdin.read().strip()
+    try:
+        if args.operator_token_file:
+            token = Path(args.operator_token_file).read_text(encoding="utf-8").strip()
+        else:
+            token = sys.stdin.read().strip()
+    except (OSError, UnicodeDecodeError) as exc:
+        raise RunnerError(f"Cannot read the operator bearer ({type(exc).__name__}).") from None
     if not token:
         raise RunnerError("Operator bearer is empty.")
     # Checked before it goes into a header: http.client would otherwise put a malformed

@@ -1063,10 +1063,19 @@ class ReconcileService:
                 image_status = next(
                     (d["status"] for d in drift if d["field"] == "imageRevision"), "unverifiable"
                 )
-                # Only the image is replaced. A modeled driver missing from the image is
-                # reported but does not trigger a replacement: if the image already matches
-                # the model, replacing it again would loop without changing anything.
-                needs_replace = image_status in {"drift", "unverifiable"}
+                reference_status = next(
+                    (d["status"] for d in drift if d["field"] == "imageReference"), "unverifiable"
+                )
+                # Only the image is replaced: a different revision, an unverifiable one, or a
+                # different modeled image reference (same revision, rebuilt image). A modeled
+                # driver missing from the image is reported but does not trigger a
+                # replacement: if the image already matches the model, replacing it again
+                # would loop without changing anything. The host runner still decides by
+                # immutable image id, so a request for an image already running resolves as
+                # already_current.
+                needs_replace = image_status in {"drift", "unverifiable"} or (
+                    reference_status == "drift"
+                )
                 # Refuse before mutating anything: a reconcile either does all it was asked
                 # or nothing.
                 if request_replacement and needs_replace and self.ledger.has_open_replacement():
