@@ -1594,12 +1594,12 @@ def test_watch_output_stays_bounded_and_caches_only_what_it_printed(
 
     monkeypatch.setattr(beast_peer, "StdioMcp", Mcp)
     printed: set[str] = set()
-    for _ in range(len(bells) // beast_peer.WATCH_MAX_PRINT):
+    while len(printed) < len(bells):
         assert beast_peer.cmd_watch(argparse.Namespace(as_peer=pid, timeout=60.0)) == 0
         out = capsys.readouterr().out
-        assert len(out.encode()) < 12 * 1024  # under the smallest default pipe buffer
+        assert len(out.encode()) <= beast_peer.WATCH_MAX_OUTPUT_BYTES
         batch = {b["doorbell_id"] for b in bells if b["doorbell_id"] in out}
-        assert len(batch) == beast_peer.WATCH_MAX_PRINT and not batch & printed
+        assert 1 <= len(batch) <= beast_peer.WATCH_MAX_PRINT and not batch & printed
         assert set(beast_peer._watch_ignore(pid)) == printed | batch  # cached = printed
         printed |= batch
     assert printed == {b["doorbell_id"] for b in bells}
@@ -2067,3 +2067,68 @@ def test_watch_skips_its_cache_write_once_past_its_hard_end(
         t == beast_peer.LOCK_TIMEOUT_SECONDS for t in locks
     )
     assert "db-0000000000000005" not in json.dumps(beast_peer.load_state(pid).get("shown_ids", []))
+
+
+def test_watch_output_budget_holds_for_non_ascii_notes(tmp_path: Path) -> None:
+    """200 astral-plane characters serialize to 2400 bytes as JSON: the byte budget,
+    not the count, must bound the output, and one doorbell always fits."""
+    bells = [
+        {
+            "doorbell_id": f"db-{n:016x}",
+            "from_peer": "x" * 63,
+            "url": COMMENT,
+            "note": "\U0001f600" * 200,
+        }
+        for n in range(30)
+    ]
+    pid = "codex-" + "y" * 56
+    text, shown = beast_peer._watch_output(pid, bells, f"beast-peer watch --as {pid}")
+    assert len(text.encode()) + 1 <= beast_peer.WATCH_MAX_OUTPUT_BYTES
+    assert 1 <= len(shown) < len(bells) and all(b["doorbell_id"] in text for b in shown)
+    assert f"{len(bells) - len(shown)} more not shown" in text
+    one, shown1 = beast_peer._watch_output(pid, bells[:1], "x")
+    assert shown1 == bells[:1] and len(one.encode()) < beast_peer.WATCH_MAX_OUTPUT_BYTES
+
+
+def test_watch_output_fits_an_undrained_pipe(tmp_path: Path) -> None:
+    """End to end: a watcher whose stdout and stderr are pipes nobody reads until it exits
+    still exits, with a full inbox of the largest notes and a proxy that keeps failing."""
+    script = tmp_path / "drive.py"
+    script.write_text(
+        "import argparse, importlib.util, sys\n"
+        f"spec = importlib.util.spec_from_file_location('bp', {str(CLI)!r})\n"
+        "bp = importlib.util.module_from_spec(spec); spec.loader.exec_module(bp)\n"
+        "pid = 'codex-pipe-00000000'\n"
+        "bp.save_state(pid, {'peer_id': pid, 'family': 'codex', 'label': 'x',\n"
+        "                    'lease_id': 'L', 'cwd': '/'})\n"
+        "bells = [{'doorbell_id': f'db-{n:016x}', 'from_peer': 'x' * 63, 'url': sys.argv[1],\n"
+        "          'note': '\\U0001f600' * 200} for n in range(100)]\n"
+        "calls = []\n"
+        "class Mcp:\n"
+        "    def __init__(self, *a, **k): pass\n"
+        "    def extend(self, s): pass\n"
+        "    def close(self): pass\n"
+        "    def call(self, tool, args):\n"
+        "        calls.append(1)\n"
+        "        if len(calls) < 40: raise bp.PeerCliError('beast-harness proxy exited')\n"
+        "        return {'ok': True, 'wait_supported': True, 'doorbells': bells}\n"
+        "bp.StdioMcp = Mcp\n"
+        "bp.time.sleep = lambda s: None\n"
+        "sys.exit(bp.cmd_watch(argparse.Namespace(as_peer=pid, timeout=600.0)))\n"
+    )
+    env = {**os.environ, "BEAST_PEER_STATE_DIR": str(tmp_path / "state")}
+    # A pipe we read only after exit: if the watcher wrote past the buffer, wait() would
+    # hang and the timeout would fire.
+    proc = subprocess.Popen(
+        [sys.executable, str(script), COMMENT],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=env,
+    )
+    try:
+        assert proc.wait(timeout=30) == 0
+    finally:
+        proc.kill()
+    out, err = proc.stdout.read(), proc.stderr.read()  # type: ignore[union-attr]
+    assert len(out) <= beast_peer.WATCH_MAX_OUTPUT_BYTES and b"db-" in out
+    assert err.count(b"retrying") == beast_peer.WATCH_MAX_RETRY_LINES and b"quiet" in err

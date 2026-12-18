@@ -94,8 +94,12 @@ WATCH_MAX_TIMEOUT_SECONDS = 24 * 3600.0
 WATCH_FALLBACK_POLL_SECONDS = 60.0  # only against a server without the long-poll
 WATCH_BACKOFF_SECONDS = (5.0, 300.0)
 WATCH_EARLY_SECONDS = 2.0  # a long-poll that answers sooner with nothing new is throttled
-# Most doorbells one watcher exit prints: keeps its output well under a pipe buffer.
+# What one watcher exit prints, at most: 20 doorbells and 8 KiB in all, so its output fits
+# any default pipe buffer even if the runtime drains it only after the watcher exits.
 WATCH_MAX_PRINT = 20
+WATCH_MAX_OUTPUT_BYTES = 8192
+# Retry lines a watcher writes to stderr over its whole life, for the same reason.
+WATCH_MAX_RETRY_LINES = 10
 # How long past --timeout the watcher waits for a reply already in flight.
 WATCH_REPLY_GRACE_SECONDS = 2.0
 FAMILIES = ("claude-code", "codex", "antigravity", "kiro", "other")
@@ -1208,6 +1212,21 @@ def _watch_ignore(peer_id: str) -> list[str]:
     return []
 
 
+def _watch_output(
+    peer_id: str, new: list[dict[str, Any]], restart: str
+) -> tuple[str, list[dict[str, Any]]]:
+    """The most of `new` that fits WATCH_MAX_PRINT and WATCH_MAX_OUTPUT_BYTES, rendered,
+    and the doorbells it shows. A note may be 200 non-ASCII characters (12 bytes each as
+    JSON), so the budget is measured, not assumed. One doorbell always fits."""
+    tail = f"After handling it, start the watcher again in the background: {restart}"
+    for n in range(min(len(new), WATCH_MAX_PRINT), 0, -1):
+        # The rest are listed as "more not shown"; they wake the next watcher at once.
+        text = render_doorbells(peer_id, new, n) + "\n" + tail
+        if n == 1 or len(text.encode("utf-8")) + 1 <= WATCH_MAX_OUTPUT_BYTES:
+            return text, new[:n]
+    return "", []
+
+
 def _lock_budget(hard_end: float) -> float:
     """Lock wait for a watcher's best-effort cache write: never past its hard end.
     At or below zero the write is skipped."""
@@ -1311,7 +1330,7 @@ def cmd_watch(args: argparse.Namespace) -> int:
     cmd = shlex.split(os.environ.get("BEAST_PEER_MCP_CMD", "")) or [DEFAULT_MCP_CMD]
     mcp: StdioMcp | None = None
     previous = signal.signal(signal.SIGTERM, _sigterm)  # so the proxy is closed, not orphaned
-    early, polled = 0, False
+    early, polled, retry_lines = 0, False, 0
     unusable: set[str] = set()  # doorbells this client cannot show: never wait on them again
     try:
         while True:
@@ -1338,11 +1357,14 @@ def cmd_watch(args: argparse.Namespace) -> int:
                     mcp.close()
                     mcp = None
                 last_error = _watch_diag(exc)
-                print(
-                    f"beast-peer watch: {last_error}; retrying in {backoff:.0f} s",
-                    file=sys.stderr,
-                    flush=True,
-                )
+                retry_lines += 1
+                if retry_lines <= WATCH_MAX_RETRY_LINES:
+                    more = "" if retry_lines < WATCH_MAX_RETRY_LINES else " (further retries quiet)"
+                    print(
+                        f"beast-peer watch: {last_error}; retrying in {backoff:.0f} s{more}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
                 time.sleep(max(0.0, min(backoff, deadline - time.monotonic())))
                 backoff = min(backoff * 2, WATCH_BACKOFF_SECONDS[1])
                 continue
@@ -1367,15 +1389,10 @@ def cmd_watch(args: argparse.Namespace) -> int:
             if new:
                 # Print before caching: once cached, a restarted watcher treats the bell
                 # as delivered, so a kill in between must cost a duplicate, never a miss.
-                # At most WATCH_MAX_PRINT (about 9 KB at worst), so the output always fits
-                # a pipe buffer even if the runtime drains it only after exit. Only the
-                # printed ones are cached; the rest wake the next watcher at once.
-                print(render_doorbells(pid, new, WATCH_MAX_PRINT))
-                new = new[:WATCH_MAX_PRINT]
-                print(
-                    f"After handling it, start the watcher again in the background: {restart}",
-                    flush=True,
-                )
+                # Bounded output (see WATCH_MAX_OUTPUT_BYTES). Only the printed ones are
+                # cached; the rest wake the next watcher at once.
+                text, new = _watch_output(pid, new, restart)
+                print(text, flush=True)
             budget = _lock_budget(hard_end)
             if budget > 0:
                 with contextlib.suppress(PeerCliError, OSError), _locked(pid, budget):
