@@ -2172,5 +2172,6 @@ def test_ten_of_the_longest_retry_lines_fit_their_byte_budget() -> None:
         OSError(9, "x"),
     ]
     worst = max(len(beast_peer._watch_diag(e)) for e in errors)
-    line = f"beast-peer watch: {'x' * worst}; retrying in 300 s (further retries quiet)\n"
+    most = beast_peer.WATCH_BACKOFF_SECONDS[1]
+    line = f"beast-peer watch: {'x' * worst}; retrying in {most:.0f} s (further retries quiet)\n"
     assert beast_peer.WATCH_MAX_RETRY_LINES * len(line) <= beast_peer.WATCH_MAX_RETRY_BYTES
