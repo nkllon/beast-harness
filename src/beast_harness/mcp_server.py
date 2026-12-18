@@ -49,6 +49,7 @@ from beast_harness.types import (
     CostTier,
     DiscoveryQuery,
     ExecutionPosture,
+    HarnessError,
     LatencyClass,
     RankingProfile,
     TrustTier,
@@ -420,11 +421,13 @@ def build_mcp_server(substrate: HarnessSubstrate | None = None):
         posture: str = "observe_only",
         facets: dict[str, Any] | None = None,
         independent_review: bool = False,
+        review_pr: str | None = None,
     ) -> str:
         """Start a non-blocking async agent run against a verified published git ref or prompt.
 
         Returns immediately with status='running' by default (pass facets={'background': False}
         to block for completion); poll with harness_status or await completion with harness_wait.
+        An independent review of a repo must pass review_pr='owner/repo#N' (see harness_review).
         """
         with bind_trace_context() as trace_id:
             try:
@@ -452,6 +455,7 @@ def build_mcp_server(substrate: HarnessSubstrate | None = None):
                     posture=resolved_posture,
                     facets=facets,
                     independent_review=independent_review,
+                    review_pr=review_pr,
                 )
                 return _ok(
                     {"session": session.model_dump(mode="json")},
@@ -551,8 +555,17 @@ def build_mcp_server(substrate: HarnessSubstrate | None = None):
         max_latency_class: str | None = None,
         facets: dict[str, Any] | None = None,
         timeout_seconds: float = 150.0,
+        review_pr: str | None = None,
     ) -> str:
-        """Run a fresh ObserveOnly independent review against a verified published git ref."""
+        """Run a fresh ObserveOnly independent review against a verified published git ref.
+
+        review_pr='owner/repo#N' is required and must name the repo under review: the harness
+        caps reviews per PR (#14). Round 1
+        reviews the ready head; round 2, the last one, must pass base_ref = the round-1 head
+        (a delta review). Several families on one head count as one round. A refused review
+        returns error_type ReviewBudgetError naming the cap; escalate to the coordinator then.
+        The session's spend is in session.usage; harness_review_spend sums a whole PR.
+        """
         with bind_trace_context() as trace_id:
             try:
                 session = await active_substrate.review(
@@ -569,11 +582,24 @@ def build_mcp_server(substrate: HarnessSubstrate | None = None):
                     max_latency_class=max_latency_class,
                     facets=facets,
                     timeout_seconds=timeout_seconds,
+                    review_pr=review_pr,
                 )
                 return _ok(
                     {"session": session.model_dump(mode="json")},
                     trace_id=session.trace_id or trace_id,
                 )
+            except Exception as exc:
+                return _err(exc, trace_id=trace_id)
+
+    @mcp.tool()
+    async def harness_review_spend(review_pr: str) -> str:
+        """Rounds, caps and summed model spend of every review session for one PR (#14)."""
+        with bind_trace_context() as trace_id:
+            try:
+                gate = getattr(active_substrate, "review_budget", None)
+                if gate is None:
+                    raise HarnessError("This harness server has no review budget configured.")
+                return _ok(await _in_thread(gate.pr_summary, review_pr=review_pr))
             except Exception as exc:
                 return _err(exc, trace_id=trace_id)
 

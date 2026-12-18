@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import os
@@ -25,6 +26,12 @@ from beast_harness.drivers.kiro_driver import KiroCliDriver
 from beast_harness.ledger import SessionLedger
 from beast_harness.peers import PeerRegistry
 from beast_harness.ref_verifier import PublishedRefVerifier
+from beast_harness.review_budget import (
+    ReviewBudgetError,
+    ReviewBudgetGate,
+    ReviewBudgetPolicy,
+    ReviewReservation,
+)
 from beast_harness.secrets import (
     SCRUBBED_DRIVER_ENV_KEYS,
     ChainedSecretProvider,
@@ -48,7 +55,7 @@ from beast_harness.types import (
     LatencyClass,
     NoMatchingEndpointError,
     RankingProfile,
-    RefVerificationError,
+    RunState,
     SessionRecord,
     TrustTier,
     VerifiedRepoRef,
@@ -80,8 +87,15 @@ class HarnessSubstrate:
         peer_registry: PeerRegistry | None = None,
         secrets: ChainedSecretProvider | None = None,
         state_root: Path | None = None,
+        review_budget: ReviewBudgetGate | None = None,
     ) -> None:
         self._ledger = ledger
+        # Spend/round caps for independent reviews (#14). Always present (fail closed): a
+        # substrate built without one gets the default policy.
+        self.review_budget = (
+            review_budget if review_budget is not None else ReviewBudgetGate(ledger)
+        )
+        self._usage_recorded: set[str] = set()
         self.secrets = secrets
         self.state_root = state_root
         # Operator-applied allowlist of local driver ids (None = every registered driver).
@@ -212,6 +226,7 @@ class HarnessSubstrate:
         posture: ExecutionPosture | str = ExecutionPosture.OBSERVE_ONLY,
         facets: dict[str, Any] | None = None,
         independent_review: bool = False,
+        review_pr: str | None = None,
     ) -> SessionRecord:
         if not prompt or not prompt.strip():
             raise CapabilityValidationError("prompt must be non-empty.")
@@ -305,7 +320,17 @@ class HarnessSubstrate:
             },
         ) as span:
             verified_ref: VerifiedRepoRef | None = None
+            reserved = False
+            dispatched = False
             try:
+                if independent_review and (repo_url is None or not repo_url.strip()):
+                    # The caps count rounds per PR head; a review without a repo has neither.
+                    METRICS.inc_review_refusal("no_repo")
+                    raise ReviewBudgetError(
+                        "An independent review needs a published repo_url and review_pr; "
+                        "repo-free independent reviews are refused (#14).",
+                        reason="no_repo",
+                    )
                 if repo_url is not None:
                     verified_ref = await asyncio.to_thread(
                         self._ref_verifier.verify_published_ref,
@@ -316,6 +341,19 @@ class HarnessSubstrate:
                     span.set_attribute("commit_sha", verified_ref.commit_sha)
                     if verified_ref.base_sha:
                         span.set_attribute("base_sha", verified_ref.base_sha)
+                    if independent_review:
+                        # Before any worktree or model call: refused reviews cost nothing.
+                        reservation = await self._reserve_cancel_safe(
+                            session_id=session_id,
+                            review_pr=review_pr,
+                            repo_url=verified_ref.repo_url,
+                            head_sha=verified_ref.commit_sha,
+                            base_sha=verified_ref.base_sha,
+                            endpoint_id=endpoint.endpoint_id,
+                        )
+                        reserved = True
+                        span.set_attribute("review_pr", reservation.review_pr)
+                        span.set_attribute("review_round", reservation.round_number)
                     needs_local_wt = (
                         f"{BH_NS}LocalDetachedWorktree" in endpoint.capabilities
                         and f"{BH_NS}RemoteGitShaMount" not in endpoint.capabilities
@@ -354,6 +392,10 @@ class HarnessSubstrate:
                             "while this session was being prepared.",
                             trace_id=trace_id,
                         )
+                    if reserved:
+                        # Fails closed if the reservation's lease was lost meanwhile.
+                        await asyncio.to_thread(self.review_budget.mark_dispatched, session_id)
+                    dispatched = True
                     initial = await driver.start_run(
                         endpoint=endpoint,
                         prompt=prompt,
@@ -369,10 +411,27 @@ class HarnessSubstrate:
                             verified_ref.local_worktree_path,
                         )
                     raise
-            except HarnessError as exc:
-                if not exc.trace_id:
-                    exc.trace_id = trace_id
-                span.set_error(type(exc).__name__, exc.error_reason or type(exc).__name__)
+            except BaseException as exc:
+                if reserved and not dispatched:
+                    # The driver was never called: no model ran, so give the slot back.
+                    with contextlib.suppress(Exception):
+                        await asyncio.to_thread(self.review_budget.release, session_id)
+                elif reserved:
+                    # The provider may already have billed this run: keep the slot and record
+                    # an ERROR session, which counts against the budget at its estimate.
+                    with contextlib.suppress(Exception):
+                        self._record_failed_dispatch(
+                            session_id=session_id,
+                            endpoint=endpoint,
+                            verified_ref=verified_ref,
+                            facets=facets_dict,
+                            trace_id=trace_id,
+                            exc=exc,
+                        )
+                if isinstance(exc, HarnessError):
+                    if not exc.trace_id:
+                        exc.trace_id = trace_id
+                    span.set_error(type(exc).__name__, exc.error_reason or type(exc).__name__)
                 raise
 
             record = self._ledger.create_session(
@@ -402,6 +461,56 @@ class HarnessSubstrate:
                 )
             return record
 
+    async def _reserve_cancel_safe(self, **kwargs: Any) -> ReviewReservation:
+        """Reserve in a worker thread; if the caller is cancelled meanwhile, the thread may
+        still commit, so wait for it and give back whatever it reserved."""
+        call = asyncio.ensure_future(asyncio.to_thread(self.review_budget.reserve, **kwargs))
+        try:
+            return await asyncio.shield(call)
+        except asyncio.CancelledError:
+            with contextlib.suppress(BaseException):
+                await call
+                await asyncio.to_thread(self.review_budget.release, kwargs["session_id"])
+            raise
+
+    def _record_failed_dispatch(
+        self,
+        *,
+        session_id: str,
+        endpoint: EndpointDescriptor,
+        verified_ref: VerifiedRepoRef | None,
+        facets: dict[str, Any],
+        trace_id: str,
+        exc: BaseException,
+    ) -> None:
+        record = self._ledger.create_session(
+            session_id=session_id,
+            endpoint_id=endpoint.endpoint_id,
+            driver_id=endpoint.driver_id,
+            repo_ref=(
+                verified_ref.model_copy(update={"local_worktree_path": None})
+                if verified_ref is not None
+                else None
+            ),
+            posture=ExecutionPosture.OBSERVE_ONLY,
+            independent_review=True,
+            facets=facets,
+            initial_run=DriverRunResult(
+                native_agent_id="",
+                run_id="",
+                state=RunState.ERROR,
+                error_detail=f"Driver failed after dispatch ({type(exc).__name__}); "
+                "the review counts against its round and budget.",
+            ),
+            trace_id=trace_id,
+        )
+        self._usage_recorded.add(session_id)
+        METRICS.record_review_usage(
+            endpoint=record.endpoint_id,
+            model=self.review_budget.model_label(facets.get("model")),
+            usage=record.usage,
+        )
+
     async def _should_release_worktree_on_turn_end(self, session: SessionRecord) -> bool:
         if session.independent_review:
             return True
@@ -430,6 +539,17 @@ class HarnessSubstrate:
             driver_result,
             clear_worktree=clear_wt,
         )
+        if (
+            updated.independent_review
+            and updated.status.is_terminal
+            and updated.session_id not in self._usage_recorded
+        ):
+            self._usage_recorded.add(updated.session_id)
+            METRICS.record_review_usage(
+                endpoint=updated.endpoint_id,
+                model=self.review_budget.model_label(updated.facets.get("model")),
+                usage=updated.usage,
+            )
         if self._caller_inbox_notifier is not None:
             await self._caller_inbox_notifier(updated)
         return updated
@@ -555,10 +675,15 @@ class HarnessSubstrate:
         max_latency_class: LatencyClass | str | None = None,
         facets: dict[str, Any] | None = None,
         timeout_seconds: float = 300.0,
+        review_pr: str | None = None,
     ) -> SessionRecord:
         if not repo_url or not repo_url.strip():
-            raise RefVerificationError(
-                "Independent review requires a non-empty published repo_url."
+            # Same refusal as start() gives a repo-free independent review.
+            METRICS.inc_review_refusal("no_repo")
+            raise ReviewBudgetError(
+                "An independent review needs a published repo_url and review_pr; "
+                "repo-free independent reviews are refused (#14).",
+                reason="no_repo",
             )
 
         resolved_profile = (
@@ -597,6 +722,7 @@ class HarnessSubstrate:
             posture=ExecutionPosture.OBSERVE_ONLY,
             facets=facets,
             independent_review=True,
+            review_pr=review_pr,
         )
         return await self.wait(started.session_id, timeout_seconds=timeout_seconds)
 
@@ -755,8 +881,12 @@ def create_default_substrate(
     )
     env_wt_root = env_source.get("BEAST_HARNESS_WORKTREE_ROOT", "").strip()
     wt_root = Path(env_wt_root) if env_wt_root else (root / "worktrees")
+    ledger = SessionLedger(db_path)
+    # A malformed budget setting raises here: the server refuses to start (fail closed).
+    review_budget = ReviewBudgetGate(ledger, ReviewBudgetPolicy.from_env(env_source))
     return HarnessSubstrate(
-        ledger=SessionLedger(db_path),
+        ledger=ledger,
+        review_budget=review_budget,
         peer_registry=_default_peer_registry(
             root / "peers.sqlite3"
             if state_dir is not None

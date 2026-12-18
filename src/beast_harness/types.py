@@ -249,6 +249,8 @@ class SessionRecord(BaseModel):
     trace_id: str | None = None
     driver_phase: str | None = None
     driver_diagnostics: dict[str, Any] = Field(default_factory=dict)
+    # Model spend derived from audit_events (beast_harness.usage, #14); never stored apart.
+    usage: dict[str, Any] = Field(default_factory=dict)
     created_at: datetime
     updated_at: datetime
 

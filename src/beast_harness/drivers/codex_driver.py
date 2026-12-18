@@ -67,6 +67,34 @@ def _map_codex_turn_status(raw: str) -> RunState:
     return RunState.RUNNING
 
 
+_CODEX_USAGE_KEYS = {
+    "input_tokens": ("inputTokens", "input_tokens"),
+    "cached_input_tokens": ("cachedInputTokens", "cached_input_tokens"),
+    "output_tokens": ("outputTokens", "output_tokens"),
+    "reasoning_tokens": ("reasoningOutputTokens", "reasoning_output_tokens"),
+}
+
+
+def _codex_token_usage(params: dict[str, Any]) -> dict[str, int] | None:
+    """Cumulative token totals from a Codex token-usage notification (#14), or None."""
+    container = params.get("tokenUsage") or params.get("info") or params.get("msg") or params
+    if isinstance(container, dict) and isinstance(container.get("info"), dict):
+        container = container["info"]
+    if not isinstance(container, dict):
+        return None
+    total = container.get("total") or container.get("total_token_usage")
+    if not isinstance(total, dict):
+        return None
+    usage: dict[str, int] = {}
+    for usage_key, aliases in _CODEX_USAGE_KEYS.items():
+        for alias in aliases:
+            value = total.get(alias)
+            if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+                usage[usage_key] = value
+                break
+    return usage or None
+
+
 class _CodexJsonRpcConnection:
     """Async newline-delimited JSON-RPC v2 client over codex app-server stdio."""
 
@@ -268,6 +296,14 @@ class _CodexJsonRpcConnection:
                             "status": item.get("status"),
                         }
                     )
+        elif method in {"thread/tokenUsage/updated", "codex/event/token_count"}:
+            usage = _codex_token_usage(params)
+            if usage is not None:
+                # Cumulative per thread: keep only the latest snapshot in the audit.
+                self.audit_events[:] = [
+                    ev for ev in self.audit_events if ev.get("type") != "token_usage"
+                ]
+                self.audit_events.append({"type": "token_usage", "cumulative": True, **usage})
         elif method == "turn/completed":
             turn = params.get("turn")
             if isinstance(turn, dict):

@@ -16,13 +16,52 @@ uv sync --extra all --extra dev
 
 ## Entrypoints
 
-- `beast-harness-mcp` — Stdio/SSE Model Context Protocol server (`harness_discover`, `harness_start`, `harness_send`, `harness_status`, `harness_wait`, `harness_result`, `harness_cancel`, `harness_review`).
+- `beast-harness-mcp` — Stdio/SSE Model Context Protocol server (`harness_discover`, `harness_start`, `harness_send`, `harness_status`, `harness_wait`, `harness_result`, `harness_cancel`, `harness_review`, `harness_review_spend`).
 - Interactive peer tools on the same server: `peer_register`, `peer_heartbeat`, `peer_notify`, `peer_inbox`, `peer_ack` (see below).
 - `beast-harness-bridge` — Hosts any local/cloud `HarnessDriver` as a live capability-announcing node on the Beast Network (`beast-mailbox-core` + Redis Streams).
 
 ## `/metrics` authentication
 
 `/healthz` is open. `/metrics` needs a bearer whenever the server has one: either the requester bearer or a scrape-only token set with `BEAST_HARNESS_METRICS_TOKEN` or `BEAST_HARNESS_METRICS_TOKEN_FILE` (at least 32 characters, different from both the requester and the operator token; both names are scrubbed from driver environments). The scrape-only token opens `/metrics` and nothing else. Give it to Prometheus through `authorization: {type: Bearer, credentials_file: ...}` on the scrape job. A scraper without it gets `401` and the target shows as down. `BEAST_HARNESS_METRICS_PUBLIC=1` serves `/metrics` without authentication (logged as a warning at startup): use it only on a tailnet-bound listener while a scraper is moved over. Without any auth token (`--allow-unauthenticated`, local dev) `/metrics` stays open.
+
+## Review spend and caps (#14)
+
+Every session's model spend is in `session.usage`, worked out from its audit events. Fields a driver does not report are left out. The fields are:
+- `input_tokens`, `cached_input_tokens`, `output_tokens` and `reasoning_tokens`, from Codex `thread/tokenUsage/updated` and from Claude `ResultMessage.usage`;
+- `credits`, from Kiro `meteringUsage`;
+- `cost_usd`, from Claude;
+- `tool_calls`.
+
+Codex snapshots are cumulative, so only the latest one counts. NaN, infinite and negative values are ignored. `harness_review_spend(review_pr)` adds them up across a whole PR, round by round.
+
+An independent review must name a published `repo_url` and `review_pr="owner/repo#N"`. The PR's owner/repo must be the repository under review: the comparison ignores case and `.git`, and a mismatch is refused. Repo-free independent reviews are refused. These checks always apply: a substrate built without a gate gets the default policy.
+
+The checks run before any worktree is built or any model is called, inside one SQLite write transaction:
+- **Rounds.** A PR gets at most `BEAST_HARNESS_REVIEW_MAX_ROUNDS` (default 2) rounds. A round is one distinct reviewed head; several families on the same head count as one round.
+- **Delta rule.** Every later round must pass `base_ref` set to the previous round's head.
+- **Sessions per head.** One head gets at most `BEAST_HARNESS_REVIEW_MAX_SESSIONS_PER_HEAD` (default 3) sessions.
+- **Rolling budget.** Each endpoint has a rolling 24-hour budget, kept in the unit that endpoint reports. Set it with `BEAST_HARNESS_REVIEW_BUDGETS`; the defaults are `{"codex-app-server": {"tokens": 3000000}, "kiro-cli": {"credits": 60}}`. Tokens are counted as non-cached input plus output.
+  - The budget counts the endpoint's independent reviews only. A review counts while it was reserved or last updated in the window, or while it is still running.
+  - A running review counts for at least its per-review estimate. So does a finished review that reported nothing. The estimates are set with `BEAST_HARNESS_REVIEW_ESTIMATES`; the defaults are 500,000 tokens for Codex and 5 credits for Kiro. Without an estimate, a review counts for 10% of the cap.
+  - A new review is refused if it would take the endpoint past its cap at its estimate.
+
+**Reservation lease.** A reservation that is neither dispatched nor has a ledger session after 10 minutes is an orphan. That happens when a request is cancelled mid-reserve or the process crashes before dispatch. An orphan stops counting and is reaped at the next reserve; `beast_harness_review_reservations_expired_total` counts the reaped ones. If the lease runs out before the driver is called, the review is refused (`lease_expired`). A dispatched reservation with no session still counts for the 24-hour window, because the provider may already have billed it.
+
+**When a driver fails.** If it fails before it is called, the round slot is given back. If it fails after it was called, the provider may already have billed, so the slot is kept and an ERROR session is recorded.
+
+A refusal fails with `ReviewBudgetError`, whose reason is one of `missing_pr`, `pr_mismatch`, `no_repo`, `round_cap`, `not_delta`, `head_session_cap`, `daily_budget` or `lease_expired`. A malformed setting stops the server at startup.
+
+`/metrics` exposes:
+- `beast_harness_review_tokens_total{endpoint,model,kind}`
+- `beast_harness_review_credits_total`
+- `beast_harness_review_tool_calls_total`
+- `beast_harness_review_usage_missing_total`
+- `beast_harness_review_sessions_admitted_total{round}`
+- `beast_harness_review_rounds_opened_total{round}`
+- `beast_harness_review_refusals_total{reason}`
+- `beast_harness_review_budget_used_ratio{endpoint,unit}`. Alert on this one at 0.8 or above.
+
+The `model` label is always a known model id, `default` or `other`. To add ids, set `BEAST_HARNESS_REVIEW_MODEL_LABELS`.
 
 ## Interactive peers and doorbells
 
