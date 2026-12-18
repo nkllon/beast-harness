@@ -1221,12 +1221,13 @@ def cmd_watch(args: argparse.Namespace) -> int:
     cmd = shlex.split(os.environ.get("BEAST_PEER_MCP_CMD", "")) or [DEFAULT_MCP_CMD]
     mcp: StdioMcp | None = None
     previous = signal.signal(signal.SIGTERM, _sigterm)  # so the proxy is closed, not orphaned
-    early = 0
+    early, polled = 0, False
     try:
         while True:
             remaining = deadline - time.monotonic()
-            if remaining < 1.0:  # too short to be worth one more round trip
+            if remaining <= 0 or (remaining < 1.0 and polled):  # always look at least once
                 break
+            polled = True
             loaded_lease = state.get("lease_id")
             ignore = _watch_ignore(pid)
             wait = max(0.0, min(WATCH_WAIT_SECONDS, remaining))
@@ -1259,7 +1260,7 @@ def cmd_watch(args: argparse.Namespace) -> int:
             if new:
                 # Print before caching: once cached, a restarted watcher treats the bell
                 # as delivered, so a kill in between must cost a duplicate, never a miss.
-                print(render_doorbells(pid, new))
+                print(render_doorbells(pid, new, None))  # every one: all of them get cached
                 print(
                     f"After handling it, start the watcher again in the background: {restart}",
                     flush=True,

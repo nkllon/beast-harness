@@ -1457,3 +1457,70 @@ def test_a_short_watch_does_not_spin_either(monkeypatch: pytest.MonkeyPatch) -> 
     monkeypatch.setattr(beast_peer.time, "monotonic", lambda: now[0])
     assert beast_peer.cmd_watch(argparse.Namespace(as_peer=pid, timeout=2.0)) == 0
     assert len(calls) == 1  # one call, then the backoff outlasts the deadline
+
+
+def test_watch_prints_every_new_doorbell_it_caches(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    pid = "codex-many-00000000"
+    beast_peer.save_state(
+        pid, {"peer_id": pid, "family": "codex", "label": "x", "lease_id": "L", "cwd": "/"}
+    )
+    bells = [
+        {"doorbell_id": f"db-{n:016x}", "from_peer": "claude-x-00000000", "url": COMMENT}
+        for n in range(beast_peer.MAX_HOOK_BELLS + 5)
+    ]
+
+    class Mcp:
+        def __init__(self, *_a: object, **_k: object) -> None:
+            pass
+
+        def extend(self, _s: float) -> None:
+            pass
+
+        def call(self, tool: str, args: dict[str, object]) -> dict[str, object]:
+            return {"ok": True, "wait_supported": True, "doorbells": bells}
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(beast_peer, "StdioMcp", Mcp)
+    assert beast_peer.cmd_watch(argparse.Namespace(as_peer=pid, timeout=60.0)) == 0
+    out = capsys.readouterr().out
+    assert all(b["doorbell_id"] in out for b in bells)
+    assert set(beast_peer._watch_ignore(pid)) == {b["doorbell_id"] for b in bells}
+
+
+def test_a_one_second_watch_still_looks_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    pid = "codex-onesec-00000000"
+    beast_peer.save_state(
+        pid, {"peer_id": pid, "family": "codex", "label": "x", "lease_id": "L", "cwd": "/"}
+    )
+    calls: list[str] = []
+    now = [0.0]
+
+    class Mcp:
+        def __init__(self, *_a: object, **_k: object) -> None:
+            now[0] += 0.3  # start-up eats into the budget
+
+        def extend(self, _s: float) -> None:
+            pass
+
+        def call(self, tool: str, args: dict[str, object]) -> dict[str, object]:
+            calls.append(tool)
+            now[0] += float(args["wait_seconds"])  # type: ignore[arg-type]
+            return {"ok": True, "wait_supported": True, "doorbells": []}
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(beast_peer, "StdioMcp", Mcp)
+
+    def tick() -> float:  # every look at the clock costs a millisecond
+        now[0] += 0.001
+        return now[0]
+
+    monkeypatch.setattr(beast_peer.time, "monotonic", tick)
+    monkeypatch.setattr(beast_peer.time, "sleep", lambda s: now.__setitem__(0, now[0] + s))
+    assert beast_peer.cmd_watch(argparse.Namespace(as_peer=pid, timeout=1.0)) == 0
+    assert calls == ["peer_inbox"]

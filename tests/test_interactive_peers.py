@@ -577,6 +577,8 @@ async def test_inbox_long_poll_validates_and_bounds_waiters(tmp_path: Path) -> N
     for t in [*tasks[1:], ninth]:
         t.cancel()
     await asyncio.gather(*tasks[1:], ninth, return_exceptions=True)
+    # Every cancelled waiter is gone at once (eviction alone would hide a leak below).
+    assert "beast_harness_peer_inbox_waiters{" not in render_prometheus_metrics()
     body = _json(await mcp.call_tool("peer_inbox", {**base, "wait_seconds": 0.2}))
     assert body["ok"] is True  # cancelled waiters were removed
 
