@@ -951,7 +951,7 @@ def _resolve_sender(args: argparse.Namespace) -> dict[str, Any]:
             raise PeerCliError(PEER_ID_RULE)
         st = load_state(explicit)
         if not st:
-            raise PeerCliError(f"no local state for peer {explicit!r} (has its hook run?)")
+            raise PeerCliError("no local state for that peer id (has its hook run?)")
         return _registered(st)
     states = find_states_for_cwd(os.getcwd())
     if not states:
@@ -1344,7 +1344,17 @@ def cmd_watch(args: argparse.Namespace) -> int:
     timeout = args.timeout
     if not 0 < timeout <= WATCH_MAX_TIMEOUT_SECONDS:
         raise PeerCliError(f"--timeout must be between 1 and {int(WATCH_MAX_TIMEOUT_SECONDS)} s")
-    state = _resolve_sender(args)
+    try:
+        state = _resolve_sender(args)
+    except (PeerCliError, OSError) as exc:
+        # A watcher's output lands in an agent transcript: startup failures are fixed
+        # text too (a state path or id in the message could be whatever was pasted).
+        safe = (PEER_ID_RULE, "no local state for that peer id (has its hook run?)")
+        raise PeerCliError(
+            str(exc)
+            if str(exc) in safe
+            else "cannot use this peer's local state; run beast-peer inbox for details"
+        ) from None
     pid = state["peer_id"]
     restart = f"beast-peer watch --as {pid}"
     deadline = time.monotonic() + timeout
@@ -1479,8 +1489,11 @@ class _QuietParser(argparse.ArgumentParser):
     pasted (a secret, a long string). Say only which option or command was wrong."""
 
     def error(self, message: str) -> NoReturn:
-        option = re.search(r"argument (-[-\w]+|\w+)", message)
-        where = f" ({option.group(1)})" if option else ""
+        # Name the option only if argparse's message starts with one of this parser's own
+        # option strings; anything else in the message may be user input.
+        known = sorted(self._option_string_actions, key=len, reverse=True)
+        named = next((o for o in known if message.startswith(f"argument {o}:")), None)
+        where = f" ({named})" if named else ""
         self.exit(2, f"{self.prog}: bad arguments{where}; see {self.prog} --help\n")
 
 

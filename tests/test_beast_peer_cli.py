@@ -837,13 +837,18 @@ def test_unsafe_configuration_never_touches_the_working_directory(
         (["watch", "--timeout", secret], None),  # argparse would quote it
         (["watch", secret], None),  # an unknown argument
         ([secret], None),  # an unknown command
+        (["watch", "--bogus", "argument", secret], None),  # "argument" in the input
+        (["watch", "bogus", "argument", secret], None),
+        (["watch", "--as", "sentinel-x"], None),  # well-formed, but no such peer here
+        (["watch", "--as", "a" * 50 + "-sentinel"], None),
     ):
         if envvar:
             env["BEAST_PEER_ID"] = envvar
         proc = _run(env, argv, cwd=work, ok=False)
         env.pop("BEAST_PEER_ID", None)
         assert proc.returncode == 2, argv
-        assert "SENTINEL" not in proc.stdout + proc.stderr and len(proc.stderr) < 300, argv
+        text = (proc.stdout + proc.stderr).lower()
+        assert "sentinel" not in text and len(proc.stderr) < 300, argv
     proc = _run(env, ["watch", "--timeout", "soon"], cwd=work, ok=False)
     assert proc.returncode == 2 and "bad arguments (--timeout)" in proc.stderr
 
