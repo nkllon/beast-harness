@@ -19,10 +19,14 @@ runner, run on zane by the operator (or a timer the operator installs), then:
    moved during the deploy, ``failed`` otherwise).
 
 Only one runner works on a host at a time: each run holds an exclusive lock on one fixed
-host path (``/run/lock/beast-harness-reconcile.lock``, or ``--lock-file``) from stale-claim
-recovery through the final status update, and the deploy it starts inherits that lock. A claim
-can therefore only go stale once the runner and its deploy have both exited. A dry run takes
-the same lock and creates the lock file and the private log directory, nothing else.
+host path, the deployment model's ``hostLockFile`` (on zane
+``/Users/Shared/eudorus-beast-harness/host.lock``; ``--lock-file`` overrides), from stale-claim
+recovery through the final status update. The eudorus deploy and rollback take the same lock;
+the deploy this runner starts takes over the held lock (``--held-lock-fd``) and refuses
+(``--expect-package-id``) if the model moved past the package decided on. A runner whose lock
+is not the modeled one stops before deciding anything. A claim can therefore only go stale once
+the runner and its deploy have both exited. A dry run takes the same lock and creates the lock
+file and the private log directory, nothing else.
 
 Without ``--execute`` it only prints what it would do and changes no request or container.
 It never prints the operator bearer. Deploy output is never printed or stored: a private 0600
@@ -66,8 +70,16 @@ _SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 _CONTAINER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 _PRINTABLE_RE = re.compile(r"[^ -~]")
 DEFAULT_CLAIM_TIMEOUT_SECONDS = 1800.0
-# One path for every account on the host (/run/lock is the shared, sticky lock directory).
-DEFAULT_LOCK_FILE = Path("/run/lock/beast-harness-reconcile.lock")
+# One path for every account on the host, shared with the eudorus deploy and rollback, which
+# take the same lock and refuse a held descriptor of any other file. On zane (macOS) this is the
+# modeled bhzd:hostLockFile under the shared sticky /Users/Shared; Linux has /run/lock.
+DEFAULT_LOCK_FILE = Path(
+    "/Users/Shared/eudorus-beast-harness/host.lock"
+    if sys.platform == "darwin"
+    else "/run/lock/beast-harness-reconcile.lock"
+)
+# Exit code of the eudorus deploy when a precondition fails before anything changed.
+DEPLOY_REFUSED_RC = 3
 _BEARER_RE = re.compile(r"^[\x21-\x7e]{1,4096}$")
 
 
@@ -229,6 +241,7 @@ class ModelTarget:
     source_commit: str
     image_reference: str
     container_name: str
+    host_lock_file: str | None = None
 
 
 def parse_deploy_dry_run(stdout: str) -> ModelTarget:
@@ -250,11 +263,17 @@ def parse_deploy_dry_run(stdout: str) -> ModelTarget:
         and isinstance(commit, str)
     ):
         raise RunnerError("Deploy dry-run returned an invalid image, container or package id.")
+    lock = data.get("host_lock_file")
+    if lock is not None and not (
+        isinstance(lock, str) and lock.startswith("/") and not _PRINTABLE_RE.search(lock)
+    ):
+        raise RunnerError("Deploy dry-run returned an invalid host lock path.")
     return ModelTarget(
         package_id=package_id,
         source_commit=commit,
         image_reference=image,
         container_name=container,
+        host_lock_file=lock,
     )
 
 
@@ -287,11 +306,24 @@ class ReconcileRunner:
     lock_file: Path = DEFAULT_LOCK_FILE
     _lock_fd: int | None = field(default=None, init=False, repr=False)
 
-    def _deploy_cmd(self, *, dry_run: bool) -> list[str]:
+    def _deploy_cmd(self, *, dry_run: bool, package_id: str | None = None) -> list[str]:
         cmd = [str(self.eudorus_root / DEPLOY_SCRIPT), "--environment", self.environment]
         if dry_run:
             cmd.append("--dry-run")
+            return cmd
+        if package_id is None or self._lock_fd is None:
+            raise RunnerError("A deploy needs the decided package id and the held host lock.")
+        # The deploy refuses if the model moved past the package decided on here, and takes
+        # over the host lock this run already holds instead of waiting on it.
+        cmd += ["--expect-package-id", package_id, "--held-lock-fd", str(self._lock_fd)]
         return cmd
+
+    def _require_modeled_lock(self, target: ModelTarget) -> None:
+        if target.host_lock_file is not None and Path(target.host_lock_file) != self.lock_file:
+            raise RunnerError(
+                f"Runner lock {self.lock_file} is not the modeled host lock "
+                f"{target.host_lock_file}; pass --lock-file {target.host_lock_file}."
+            )
 
     def model_target(self) -> ModelTarget:
         proc = self.run(
@@ -508,6 +540,7 @@ class ReconcileRunner:
         req = requests[0]
         request_id = req["receipt_id"]
         target = self.model_target()
+        self._require_modeled_lock(target)
         decision: dict[str, Any] = {
             "request_id": request_id,
             "model_package_id": target.package_id,
@@ -552,7 +585,7 @@ class ReconcileRunner:
             self._update(request_id, "failed", reason="image_revision_unavailable")
             return {**decision, "executed": True, "status": "failed"}
         proc = self.run(
-            self._deploy_cmd(dry_run=False),
+            self._deploy_cmd(dry_run=False, package_id=final_target.package_id),
             check=False,
             cwd=self.eudorus_root,
             capture_output=True,
@@ -569,7 +602,10 @@ class ReconcileRunner:
         # The container behind base_url changed (or was restored): start a new MCP session.
         self.client.connect()
         reason: str | None
-        if proc.returncode != 0:
+        if proc.returncode == DEPLOY_REFUSED_RC:
+            # A precondition failed before the deploy changed anything.
+            status, reason = "failed", "deploy_refused"
+        elif proc.returncode != 0:
             status, reason = "failed", "deploy_failed"
         else:
             # The deploy re-reads the model; confirm it deployed what this request asked for.
