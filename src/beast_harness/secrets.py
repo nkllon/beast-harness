@@ -357,6 +357,8 @@ SCRUBBED_DRIVER_ENV_KEYS: frozenset[str] = frozenset(
 _SCRUBBED_DRIVER_ENV_PREFIXES: tuple[str, ...] = (
     "BEAST_HARNESS_OP_REF_",
     "BEAST_HARNESS_MODELOPS_",
+    "BEAST_HARNESS_GITHUB_APP_",
+    "EUDORUS_OP_BROKER_",
     "MCP_",
     "MCP__",
 )

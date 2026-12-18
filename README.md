@@ -16,7 +16,7 @@ uv sync --extra all --extra dev
 
 ## Entrypoints
 
-- `beast-harness-mcp` — Stdio/SSE Model Context Protocol server (`harness_discover`, `harness_start`, `harness_send`, `harness_status`, `harness_wait`, `harness_result`, `harness_cancel`, `harness_review`, `harness_review_spend`).
+- `beast-harness-mcp` — Stdio/SSE Model Context Protocol server (`harness_discover`, `harness_start`, `harness_send`, `harness_status`, `harness_wait`, `harness_result`, `harness_cancel`, `harness_review`, `harness_review_spend`, `harness_publish_verdict`, `harness_verdict_receipts`).
 - Interactive peer tools on the same server: `peer_register`, `peer_heartbeat`, `peer_notify`, `peer_inbox`, `peer_ack` (see below).
 - `beast-harness-bridge` — Hosts any local/cloud `HarnessDriver` as a live capability-announcing node on the Beast Network (`beast-mailbox-core` + Redis Streams).
 
@@ -62,6 +62,39 @@ A refusal fails with `ReviewBudgetError`, whose reason is one of `missing_pr`, `
 - `beast_harness_review_budget_used_ratio{endpoint,unit}`. Alert on this one at 0.8 or above.
 
 The `model` label is always a known model id, `default` or `other`. To add ids, set `BEAST_HARNESS_REVIEW_MODEL_LABELS`.
+
+## Publishing review verdicts (#19)
+
+`harness_publish_verdict(review_pr, head_sha, verdict, body, session_ids)` posts a Beast review verdict to GitHub as a GitHub App bot. It works on PRs the requester wrote, where GitHub refuses `REQUEST_CHANGES` from the author. It posts publicly, so the calling agent needs its user's approval first: the tool checks the evidence, not the approval.
+
+A refusal fails with `VerdictPublishError` and one of these `error_reason` values.
+
+Checked against the request and the session ledger, before any credential is fetched:
+- `verdict_not_allowed`: the verdict is not exactly `REQUEST_CHANGES` or `COMMENT`. The harness never approves.
+- `missing_pr`, `bad_head_sha`, `bad_body`, `bad_sessions`: an argument is malformed. The body needs a `## Beast Mode review` heading.
+- `owner_not_allowed`: the PR is not in `energration` or `nkllon`.
+- `unknown_session`, `not_independent`, `session_not_finished`: a session is not a finished, observe-only independent review in this ledger.
+- `pr_mismatch`: a session reviewed another repository, or was admitted for another PR.
+- `session_head_mismatch`: a session reviewed another commit.
+- `unknown_family`, `too_few_families`: the sessions don't prove at least two model families.
+
+Checked with the credential and GitHub:
+- `not_configured`, `credential_unavailable`, `identity_mismatch`: settings are missing, the op broker did not give a usable key, or the key belongs to another App.
+- `app_not_installed`, `app_permission`: the App is not installed on the repository, or lacks `pull_requests: write`.
+- `pr_not_open`, `head_moved`, `self_authored`: the PR is closed, has a newer head, or was written by the bot.
+- `already_published`, `publish_in_progress`: this verdict on this head is already posted, or may be in flight.
+- `github_error`, `github_refused`: GitHub failed before the post, or rejected it. Nothing was posted.
+- `post_unconfirmed`: the answer to the post was lost or unexpected. Wait two minutes and call again with the same arguments.
+
+**Model family** is the model's vendor, read from the ledger. Kiro serves several vendors' models, so a Kiro review counts only if it was started with an explicit `facets.model`.
+
+**Receipts.** A receipt is written to the sessions database before the post and completed after it. Its state is `publishing`, `published`, `failed` or `unknown`. The receipt id also ends the review body. A retry after an unconfirmed post looks for that id on GitHub first, so it does not post twice. `harness_verdict_receipts(review_pr)` lists a PR's receipts for audit.
+
+**Credential.** Each publish reads the App's private key through the off-box op broker and mints an installation token for one repository with `pull_requests: write` only. Nothing is cached, and there is no fallback to `op read`, `GITHUB_TOKEN` or `gh`. All of these settings are required, and publishing stays off without them:
+- `BEAST_HARNESS_GITHUB_APP_ID`, `BEAST_HARNESS_GITHUB_APP_SLUG`, and `BEAST_HARNESS_GITHUB_APP_KEY_REF` (the key's `op://` reference);
+- `EUDORUS_OP_BROKER_URL` (https), `EUDORUS_OP_BROKER_KEY_FILE`, `EUDORUS_OP_BROKER_KEY_ID`, `EUDORUS_OP_BROKER_RUNTIME` and `EUDORUS_OP_BROKER_SUBJECT`: the harness's own broker identity, never an operator's.
+
+`/metrics` exposes `beast_harness_verdicts_published_total{verdict}` and `beast_harness_verdict_refusals_total{reason}`.
 
 ## Interactive peers and doorbells
 
