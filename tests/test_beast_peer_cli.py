@@ -1559,6 +1559,52 @@ def test_watch_prints_every_new_doorbell_it_caches(
     assert set(beast_peer._watch_ignore(pid)) == {b["doorbell_id"] for b in bells}
 
 
+def test_watch_output_stays_bounded_and_caches_only_what_it_printed(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A full inbox of long notes prints a bounded batch (it must fit a pipe buffer a
+    runtime may drain only after exit); the rest stay unshown and wake the next run."""
+    pid = "codex-" + "y" * 55
+    beast_peer.save_state(
+        pid, {"peer_id": pid, "family": "codex", "label": "x", "lease_id": "L", "cwd": "/"}
+    )
+    bells = [
+        {
+            "doorbell_id": f"db-{n:016x}",
+            "from_peer": "antigravity-" + "x" * 50,
+            "url": COMMENT,
+            "note": "n" * 200,
+        }
+        for n in range(beast_peer.INBOX_LIMIT)
+    ]
+
+    class Mcp:
+        def __init__(self, *_a: object, **_k: object) -> None:
+            pass
+
+        def extend(self, _s: float) -> None:
+            pass
+
+        def call(self, tool: str, args: dict[str, object]) -> dict[str, object]:
+            # Like the server: every unacked bell comes back; ignore only governs waking.
+            return {"ok": True, "wait_supported": True, "doorbells": bells}
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(beast_peer, "StdioMcp", Mcp)
+    printed: set[str] = set()
+    for _ in range(len(bells) // beast_peer.WATCH_MAX_PRINT):
+        assert beast_peer.cmd_watch(argparse.Namespace(as_peer=pid, timeout=60.0)) == 0
+        out = capsys.readouterr().out
+        assert len(out.encode()) < 12 * 1024  # under the smallest default pipe buffer
+        batch = {b["doorbell_id"] for b in bells if b["doorbell_id"] in out}
+        assert len(batch) == beast_peer.WATCH_MAX_PRINT and not batch & printed
+        assert set(beast_peer._watch_ignore(pid)) == printed | batch  # cached = printed
+        printed |= batch
+    assert printed == {b["doorbell_id"] for b in bells}
+
+
 def test_a_one_second_watch_still_looks_once(monkeypatch: pytest.MonkeyPatch) -> None:
     pid = "codex-onesec-00000000"
     beast_peer.save_state(

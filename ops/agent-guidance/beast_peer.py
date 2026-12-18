@@ -94,6 +94,8 @@ WATCH_MAX_TIMEOUT_SECONDS = 24 * 3600.0
 WATCH_FALLBACK_POLL_SECONDS = 60.0  # only against a server without the long-poll
 WATCH_BACKOFF_SECONDS = (5.0, 300.0)
 WATCH_EARLY_SECONDS = 2.0  # a long-poll that answers sooner with nothing new is throttled
+# Most doorbells one watcher exit prints: keeps its output well under a pipe buffer.
+WATCH_MAX_PRINT = 20
 # How long past --timeout the watcher waits for a reply already in flight.
 WATCH_REPLY_GRACE_SECONDS = 2.0
 FAMILIES = ("claude-code", "codex", "antigravity", "kiro", "other")
@@ -1363,7 +1365,11 @@ def cmd_watch(args: argparse.Namespace) -> int:
             if new:
                 # Print before caching: once cached, a restarted watcher treats the bell
                 # as delivered, so a kill in between must cost a duplicate, never a miss.
-                print(render_doorbells(pid, new, None))  # every one: all of them get cached
+                # At most WATCH_MAX_PRINT (about 9 KB at worst), so the output always fits
+                # a pipe buffer even if the runtime drains it only after exit. Only the
+                # printed ones are cached; the rest wake the next watcher at once.
+                print(render_doorbells(pid, new, WATCH_MAX_PRINT))
+                new = new[:WATCH_MAX_PRINT]
                 print(
                     f"After handling it, start the watcher again in the background: {restart}",
                     flush=True,
