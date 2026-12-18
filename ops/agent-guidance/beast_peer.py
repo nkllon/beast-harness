@@ -667,7 +667,8 @@ def watch_instruction(family: str, peer_id: str) -> str:
     elif family == "codex":
         how = (
             "start it now in a background terminal and keep working; look at that terminal "
-            "between steps. When it has exited it has printed a doorbell"
+            "between steps. When it has exited, read what it printed: a doorbell, or that it "
+            "timed out or failed; either way start it again"
         )
     else:
         # Not "antigravity": that family's hooks are Gemini CLI's, which has none of the
@@ -1203,8 +1204,13 @@ def _watch_ignore(peer_id: str) -> list[str]:
     return []
 
 
+def _lock_budget(hard_end: float) -> float:
+    """Lock wait for a watcher's best-effort cache write: never past its hard end."""
+    return max(0.1, min(LOCK_TIMEOUT_SECONDS, hard_end - time.monotonic()))
+
+
 def _watch_poll(
-    mcp: StdioMcp, state: dict[str, Any], wait: float, ignore: list[str]
+    mcp: StdioMcp, state: dict[str, Any], wait: float, ignore: list[str], hard_end: float
 ) -> dict[str, Any]:
     """One long-poll of this peer's inbox; renews a lost lease the way hooks do."""
 
@@ -1243,7 +1249,10 @@ def _watch_poll(
             ensure_registered(mcp, state)
             # Publish the new lease before the long wait, so this peer's hooks use it
             # instead of registering again over it (best effort, like every cache write).
-            with contextlib.suppress(PeerCliError, OSError), _locked(state["peer_id"]):
+            with (
+                contextlib.suppress(PeerCliError, OSError),
+                _locked(state["peer_id"], _lock_budget(hard_end)),
+            ):
                 latest = load_state(state["peer_id"]) or dict(state)
                 _merge_lease(latest, state, prior)
                 save_state(state["peer_id"], latest)
@@ -1315,7 +1324,7 @@ def cmd_watch(args: argparse.Namespace) -> int:
                 wait = max(0.0, min(WATCH_WAIT_SECONDS, left))
                 mcp.extend(min(wait + CALL_TIMEOUT_SECONDS, hard_end - time.monotonic()))
                 sent_at = time.time()
-                reply = _watch_poll(mcp, state, wait, ignore)
+                reply = _watch_poll(mcp, state, wait, ignore, hard_end)
                 read_at = time.time()
             except (PeerCliError, OSError) as exc:  # server, proxy or pipe trouble: reconnect
                 if mcp is not None:
@@ -1353,7 +1362,7 @@ def cmd_watch(args: argparse.Namespace) -> int:
                     f"After handling it, start the watcher again in the background: {restart}",
                     flush=True,
                 )
-            with contextlib.suppress(PeerCliError, OSError), _locked(pid):
+            with contextlib.suppress(PeerCliError, OSError), _locked(pid, _lock_budget(hard_end)):
                 latest = load_state(pid) or dict(state)
                 _merge_lease(latest, state, loaded_lease)
                 _store_poll(latest, bells, sent_at, read_at)

@@ -1379,7 +1379,7 @@ def test_watch_never_reregisters_when_retrying_with_a_cached_lease_fails() -> No
         "lease_generation": 6,
     }
     with pytest.raises(beast_peer.PeerCliError, match="proxy exited"):
-        beast_peer._watch_poll(Mcp(), state, 1.0, [])  # type: ignore[arg-type]
+        beast_peer._watch_poll(Mcp(), state, 1.0, [], time.monotonic() + 60)  # type: ignore[arg-type]
     assert calls == [("peer_inbox", "OLD"), ("peer_inbox", "NEW")]
     # The adopted lease brings its own generation along.
     assert state["lease_id"] == "NEW" and state["lease_generation"] == 7
@@ -1794,7 +1794,7 @@ def test_a_watcher_publishes_a_renewed_lease_before_it_waits() -> None:
             return {"ok": True, "wait_supported": True, "doorbells": []}
 
     state = beast_peer.load_state(pid)
-    beast_peer._watch_poll(Mcp(), state, 110.0, [])  # type: ignore[arg-type]
+    beast_peer._watch_poll(Mcp(), state, 110.0, [], time.monotonic() + 60)  # type: ignore[arg-type]
     # A hook starting while the watcher waits already finds the renewed lease.
     assert on_disk_during_wait == ["NEW"]
     assert beast_peer.load_state(pid)["lease_generation"] == 2
@@ -1904,3 +1904,51 @@ def test_watch_diagnostics_never_echo_a_lease_or_bearer(
     assert "returned an MCP error" in out.err and "refused the request" in out.err
     assert "lost the connection" in out.err and len(calls) >= 3
     assert lease not in text and "TOKEN-SENTINEL" not in text
+
+
+def test_watch_hard_timeout_holds_under_lock_contention(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A reply arriving late in the grace period while another process holds the peer
+    lock cannot keep the watcher past deadline + grace: the cache write gives way."""
+    import threading
+
+    pid = "codex-lockwait-00000000"
+    beast_peer.save_state(
+        pid, {"peer_id": pid, "family": "codex", "label": "x", "lease_id": "L", "cwd": "/"}
+    )
+    started = time.monotonic()
+
+    class Mcp:
+        def __init__(self, *_a: object, **_k: object) -> None:
+            pass
+
+        def extend(self, _s: float) -> None:
+            pass
+
+        def call(self, tool: str, args: dict[str, object]) -> dict[str, object]:
+            time.sleep(max(0.0, started + 2.6 - time.monotonic()))
+            return {"ok": True, "wait_supported": True, "doorbells": [_bell(7)]}
+
+        def close(self) -> None:
+            pass
+
+    held, release = threading.Event(), threading.Event()
+
+    def hold() -> None:
+        with beast_peer._locked(pid):
+            held.set()
+            release.wait(30)
+
+    t = threading.Thread(target=hold)
+    t.start()
+    try:
+        assert held.wait(5)
+        monkeypatch.setattr(beast_peer, "StdioMcp", Mcp)
+        assert beast_peer.cmd_watch(argparse.Namespace(as_peer=pid, timeout=1.0)) == 0
+        elapsed = time.monotonic() - started
+    finally:
+        release.set()
+        t.join()
+    assert "db-0000000000000007" in capsys.readouterr().out  # printed, just not cached
+    assert elapsed < 1.0 + beast_peer.WATCH_REPLY_GRACE_SECONDS + 0.5
