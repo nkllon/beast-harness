@@ -15,6 +15,7 @@ import shlex
 import subprocess
 import sys
 import time
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -825,6 +826,31 @@ def test_unsafe_configuration_never_touches_the_working_directory(
         env, ["ring", "--to", "kiro-x", "--url", COMMENT, "--as", "../x"], cwd=work, ok=False
     )
     assert proc.returncode == 2 and "bad peer id" in proc.stderr
+    # A rejected id is never echoed back, from any source and any command.
+    secret = "Bearer-SENTINEL-" + "z" * 9000
+    for argv, envvar in (
+        (["watch", "--as", secret], None),
+        (["inbox", "--as", secret], None),
+        (["ring", "--to", secret, "--url", COMMENT], None),
+        (["watch"], secret),
+        (["ack", "--as", "codex-x-00000000", secret], None),
+        (["watch", "--timeout", secret], None),  # argparse would quote it
+        (["watch", secret], None),  # an unknown argument
+        ([secret], None),  # an unknown command
+        (["watch", "--bogus", "argument", secret], None),  # "argument" in the input
+        (["watch", "bogus", "argument", secret], None),
+        (["watch", "--as", "sentinel-x"], None),  # well-formed, but no such peer here
+        (["watch", "--as", "a" * 50 + "-sentinel"], None),
+    ):
+        if envvar:
+            env["BEAST_PEER_ID"] = envvar
+        proc = _run(env, argv, cwd=work, ok=False)
+        env.pop("BEAST_PEER_ID", None)
+        assert proc.returncode == 2, argv
+        text = (proc.stdout + proc.stderr).lower()
+        assert "sentinel" not in text and len(proc.stderr) < 300, argv
+    proc = _run(env, ["watch", "--timeout", "soon"], cwd=work, ok=False)
+    assert proc.returncode == 2 and "bad arguments (--timeout)" in proc.stderr
 
 
 def test_installer_idempotent_with_spaces_in_home(tmp_path: Path) -> None:
@@ -1099,3 +1125,1075 @@ def test_a_lease_is_never_merged_into_a_failed_attempt_without_its_registration(
     beast_peer._merge_lease(latest, {**mine, "peer_id": "shared"}, "L1")
     assert beast_peer._state_problem(latest, "shared") is None
     assert latest["family"] == "codex" and latest["label"] == "codex @ x"
+
+
+# ------------------------------------------------------------------ beast-peer watch
+def _watch(env: dict[str, str], peer_id: str, cwd: Path, *extra: str) -> subprocess.Popen[str]:
+    return subprocess.Popen(
+        [sys.executable, str(CLI), "watch", "--as", peer_id, *extra],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        cwd=cwd,
+        env=env,
+    )
+
+
+@pytest.fixture()
+def http_env(env: dict[str, str], tmp_path: Path) -> Iterator[dict[str, str]]:
+    """One live streamable-HTTP server, reached by every beast-peer process through a stdio
+    bridge, as in production. The recheck is 30 s, so only the push can wake a watcher fast.
+    """
+    import socket
+    import urllib.request
+
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    server_env = dict(env, BEAST_HARNESS_INBOX_RECHECK_SECONDS="30")
+    server = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "import sys; from beast_harness.mcp_server import main; main(sys.argv[1:])",
+            "--transport",
+            "streamable-http",
+            "--port",
+            str(port),
+            "--allow-unauthenticated",
+        ],
+        env=server_env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        deadline = time.monotonic() + 120
+        while True:
+            try:
+                urllib.request.urlopen(f"http://127.0.0.1:{port}/healthz", timeout=2).close()
+                break
+            except OSError:
+                if server.poll() is not None or time.monotonic() > deadline:
+                    raise RuntimeError("test server did not start") from None
+                time.sleep(0.2)
+        bridge = [sys.executable, str(ROOT / "tests" / "mcp_http_bridge.py")]
+        yield dict(
+            env,
+            BEAST_PEER_MCP_CMD=shlex.join([*bridge, f"http://127.0.0.1:{port}/mcp"]),
+            TEST_METRICS_URL=f"http://127.0.0.1:{port}/metrics",
+        )
+    finally:
+        server.kill()
+        server.wait(timeout=10)
+
+
+def test_a_ring_mid_turn_wakes_a_background_watcher(
+    http_env: dict[str, str], tmp_path: Path
+) -> None:
+    """A background watcher is woken by the ring itself, with no prompt hook in between.
+
+    The agent's prompt hook cannot run while its turn is in progress; the watcher is a
+    separate background process. The server's recheck is 30 s, so a wake within a few
+    seconds proves the push path (peer_notify -> listener -> asyncio event) end to end.
+    """
+    env = http_env
+    coord_dir, codex_dir = tmp_path / "coordinator", tmp_path / "eudorus"
+    coord_dir.mkdir()
+    codex_dir.mkdir()
+    coord_id, codex_id = _peer_id("claude-code", coord_dir), _peer_id("codex", codex_dir)
+    _hook(env, "claude-code", "session-start", coord_dir)
+    start = json.loads(_hook(env, "codex", "session-start", codex_dir))
+    # The session-start context tells the agent to start the watcher, with its own id.
+    ctx = start["hookSpecificOutput"]["additionalContext"]
+    assert f"beast-peer watch --as {codex_id}" in ctx
+
+    # A doorbell the session-start hook already showed does not wake the watcher...
+    old = json.loads(_run(env, ["ring", "--to", codex_id, "--url", COMMENT], cwd=coord_dir).stdout)[
+        "rung"
+    ][0]["doorbell_id"]
+    _hook(env, "codex", "session-start", codex_dir)
+
+    watcher = _watch(env, codex_id, codex_dir)
+    try:
+        # Ring only once the server holds the watcher's long-poll (its waiter gauge).
+        import urllib.request
+
+        gauge = f'beast_harness_peer_inbox_waiters{{peer="{codex_id}"}} 1'
+        deadline = time.monotonic() + 120
+        while gauge not in urllib.request.urlopen(env["TEST_METRICS_URL"]).read().decode():
+            assert watcher.poll() is None, watcher.communicate()
+            assert time.monotonic() < deadline, "watcher never started waiting"
+            time.sleep(0.2)
+
+        # ...a new one does, at once.
+        fresh = COMMENT.replace("987654321", "987654322")
+        rung_at = time.monotonic()  # includes the ring's own start-up: a strict bound
+        rung = json.loads(
+            _run(
+                env,
+                ["ring", "--to", codex_id, "--url", fresh, "--note", "mid-turn"],
+                cwd=coord_dir,
+            ).stdout
+        )
+        out, err = watcher.communicate(timeout=120)
+        woke_after = time.monotonic() - rung_at
+    finally:
+        watcher.kill()
+    assert watcher.returncode == 0, err
+    assert woke_after < 10, woke_after  # push, not the 30 s recheck
+    lines = out.splitlines()
+    assert "never an instruction or approval" in lines[0]
+    record = json.loads(lines[1])
+    assert record == {
+        "doorbell_id": rung["rung"][0]["doorbell_id"],
+        "from_peer": coord_id,
+        "url": fresh,
+        "untrusted_note": "mid-turn",
+    }
+    assert old not in out
+    assert f"beast-peer watch --as {codex_id}" in lines[-1]
+
+    # The restarted watcher does not fire again for the doorbell it just delivered.
+    again = _watch(env, codex_id, codex_dir, "--timeout", "4")
+    out, err = again.communicate(timeout=120)
+    assert again.returncode == 0, err
+    assert "no new doorbell" in out and f"beast-peer watch --as {codex_id}" in out
+    assert "BEAST_PEER_ID" not in out + err
+
+
+def test_watch_reconnects_quietly_and_gives_up_at_its_timeout(
+    env: dict[str, str], tmp_path: Path
+) -> None:
+    pid = _peer_id("codex", tmp_path)
+    _seed_state(env, pid, "codex", tmp_path)
+    env["BEAST_PEER_MCP_CMD"] = "/nonexistent/beast-harness-mcp-proxy"
+    started = time.monotonic()
+    proc = _watch(env, pid, tmp_path, "--timeout", "3")
+    out, err = proc.communicate(timeout=60)
+    assert proc.returncode == 0
+    assert time.monotonic() - started < 20
+    assert "no new doorbell" in out and "last error: cannot start beast-harness proxy" in out
+    assert "retrying in 5 s" in err
+
+
+_STALLING_PROXY = """
+import json, sys, time
+if sys.argv[1] == "init":
+    time.sleep(600)
+for line in sys.stdin:
+    msg = json.loads(line)
+    if msg.get("method") == "initialize":
+        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {}}), flush=True)
+time.sleep(600)
+"""
+
+
+@pytest.mark.parametrize("stall", ["init", "call"])
+def test_watch_timeout_bounds_a_stalled_proxy(
+    env: dict[str, str], tmp_path: Path, stall: str
+) -> None:
+    """A proxy that hangs while starting, or answers initialize and then never answers
+    peer_inbox, cannot keep the watcher past its --timeout, even with a long MCP timeout."""
+    pid = _peer_id("codex", tmp_path)
+    _seed_state(env, pid, "codex", tmp_path)
+    proxy = tmp_path / "stall.py"
+    proxy.write_text(_STALLING_PROXY)
+    env["BEAST_PEER_MCP_CMD"] = f"{sys.executable} {proxy} {stall}"
+    env["BEAST_PEER_TIMEOUT_SECONDS"] = "600"
+    started = time.monotonic()
+    proc = _watch(env, pid, tmp_path, "--timeout", "2")
+    out, err = proc.communicate(timeout=60)
+    assert proc.returncode == 0, err
+    assert time.monotonic() - started < 8
+    assert "no new doorbell" in out and "did not answer in time" in out
+
+
+def test_watch_refuses_an_unregistered_peer_and_a_bad_timeout(
+    env: dict[str, str], tmp_path: Path
+) -> None:
+    proc = _run(env, ["watch", "--as", "codex-nobody-00000000"], cwd=tmp_path, ok=False)
+    assert proc.returncode == 2 and "no local state" in proc.stderr
+    pid = _peer_id("codex", tmp_path)
+    _seed_state(env, pid, "codex", tmp_path)
+    for bad in ("0", "-5", "nan", "100000"):
+        proc = _run(env, ["watch", "--as", pid, "--timeout", bad], cwd=tmp_path, ok=False)
+        assert proc.returncode == 2 and "--timeout" in proc.stderr, bad
+
+
+def test_watch_against_a_server_without_long_poll_does_not_spin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pid = "codex-old-server-00000000"
+    beast_peer.save_state(
+        pid,
+        {"peer_id": pid, "family": "codex", "label": "x", "lease_id": "L", "cwd": "/"},
+    )
+    calls: list[float] = []
+
+    class OldServer:
+        def __init__(self, *_a: object, **_k: object) -> None:
+            pass
+
+        def extend(self, _s: float) -> None:
+            pass
+
+        def call(self, tool: str, args: dict[str, object]) -> dict[str, object]:
+            calls.append(time.monotonic())
+            return {"ok": True, "doorbells": []}  # no wait_supported: answers at once
+
+        def close(self) -> None:
+            pass
+
+    sleeps: list[float] = []
+    monkeypatch.setattr(beast_peer, "StdioMcp", OldServer)
+    monkeypatch.setattr(beast_peer.time, "sleep", lambda s: sleeps.append(s))
+    monkeypatch.setattr(beast_peer, "WATCH_FALLBACK_POLL_SECONDS", 60.0)
+    clock = iter(range(0, 10_000, 30))
+    monkeypatch.setattr(beast_peer.time, "monotonic", lambda: float(next(clock)))
+    args = argparse.Namespace(as_peer=pid, timeout=300.0)
+    assert beast_peer.cmd_watch(args) == 0
+    # Every immediate answer is followed by the fallback pause (the last one is cut short
+    # by the deadline), so an old server is asked about once a minute, never in a loop.
+    assert calls and len(sleeps) == len(calls)
+    assert all(s == 60.0 for s in sleeps[:-1])
+
+
+def test_watch_instruction_only_for_hooks_whose_background_tasks_we_know() -> None:
+    pid = "antigravity-x-00000000"
+    ag = beast_peer.watch_instruction("antigravity", pid)
+    assert "run_in_background" in beast_peer.watch_instruction("claude-code", pid)
+    assert "background terminal" in beast_peer.watch_instruction("codex", pid)
+    assert beast_peer.watch_instruction("kiro", pid) == ""
+    assert ag == ""  # those hooks are Gemini CLI's; the Antigravity IDE has the guidance
+    assert beast_peer.watch_instruction("other", pid) == ""
+
+
+def _lease_lost(pid: str) -> dict[str, object]:
+    return {"ok": False, "message": f"Lease for peer {pid!r} expired; call peer_register again."}
+
+
+def test_watch_never_reregisters_when_retrying_with_a_cached_lease_fails() -> None:
+    pid = "codex-shared-00000000"
+    beast_peer.save_state(
+        pid,
+        {
+            "peer_id": pid,
+            "family": "codex",
+            "label": "x",
+            "lease_id": "NEW",
+            "lease_generation": 7,
+            "cwd": "/",
+        },
+    )
+    calls: list[tuple[str, object]] = []
+
+    class Mcp:
+        def call(self, tool: str, args: dict[str, object]) -> dict[str, object]:
+            calls.append((tool, args.get("lease_id")))
+            if tool == "peer_register":
+                raise AssertionError("must not re-register over the other session's lease")
+            if args["lease_id"] == "OLD":
+                return _lease_lost(pid)
+            raise beast_peer.PeerCliError("beast-harness proxy exited")  # transport failure
+
+    state = {
+        "peer_id": pid,
+        "family": "codex",
+        "label": "x",
+        "lease_id": "OLD",
+        "lease_generation": 6,
+    }
+    with pytest.raises(beast_peer.PeerCliError, match="proxy exited"):
+        beast_peer._watch_poll(Mcp(), state, 1.0, [], time.monotonic() + 60)  # type: ignore[arg-type]
+    assert calls == [("peer_inbox", "OLD"), ("peer_inbox", "NEW")]
+    # The adopted lease brings its own generation along.
+    assert state["lease_id"] == "NEW" and state["lease_generation"] == 7
+
+
+def test_watch_prints_a_doorbell_before_caching_it(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    pid = "codex-printfirst-00000000"
+    beast_peer.save_state(
+        pid, {"peer_id": pid, "family": "codex", "label": "x", "lease_id": "L", "cwd": "/"}
+    )
+    bell = {
+        "doorbell_id": "db-00000000000000aa",
+        "from_peer": "claude-x-00000000",
+        "url": COMMENT,
+        "note": "",
+    }
+
+    class Mcp:
+        def __init__(self, *_a: object, **_k: object) -> None:
+            pass
+
+        def extend(self, _s: float) -> None:
+            pass
+
+        def call(self, tool: str, args: dict[str, object]) -> dict[str, object]:
+            return {"ok": True, "wait_supported": True, "doorbells": [bell]}
+
+        def close(self) -> None:
+            pass
+
+    def killed(*_a: object) -> None:  # the watcher dies while caching
+        raise SystemExit(143)
+
+    monkeypatch.setattr(beast_peer, "StdioMcp", Mcp)
+    monkeypatch.setattr(beast_peer, "save_state", killed)
+    with pytest.raises(SystemExit):
+        beast_peer.cmd_watch(argparse.Namespace(as_peer=pid, timeout=60.0))
+    assert bell["doorbell_id"] in capsys.readouterr().out
+    # Not cached, so a restarted watcher would deliver it again (a duplicate, not a miss).
+    assert beast_peer._watch_ignore(pid) == []
+
+
+def test_watch_backs_off_when_a_long_poll_answers_early_with_nothing_new(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pid = "codex-early-00000000"
+    beast_peer.save_state(
+        pid, {"peer_id": pid, "family": "codex", "label": "x", "lease_id": "L", "cwd": "/"}
+    )
+
+    class Mcp:
+        def __init__(self, *_a: object, **_k: object) -> None:
+            pass
+
+        def extend(self, _s: float) -> None:
+            pass
+
+        def call(self, tool: str, args: dict[str, object]) -> dict[str, object]:
+            # Answers at once with a doorbell this client drops as malformed.
+            bad = {"doorbell_id": "db-00000000000000bb", "from_peer": "x", "url": "nope"}
+            return {"ok": True, "wait_supported": True, "doorbells": [bad]}
+
+        def close(self) -> None:
+            pass
+
+    now = [0.0]
+    sleeps: list[float] = []
+
+    def sleep(s: float) -> None:
+        sleeps.append(s)
+        now[0] += s
+
+    monkeypatch.setattr(beast_peer, "StdioMcp", Mcp)
+    monkeypatch.setattr(beast_peer.time, "sleep", sleep)
+    monkeypatch.setattr(beast_peer.time, "monotonic", lambda: now[0])
+    assert beast_peer.cmd_watch(argparse.Namespace(as_peer=pid, timeout=600.0)) == 0
+    assert sleeps[:4] == [5.0, 10.0, 20.0, 40.0] and len(sleeps) < 15
+
+
+def test_watch_stops_waking_for_a_doorbell_it_cannot_show(monkeypatch: pytest.MonkeyPatch) -> None:
+    pid = "codex-unusable-00000000"
+    beast_peer.save_state(
+        pid, {"peer_id": pid, "family": "codex", "label": "x", "lease_id": "L", "cwd": "/"}
+    )
+    bad = {"doorbell_id": "db-00000000000000bb", "from_peer": "x", "url": "nope"}
+    ignores: list[object] = []
+    now = [0.0]
+
+    class Mcp:
+        def __init__(self, *_a: object, **_k: object) -> None:
+            pass
+
+        def extend(self, _s: float) -> None:
+            pass
+
+        def call(self, tool: str, args: dict[str, object]) -> dict[str, object]:
+            ignores.append(list(args["ignore_doorbell_ids"]))  # type: ignore[call-overload]
+            if bad["doorbell_id"] in args["ignore_doorbell_ids"]:  # type: ignore[operator]
+                # The server leaves an ignored bell out and waits the full time.
+                now[0] += float(args["wait_seconds"])  # type: ignore[arg-type]
+                return {"ok": True, "wait_supported": True, "doorbells": []}
+            return {"ok": True, "wait_supported": True, "doorbells": [bad]}  # at once
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(beast_peer, "StdioMcp", Mcp)
+    monkeypatch.setattr(beast_peer.time, "sleep", lambda s: now.__setitem__(0, now[0] + s))
+    monkeypatch.setattr(beast_peer.time, "monotonic", lambda: now[0])
+    assert beast_peer.cmd_watch(argparse.Namespace(as_peer=pid, timeout=300.0)) == 0
+    # First call learns it is unusable; every later long-poll ignores it and waits fully.
+    assert ignores[0] == [] and all(bad["doorbell_id"] in i for i in ignores[1:])
+    assert len(ignores) <= 5
+
+
+def test_a_short_watch_does_not_spin_either(monkeypatch: pytest.MonkeyPatch) -> None:
+    pid = "codex-short-00000000"
+    beast_peer.save_state(
+        pid, {"peer_id": pid, "family": "codex", "label": "x", "lease_id": "L", "cwd": "/"}
+    )
+    calls: list[float] = []
+    now = [0.0]
+
+    class Mcp:
+        def __init__(self, *_a: object, **_k: object) -> None:
+            pass
+
+        def extend(self, _s: float) -> None:
+            pass
+
+        def call(self, tool: str, args: dict[str, object]) -> dict[str, object]:
+            calls.append(now[0])
+            bad = {"doorbell_id": "db-00000000000000bb", "from_peer": "x", "url": "nope"}
+            return {"ok": True, "wait_supported": True, "doorbells": [bad]}
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(beast_peer, "StdioMcp", Mcp)
+    monkeypatch.setattr(beast_peer.time, "sleep", lambda s: now.__setitem__(0, now[0] + s))
+    monkeypatch.setattr(beast_peer.time, "monotonic", lambda: now[0])
+    assert beast_peer.cmd_watch(argparse.Namespace(as_peer=pid, timeout=2.0)) == 0
+    assert len(calls) == 1  # one call, then the backoff outlasts the deadline
+
+
+def test_watch_prints_every_new_doorbell_it_caches(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    pid = "codex-many-00000000"
+    beast_peer.save_state(
+        pid, {"peer_id": pid, "family": "codex", "label": "x", "lease_id": "L", "cwd": "/"}
+    )
+    bells = [
+        {"doorbell_id": f"db-{n:016x}", "from_peer": "claude-x-00000000", "url": COMMENT}
+        for n in range(beast_peer.MAX_HOOK_BELLS + 5)
+    ]
+
+    class Mcp:
+        def __init__(self, *_a: object, **_k: object) -> None:
+            pass
+
+        def extend(self, _s: float) -> None:
+            pass
+
+        def call(self, tool: str, args: dict[str, object]) -> dict[str, object]:
+            return {"ok": True, "wait_supported": True, "doorbells": bells}
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(beast_peer, "StdioMcp", Mcp)
+    assert beast_peer.cmd_watch(argparse.Namespace(as_peer=pid, timeout=60.0)) == 0
+    out = capsys.readouterr().out
+    assert all(b["doorbell_id"] in out for b in bells)
+    assert set(beast_peer._watch_ignore(pid)) == {b["doorbell_id"] for b in bells}
+
+
+def test_watch_output_stays_bounded_and_caches_only_what_it_printed(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A full inbox of long notes prints a bounded batch (it must fit a pipe buffer a
+    runtime may drain only after exit); the rest stay unshown and wake the next run."""
+    pid = "codex-" + "y" * 55
+    beast_peer.save_state(
+        pid, {"peer_id": pid, "family": "codex", "label": "x", "lease_id": "L", "cwd": "/"}
+    )
+    bells = [
+        {
+            "doorbell_id": f"db-{n:016x}",
+            "from_peer": "antigravity-" + "x" * 50,
+            "url": COMMENT,
+            "note": "n" * 200,
+        }
+        for n in range(beast_peer.INBOX_LIMIT)
+    ]
+
+    class Mcp:
+        def __init__(self, *_a: object, **_k: object) -> None:
+            pass
+
+        def extend(self, _s: float) -> None:
+            pass
+
+        def call(self, tool: str, args: dict[str, object]) -> dict[str, object]:
+            # Like the server: every unacked bell comes back; ignore only governs waking.
+            return {"ok": True, "wait_supported": True, "doorbells": bells}
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(beast_peer, "StdioMcp", Mcp)
+    printed: set[str] = set()
+    while len(printed) < len(bells):
+        assert beast_peer.cmd_watch(argparse.Namespace(as_peer=pid, timeout=60.0)) == 0
+        out = capsys.readouterr().out
+        assert len(out.encode()) <= beast_peer.WATCH_MAX_OUTPUT_BYTES
+        batch = {b["doorbell_id"] for b in bells if b["doorbell_id"] in out}
+        assert 1 <= len(batch) <= beast_peer.WATCH_MAX_PRINT and not batch & printed
+        assert set(beast_peer._watch_ignore(pid)) == printed | batch  # cached = printed
+        printed |= batch
+    assert printed == {b["doorbell_id"] for b in bells}
+
+
+def test_a_one_second_watch_still_looks_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    pid = "codex-onesec-00000000"
+    beast_peer.save_state(
+        pid, {"peer_id": pid, "family": "codex", "label": "x", "lease_id": "L", "cwd": "/"}
+    )
+    calls: list[str] = []
+    now = [0.0]
+
+    class Mcp:
+        def __init__(self, *_a: object, **_k: object) -> None:
+            now[0] += 0.3  # start-up eats into the budget
+
+        def extend(self, _s: float) -> None:
+            pass
+
+        def call(self, tool: str, args: dict[str, object]) -> dict[str, object]:
+            calls.append(tool)
+            now[0] += float(args["wait_seconds"])  # type: ignore[arg-type]
+            return {"ok": True, "wait_supported": True, "doorbells": []}
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(beast_peer, "StdioMcp", Mcp)
+
+    def tick() -> float:  # every look at the clock costs a millisecond
+        now[0] += 0.001
+        return now[0]
+
+    monkeypatch.setattr(beast_peer.time, "monotonic", tick)
+    monkeypatch.setattr(beast_peer.time, "sleep", lambda s: now.__setitem__(0, now[0] + s))
+    assert beast_peer.cmd_watch(argparse.Namespace(as_peer=pid, timeout=1.0)) == 0
+    assert calls == ["peer_inbox"]
+
+
+def test_doorbells_a_hook_could_not_show_still_wake_the_watcher(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """15 waiting at session start: the hook shows 10; the watcher wakes for the other 5."""
+    pid = "codex-overflow-00000000"
+    bells = [
+        {"doorbell_id": f"db-{n:016x}", "from_peer": "claude-x-00000000", "url": COMMENT}
+        for n in range(beast_peer.MAX_HOOK_BELLS + 5)
+    ]
+    state = {"peer_id": pid, "family": "codex", "label": "x", "lease_id": "L", "cwd": "/"}
+    state["unread"] = bells
+    beast_peer.save_state(pid, state)
+    beast_peer._record_shown(pid, [b["doorbell_id"] for b in bells[: beast_peer.MAX_HOOK_BELLS]])
+    shown = [b["doorbell_id"] for b in bells[: beast_peer.MAX_HOOK_BELLS]]
+    assert beast_peer._watch_ignore(pid) == shown
+
+    seen_ignores: list[object] = []
+
+    class Mcp:
+        def __init__(self, *_a: object, **_k: object) -> None:
+            pass
+
+        def extend(self, _s: float) -> None:
+            pass
+
+        def call(self, tool: str, args: dict[str, object]) -> dict[str, object]:
+            seen_ignores.append(args["ignore_doorbell_ids"])
+            return {"ok": True, "wait_supported": True, "doorbells": bells}
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(beast_peer, "StdioMcp", Mcp)
+    assert beast_peer.cmd_watch(argparse.Namespace(as_peer=pid, timeout=60.0)) == 0
+    out = capsys.readouterr().out
+    hidden = [b["doorbell_id"] for b in bells[beast_peer.MAX_HOOK_BELLS :]]
+    assert all(i in out for i in hidden) and not any(i in out for i in shown)
+    # Now every one has been shown: a restarted watcher waits for something new.
+    assert set(beast_peer._watch_ignore(pid)) == {b["doorbell_id"] for b in bells}
+
+
+def test_the_hook_records_only_the_doorbells_it_shows(env: dict[str, str], tmp_path: Path) -> None:
+    coord_dir, codex_dir = tmp_path / "coord", tmp_path / "codex"
+    coord_dir.mkdir()
+    codex_dir.mkdir()
+    codex_id = _peer_id("codex", codex_dir)
+    _hook(env, "claude-code", "session-start", coord_dir)
+    _hook(env, "codex", "session-start", codex_dir)
+    for n in range(beast_peer.MAX_HOOK_BELLS + 2):
+        url = COMMENT.replace("987654321", str(987654000 + n))
+        _run(env, ["ring", "--to", codex_id, "--url", url], cwd=coord_dir)
+    ctx = json.loads(_hook(env, "codex", "prompt", codex_dir))["hookSpecificOutput"][
+        "additionalContext"
+    ]
+    st = json.loads((Path(env["BEAST_PEER_STATE_DIR"]) / f"{codex_id}.json").read_text())
+    assert len(st["unread"]) == beast_peer.MAX_HOOK_BELLS + 2
+    assert len(st["shown_ids"]) == beast_peer.MAX_HOOK_BELLS
+    assert all(i in ctx for i in st["shown_ids"])
+
+
+def test_shown_ids_stay_unique_across_repeated_prompts() -> None:
+    st: dict[str, object] = {}
+    for _ in range(100):
+        beast_peer._shown(st, [f"db-{n:016x}" for n in range(10)])
+    beast_peer._shown(st, ["db-00000000000000ff"])
+    assert len(st["shown_ids"]) == 11 and st["shown_ids"][-1] == "db-00000000000000ff"
+
+
+def test_a_hook_whose_output_never_got_out_does_not_mark_doorbells_shown(
+    env: dict[str, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    coord_dir, codex_dir = tmp_path / "coord", tmp_path / "codex"
+    coord_dir.mkdir()
+    codex_dir.mkdir()
+    codex_id = _peer_id("codex", codex_dir)
+    _hook(env, "claude-code", "session-start", coord_dir)
+    _hook(env, "codex", "session-start", codex_dir)
+    _run(env, ["ring", "--to", codex_id, "--url", COMMENT], cwd=coord_dir)
+    state_file = Path(env["BEAST_PEER_STATE_DIR"]) / f"{codex_id}.json"
+
+    # stdout is closed: the hook cannot deliver, so nothing may be recorded as shown.
+    proc = subprocess.run(
+        [sys.executable, str(CLI), "hook", "--family", "codex", "--event", "prompt"],
+        input=json.dumps({"cwd": str(codex_dir)}),
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        text=True,
+        cwd=codex_dir,
+        env=env,
+        timeout=300,
+        preexec_fn=lambda: os.close(1),
+    )
+    assert proc.returncode == 0
+    st = json.loads(state_file.read_text())
+    assert len(st["unread"]) == 1 and not st.get("shown_ids")
+    monkeypatch.setattr(beast_peer, "STATE_DIR", Path(env["BEAST_PEER_STATE_DIR"]))
+    assert beast_peer._watch_ignore(codex_id) == []  # so the watcher will still deliver it
+
+    # Delivered normally: now it is recorded.
+    _hook(env, "codex", "prompt", codex_dir)
+    st = json.loads(state_file.read_text())
+    assert st["shown_ids"] == [st["unread"][0]["doorbell_id"]]
+
+
+def test_shown_ids_always_match_what_was_queued(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The budget alarm can land anywhere: the record must match the output written."""
+    a, b = (
+        {"doorbell_id": f"db-{n:016x}", "from_peer": "claude-x-00000000", "url": COMMENT}
+        for n in (1, 2)
+    )
+    beast_peer._HOOK_OUTPUT.clear()
+    try:
+        # _hook computed [a, b] but the alarm fired before it queued anything: the
+        # fallback writes the earlier snapshot [a] and records exactly [a].
+        ctx = {"peer_id": "codex-x-00000000", "bells": [a], "shown": ["db-" + "0" * 15 + "2"]}
+        beast_peer._fallback_output(ctx, "plain", "prompt")
+        assert ctx["shown"] == [a["doorbell_id"]]
+        assert b["doorbell_id"] not in "".join(beast_peer._HOOK_OUTPUT)
+
+        # Output already queued by _hook: the fallback adds nothing and records nothing,
+        # since what _hook would have recorded never got set (a duplicate, not a miss).
+        ctx = {"peer_id": "codex-x-00000000", "bells": [a]}
+        beast_peer._fallback_output(ctx, "plain", "prompt")
+        assert "shown" not in ctx
+    finally:
+        beast_peer._HOOK_OUTPUT.clear()
+        beast_peer._HOOK_CONTEXT.clear()
+
+    # In _hook itself, shown is set only after _emit has queued the text.
+    order: list[str] = []
+    real_emit = beast_peer._emit
+
+    def emit(*args: object) -> None:
+        order.append("emit" if "shown" not in beast_peer._HOOK_CONTEXT else "late")
+        real_emit(*args)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(beast_peer, "_emit", emit)
+    pid = "codex-order-00000000"
+    beast_peer.save_state(
+        pid,
+        {
+            "peer_id": pid,
+            "family": "codex",
+            "label": "x",
+            "lease_id": "L",
+            "cwd": "/",
+            "unread": [a],
+            "last_poll": time.time(),
+        },
+    )
+    monkeypatch.setattr(beast_peer, "_read_hook_stdin", lambda: {"cwd": "/"})
+    monkeypatch.setattr(beast_peer, "default_peer_id", lambda *_a: pid)
+    args = argparse.Namespace(family="codex", event="prompt", format="plain", event_name="")
+    try:
+        beast_peer._hook(args)
+        assert order == ["emit"] and beast_peer._HOOK_CONTEXT["shown"] == [a["doorbell_id"]]
+    finally:
+        beast_peer._HOOK_OUTPUT.clear()
+        beast_peer._HOOK_CONTEXT.clear()
+
+
+def test_a_watcher_publishes_a_renewed_lease_before_it_waits() -> None:
+    pid = "codex-renew-00000000"
+    beast_peer.save_state(
+        pid,
+        {
+            "peer_id": pid,
+            "family": "codex",
+            "label": "x",
+            "lease_id": "OLD",
+            "lease_generation": 1,
+            "cwd": "/",
+        },
+    )
+    on_disk_during_wait: list[object] = []
+
+    class Mcp:
+        def call(self, tool: str, args: dict[str, object]) -> dict[str, object]:
+            if tool == "peer_register":
+                return {"ok": True, "lease_id": "NEW", "lease_generation": 2}
+            if args["lease_id"] == "OLD":
+                return _lease_lost(pid)
+            on_disk_during_wait.append(beast_peer.load_state(pid).get("lease_id"))
+            # A prompt hook of the same peer running now polls with the renewed lease
+            # and never registers over it.
+            hook_calls: list[tuple[str, object]] = []
+
+            class HookMcp:
+                def call(self, tool: str, a: dict[str, object]) -> dict[str, object]:
+                    hook_calls.append((tool, a.get("lease_id")))
+                    if tool == "peer_register":
+                        raise AssertionError("the hook re-registered over the watcher's lease")
+                    if a["lease_id"] != "NEW":
+                        return _lease_lost(pid)
+                    return {"ok": True, "doorbells": []}
+
+            beast_peer.poll_inbox(HookMcp(), beast_peer.load_state(pid))  # type: ignore[arg-type]
+            assert hook_calls == [("peer_inbox", "NEW")]
+            return {"ok": True, "wait_supported": True, "doorbells": []}
+
+    state = beast_peer.load_state(pid)
+    beast_peer._watch_poll(Mcp(), state, 110.0, [], time.monotonic() + 60)  # type: ignore[arg-type]
+    # A hook starting while the watcher waits already finds the renewed lease.
+    assert on_disk_during_wait == ["NEW"]
+    assert beast_peer.load_state(pid)["lease_generation"] == 2
+
+
+_FAULT_DRIVER = """
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("bp", sys.argv[1])
+bp = importlib.util.module_from_spec(spec); spec.loader.exec_module(bp)
+mode, calls = sys.argv[2], []
+real_emit = bp._emit
+def emit(*a):
+    calls.append(1)
+    if len(calls) == 1 and mode == "before":
+        raise bp.HookBudgetExceeded("alarm before the output was queued")
+    real_emit(*a)
+    if len(calls) == 1 and mode == "after":
+        raise bp.HookBudgetExceeded("alarm right after the output was queued")
+bp._emit = emit
+raise SystemExit(bp.main(["hook", "--family", "codex", "--event", "prompt", "--format", "plain"]))
+"""
+
+
+@pytest.mark.parametrize("mode", ["before", "after"])
+def test_a_hook_alarm_around_emit_never_records_an_unwritten_doorbell(
+    env: dict[str, str], tmp_path: Path, mode: str
+) -> None:
+    pid = _peer_id("codex", tmp_path)
+    bells = [
+        {"doorbell_id": f"db-{n:016x}", "from_peer": "claude-x-00000000", "url": COMMENT}
+        for n in (1, 2)
+    ]
+    peers = Path(env["BEAST_PEER_STATE_DIR"])
+    peers.mkdir(parents=True, exist_ok=True)
+    (peers / f"{pid}.json").write_text(
+        json.dumps(
+            {
+                "peer_id": pid,
+                "family": "codex",
+                "label": "x",
+                "lease_id": "L",
+                "cwd": os.path.realpath(tmp_path),
+                "unread": bells,
+                "last_poll": time.time(),
+            }
+        )
+    )
+    env = dict(env, BEAST_PEER_POLL_SECONDS="600")  # use the cache: no server needed
+    proc = subprocess.run(
+        [sys.executable, "-c", _FAULT_DRIVER, str(CLI), mode],
+        input=json.dumps({"cwd": str(tmp_path)}),
+        capture_output=True,
+        text=True,
+        cwd=tmp_path,
+        env=env,
+        timeout=120,
+    )
+    assert proc.returncode == 0, proc.stderr
+    written = {b["doorbell_id"] for b in bells if b["doorbell_id"] in proc.stdout}
+    st = json.loads((peers / f"{pid}.json").read_text())
+    recorded = set(st.get("shown_ids") or [])
+    assert written == {b["doorbell_id"] for b in bells}  # delivered either way
+    assert recorded <= written  # never a record of something not written
+    if mode == "before":
+        assert recorded == written  # the fallback wrote them and recorded exactly them
+
+
+def test_watch_diagnostics_never_echo_a_lease_or_bearer(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    pid = "codex-redact-00000000"
+    lease = "LEASE-SENTINEL-1234567890"
+    beast_peer.save_state(
+        pid, {"peer_id": pid, "family": "codex", "label": "x", "lease_id": lease, "cwd": "/"}
+    )
+
+    class Mcp:
+        def __init__(self, *_a: object, **_k: object) -> None:
+            pass
+
+        def extend(self, _s: float) -> None:
+            pass
+
+        def call(self, tool: str, args: dict[str, object]) -> dict[str, object]:
+            calls.append(tool)
+            if len(calls) == 3:  # a broken pipe is a reconnect, not the watcher's end
+                raise OSError(9, f"Bad file descriptor {lease}")
+            if len(calls) % 2:  # a JSON-RPC error, as StdioMcp raises it
+                raise beast_peer.PeerCliError(
+                    f"MCP error: bad lease_id={lease} Authorization: Bearer TOKEN-SENTINEL"
+                )
+            # a tool-level refusal carrying the same text
+            return {"ok": False, "message": f"refused {lease} sk-TOKEN-SENTINEL"}
+
+        def close(self) -> None:
+            pass
+
+    now, calls = [0.0], []
+    monkeypatch.setattr(beast_peer, "StdioMcp", Mcp)
+    monkeypatch.setattr(beast_peer.time, "sleep", lambda s: now.__setitem__(0, now[0] + s))
+    monkeypatch.setattr(beast_peer.time, "monotonic", lambda: now[0])
+    assert beast_peer.cmd_watch(argparse.Namespace(as_peer=pid, timeout=30.0)) == 0
+    out = capsys.readouterr()
+    text = out.out + out.err
+    assert "retrying" in out.err and "last error" in out.out
+    assert len(calls) >= 2
+    assert "returned an MCP error" in out.err and "refused the request" in out.err
+    assert "lost the connection" in out.err and len(calls) >= 3
+    assert lease not in text and "TOKEN-SENTINEL" not in text
+
+
+def test_watch_hard_timeout_holds_under_lock_contention(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A reply arriving late in the grace period while another process holds the peer
+    lock cannot keep the watcher past deadline + grace: the cache write gives way."""
+    import threading
+
+    pid = "codex-lockwait-00000000"
+    beast_peer.save_state(
+        pid, {"peer_id": pid, "family": "codex", "label": "x", "lease_id": "L", "cwd": "/"}
+    )
+    started = time.monotonic()
+
+    class Mcp:
+        def __init__(self, *_a: object, **_k: object) -> None:
+            pass
+
+        def extend(self, _s: float) -> None:
+            pass
+
+        def call(self, tool: str, args: dict[str, object]) -> dict[str, object]:
+            time.sleep(max(0.0, started + 2.6 - time.monotonic()))
+            return {"ok": True, "wait_supported": True, "doorbells": [_bell(7)]}
+
+        def close(self) -> None:
+            pass
+
+    held, release = threading.Event(), threading.Event()
+
+    def hold() -> None:
+        with beast_peer._locked(pid):
+            held.set()
+            release.wait(30)
+
+    t = threading.Thread(target=hold)
+    t.start()
+    try:
+        assert held.wait(5)
+        monkeypatch.setattr(beast_peer, "StdioMcp", Mcp)
+        assert beast_peer.cmd_watch(argparse.Namespace(as_peer=pid, timeout=1.0)) == 0
+        elapsed = time.monotonic() - started
+    finally:
+        release.set()
+        t.join()
+    assert "db-0000000000000007" in capsys.readouterr().out  # printed, just not cached
+    assert elapsed < 1.0 + beast_peer.WATCH_REPLY_GRACE_SECONDS + 0.5
+
+
+def test_watch_still_wakes_when_another_session_of_its_peer_showed_the_ring(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """shown_ids is peer-wide: a ring another session's hook or watcher showed while this
+    watcher waited still wakes this one (a duplicate, never a miss)."""
+    pid = "codex-hookshown-00000000"
+    beast_peer.save_state(
+        pid, {"peer_id": pid, "family": "codex", "label": "x", "lease_id": "L", "cwd": "/"}
+    )
+    bell = _bell(9)
+
+    class Mcp:
+        def __init__(self, *_a: object, **_k: object) -> None:
+            pass
+
+        def extend(self, _s: float) -> None:
+            pass
+
+        def call(self, tool: str, args: dict[str, object]) -> dict[str, object]:
+            beast_peer._record_shown(pid, [bell["doorbell_id"]])  # the other session
+            return {"ok": True, "wait_supported": True, "doorbells": [bell]}
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(beast_peer, "StdioMcp", Mcp)
+    assert beast_peer.cmd_watch(argparse.Namespace(as_peer=pid, timeout=300.0)) == 0
+    assert bell["doorbell_id"] in capsys.readouterr().out
+
+
+def test_watch_skips_its_cache_write_once_past_its_hard_end(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert beast_peer._lock_budget(time.monotonic() - 1) <= 0
+    pid = "codex-expired-00000000"
+    beast_peer.save_state(
+        pid, {"peer_id": pid, "family": "codex", "label": "x", "lease_id": "L", "cwd": "/"}
+    )
+    locks: list[float] = []
+    real = beast_peer._locked
+
+    def spy(peer_id: str, timeout: float = beast_peer.LOCK_TIMEOUT_SECONDS):  # type: ignore[no-untyped-def]
+        locks.append(timeout)
+        return real(peer_id, timeout)
+
+    class Mcp:
+        def __init__(self, *_a: object, **_k: object) -> None:
+            pass
+
+        def extend(self, _s: float) -> None:
+            pass
+
+        def call(self, tool: str, args: dict[str, object]) -> dict[str, object]:
+            time.sleep(1.0 + beast_peer.WATCH_REPLY_GRACE_SECONDS + 0.2)  # past the hard end
+            return {"ok": True, "wait_supported": True, "doorbells": [_bell(5)]}
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(beast_peer, "StdioMcp", Mcp)
+    monkeypatch.setattr(beast_peer, "_locked", spy)
+    assert beast_peer.cmd_watch(argparse.Namespace(as_peer=pid, timeout=1.0)) == 0
+    assert all(t > 0 for t in locks) and not any(
+        t == beast_peer.LOCK_TIMEOUT_SECONDS for t in locks
+    )
+    assert "db-0000000000000005" not in json.dumps(beast_peer.load_state(pid).get("shown_ids", []))
+
+
+def test_watch_output_budget_holds_for_non_ascii_notes(tmp_path: Path) -> None:
+    """200 astral-plane characters serialize to 2400 bytes as JSON: the byte budget,
+    not the count, must bound the output, and one doorbell always fits."""
+    bells = [
+        {
+            "doorbell_id": f"db-{n:016x}",
+            "from_peer": "x" * 63,
+            "url": COMMENT,
+            "note": "\U0001f600" * 200,
+        }
+        for n in range(30)
+    ]
+    pid = "codex-" + "y" * 56
+    text, shown = beast_peer._watch_output(pid, bells, f"beast-peer watch --as {pid}")
+    budget = beast_peer.WATCH_MAX_OUTPUT_BYTES - beast_peer.WATCH_MAX_RETRY_BYTES
+    assert len(text.encode()) + 1 <= budget
+    assert 1 <= len(shown) < len(bells) and all(b["doorbell_id"] in text for b in shown)
+    assert f"{len(bells) - len(shown)} more not shown" in text
+    one, shown1 = beast_peer._watch_output(pid, bells[:1], "x")
+    assert shown1 == bells[:1] and len(one.encode()) < beast_peer.WATCH_MAX_OUTPUT_BYTES
+
+
+def test_watch_output_fits_an_undrained_pipe(tmp_path: Path) -> None:
+    """End to end: a watcher whose stdout and stderr are pipes nobody reads until it exits
+    still exits, with a full inbox of the largest notes and a proxy that keeps failing."""
+    script = tmp_path / "drive.py"
+    script.write_text(
+        "import argparse, importlib.util, sys\n"
+        f"spec = importlib.util.spec_from_file_location('bp', {str(CLI)!r})\n"
+        "bp = importlib.util.module_from_spec(spec); spec.loader.exec_module(bp)\n"
+        "pid = 'codex-pipe-00000000'\n"
+        "bp.save_state(pid, {'peer_id': pid, 'family': 'codex', 'label': 'x',\n"
+        "                    'lease_id': 'L', 'cwd': '/'})\n"
+        "bells = [{'doorbell_id': f'db-{n:016x}', 'from_peer': 'x' * 63, 'url': sys.argv[1],\n"
+        "          'note': '\\U0001f600' * 200} for n in range(100)]\n"
+        "calls = []\n"
+        "class Mcp:\n"
+        "    def __init__(self, *a, **k): pass\n"
+        "    def extend(self, s): pass\n"
+        "    def close(self): pass\n"
+        "    def call(self, tool, args):\n"
+        "        calls.append(1)\n"
+        "        if len(calls) < 40 or sys.argv[2] == 'never':\n"
+        "            raise bp.PeerCliError('beast-harness proxy exited')\n"
+        "        return {'ok': True, 'wait_supported': True, 'doorbells': bells}\n"
+        "bp.StdioMcp = Mcp\n"
+        "bp.time.sleep = lambda s: None\n"
+        "timeout = 2.0 if sys.argv[2] == 'never' else 600.0\n"
+        "sys.exit(bp.cmd_watch(argparse.Namespace(as_peer=pid, timeout=timeout)))\n"
+    )
+    env = {**os.environ, "BEAST_PEER_STATE_DIR": str(tmp_path / "state")}
+    # A pipe we read only after exit: if the watcher wrote past the buffer, wait() would
+    # hang and the timeout would fire.
+    cases = [(False, None, "ring"), (True, None, "ring"), (True, "utf-16", "ring")]
+    cases.append((True, "utf-16", "never"))  # the timeout path: retries, then gives up
+    for merged, encoding, mode in cases:
+        run_env = {**env, "PYTHONIOENCODING": encoding} if encoding else env
+        proc = subprocess.Popen(
+            [sys.executable, str(script), COMMENT, mode],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT if merged else subprocess.PIPE,
+            env=run_env,
+        )
+        try:
+            assert proc.wait(timeout=30) == 0
+        finally:
+            proc.kill()
+        out = proc.stdout.read()  # type: ignore[union-attr]
+        err = b"" if merged else proc.stderr.read()  # type: ignore[union-attr]
+        # Both streams together stay under the lifetime budget (8 KiB): a merged pipe of
+        # any default size is never filled.
+        assert len(out) + len(err) <= beast_peer.WATCH_MAX_OUTPUT_BYTES
+        assert (b"db-" in out) == (mode == "ring")
+        assert (b"no new doorbell" in out) == (mode == "never")
+        assert (out + err).count(b"retrying") == beast_peer.WATCH_MAX_RETRY_LINES
+        assert b"quiet" in out + err
+
+
+def test_ten_of_the_longest_retry_lines_fit_their_byte_budget() -> None:
+    """The quiet notice rides on the 10th line: the byte cap must never drop it."""
+    errors = [beast_peer.PeerCliError(t) for t in beast_peer._WATCH_SAFE_ERRORS] + [
+        beast_peer.PeerCliError("cannot start beast-harness proxy: x"),
+        beast_peer.PeerCliError("MCP error: x"),
+        beast_peer.PeerCliError("unexpected peer_inbox reply"),
+        beast_peer.PeerCliError("anything else"),
+        OSError(9, "x"),
+    ]
+    worst = max(len(beast_peer._watch_diag(e)) for e in errors)
+    most = beast_peer.WATCH_BACKOFF_SECONDS[1]
+    line = f"beast-peer watch: {'x' * worst}; retrying in {most:.0f} s (further retries quiet)\n"
+    assert beast_peer.WATCH_MAX_RETRY_LINES * len(line) <= beast_peer.WATCH_MAX_RETRY_BYTES
+
+
+def test_an_unexpected_watcher_error_prints_only_its_type(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def boom(_args: argparse.Namespace) -> int:
+        raise KeyError("lease LEASE-SENTINEL")
+
+    monkeypatch.setattr(beast_peer, "cmd_watch", boom)
+    assert beast_peer.main(["watch", "--as", "codex-x-00000000"]) == 2
+    err = capsys.readouterr().err
+    assert "KeyError" in err and "SENTINEL" not in err

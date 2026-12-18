@@ -52,12 +52,15 @@ DOORBELL_URL_RE = re.compile(
     r"(?:issues|pull)/[0-9]{1,9}"
     r"(?:#(?:issuecomment-[0-9]{1,15}|discussion_r[0-9]{1,15}|pullrequestreview-[0-9]{1,15}))?$"
 )
+DOORBELL_ID_RE = re.compile(r"^db-[0-9a-f]{16}$")
 MAX_NOTE_CHARS = 200
 MAX_LABEL_CHARS = 120
 MIN_TTL_SECONDS = 60
 MAX_TTL_SECONDS = 86_400
 DEFAULT_TTL_SECONDS = 1_800
 MAX_UNACKED_PER_PEER = 100
+# peer_inbox long-poll: stay well under the MCP client's 5-minute SSE read timeout.
+MAX_WAIT_SECONDS = 120
 ACKED_RETENTION_SECONDS = 30 * 86_400
 
 RECEIVER_GUIDANCE = (
@@ -136,7 +139,24 @@ class PeerRegistry:
         self._sent_total: dict[tuple[str, str], int] = {}
         self._acked_total: dict[str, int] = {}
         self._rejected_total: dict[str, int] = {}
+        self._listeners: list[Callable[[str], None]] = []
         self._init_schema()
+
+    def add_doorbell_listener(self, listener: Callable[[str], None]) -> None:
+        """Call ``listener(to_peer)`` after each new doorbell is committed.
+
+        Lets a long-polling ``peer_inbox`` wake at once instead of polling. Listeners run
+        on the notifying thread and must not block; their errors are ignored.
+        """
+        with self._lock:
+            self._listeners.append(listener)
+
+    def _fire(self, peer_id: str) -> None:
+        with self._lock:
+            listeners = list(self._listeners)
+        for listener in listeners:
+            with contextlib.suppress(Exception):
+                listener(peer_id)
 
     # ------------------------------------------------------------------ storage
     def _connect(self) -> sqlite3.Connection:
@@ -396,6 +416,7 @@ class PeerRegistry:
         with self._lock:
             key = (sender, recipient)
             self._sent_total[key] = self._sent_total.get(key, 0) + 1
+        self._fire(recipient)  # after COMMIT: a woken waiter's re-read sees the row
         return {
             "doorbell_id": doorbell_id,
             "deduplicated": False,
@@ -437,7 +458,7 @@ class PeerRegistry:
     def ack(self, *, peer_id: str, lease_id: str, doorbell_ids: list[str]) -> dict[str, Any]:
         pid = validate_peer_id(peer_id)
         ids = [str(i).strip() for i in (doorbell_ids or []) if str(i).strip()]
-        if any(not re.fullmatch(r"db-[0-9a-f]{16}", i) for i in ids):
+        if any(not DOORBELL_ID_RE.fullmatch(i) for i in ids):
             raise PeerError("doorbell_ids must look like 'db-<16 hex>'.")
         if not ids:
             raise PeerError("doorbell_ids must name at least one doorbell.")

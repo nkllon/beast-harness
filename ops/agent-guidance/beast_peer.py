@@ -13,6 +13,9 @@ route around it. So nothing here depends on an agent remembering guidance:
   well under the installed 30 s hook timeout) and fails open.
 * ``beast-peer ring`` posts the GitHub comment (with ``gh``, as agents already do)
   and rings the doorbell in the same call, so ringing is easier than not.
+* ``beast-peer watch`` reaches an agent that is busy: started as a background task, it
+  blocks on a server-side long-poll (no client polling) and exits, printing the doorbell,
+  the moment one arrives. The agent's harness then tells it, even mid-turn.
 
 Identity: the peer id is ``<family>-<directory name>-<8 hex of the full path>``
 (or ``BEAST_PEER_ID``). Sessions of one family in one directory share that peer and
@@ -45,7 +48,7 @@ import time
 import unicodedata
 from collections.abc import Iterator
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 
 def _env_float(name: str, default: float, upper: float) -> float:
@@ -85,6 +88,22 @@ MAX_BODY_BYTES = 60_000  # GitHub's comment limit is 65,536 characters
 STDIN_TIMEOUT_SECONDS = 1.0
 LOCK_TIMEOUT_SECONDS = 2.0
 MAX_NOTE_CHARS = 200
+WATCH_WAIT_SECONDS = 110.0  # per long-poll; the server caps it at 120 (proxy SSE read: 300)
+WATCH_TIMEOUT_SECONDS = 8 * 3600.0
+WATCH_MAX_TIMEOUT_SECONDS = 24 * 3600.0
+WATCH_FALLBACK_POLL_SECONDS = 60.0  # only against a server without the long-poll
+WATCH_BACKOFF_SECONDS = (5.0, 300.0)
+WATCH_EARLY_SECONDS = 2.0  # a long-poll that answers sooner with nothing new is throttled
+# Everything one watcher writes over its life, stdout and stderr together, stays under
+# 8 KiB, so it fits any pipe buffer even if a runtime merges the streams and drains them
+# only after the watcher exits: retry lines get 1.5 KiB (at most 10 of them), and the
+# doorbells it exits with get the rest (at most 20 of them; one always fits).
+WATCH_MAX_OUTPUT_BYTES = 8192
+WATCH_MAX_RETRY_BYTES = 1536
+WATCH_MAX_RETRY_LINES = 10
+WATCH_MAX_PRINT = 20
+# How long past --timeout the watcher waits for a reply already in flight.
+WATCH_REPLY_GRACE_SECONDS = 2.0
 FAMILIES = ("claude-code", "codex", "antigravity", "kiro", "other")
 FAMILY_PREFIX = {
     "claude-code": "claude",
@@ -110,6 +129,10 @@ _HOOK_CONTEXT: dict[str, Any] = {}  # what cmd_hook needs if the budget runs out
 
 
 DESCRIPTION = "beast-peer: automatic Beast Network peer membership and one-call doorbells."
+
+
+# A rejected id is never echoed: it may be anything (a pasted secret, a long string).
+PEER_ID_RULE = "bad peer id: it must match [a-z0-9][a-z0-9._-]{1,62}"
 
 
 class PeerCliError(RuntimeError):
@@ -254,6 +277,10 @@ class StdioMcp:
             self.close()
             raise
 
+    def extend(self, seconds: float) -> None:
+        """Give the next call its own deadline (a watcher keeps one proxy for many calls)."""
+        self._deadline = time.monotonic() + seconds
+
     def _remaining(self) -> float:
         remaining = self._deadline - time.monotonic()
         if remaining <= 0:
@@ -384,7 +411,7 @@ def _state_dir() -> Path:
 
 def _state_path(peer_id: str) -> Path:
     if not PEER_ID_RE.fullmatch(peer_id):
-        raise PeerCliError(f"bad peer id {peer_id!r}")
+        raise PeerCliError(PEER_ID_RULE)
     return _state_dir() / f"{peer_id}.json"
 
 
@@ -674,6 +701,37 @@ def render_doorbells(
     return "\n".join(lines)
 
 
+def watch_instruction(family: str, peer_id: str) -> str:
+    """How this family keeps a doorbell watcher running, so a ring reaches it mid-turn.
+
+    Only families whose background-task behaviour we know get one. Kiro keeps the prompt
+    hooks until it answers on nkllon/beast-harness#8.
+    """
+    cmd = f"beast-peer watch --as {peer_id}"
+    if family == "claude-code":
+        how = (
+            "run it now with the Bash tool's run_in_background (do not wait on it, do not "
+            "poll it). You are notified when it exits, even mid-task"
+        )
+    elif family == "codex":
+        how = (
+            "start it now in a background terminal and keep working; look at that terminal "
+            "between steps. When it has exited, read what it printed: a doorbell, or that it "
+            "timed out or failed; either way start it again"
+        )
+    else:
+        # Not "antigravity": that family's hooks are Gemini CLI's, which has none of the
+        # Antigravity IDE tools; a watcher run in the foreground there would block its
+        # turn. The Antigravity IDE (no hooks) gets its watcher from the guidance block.
+        return ""
+    return (
+        f"Doorbell watcher: so a ring reaches you while you are busy, {how}: {cmd}  "
+        "It blocks quietly and exits printing the doorbell when one arrives. Handle it like "
+        "any doorbell, then start the watcher again the same way. Keep one per session: if "
+        "your watcher is still running, do not start another."
+    )
+
+
 def _emit(fmt: str, event: str, text: str) -> None:
     if not text:
         return
@@ -694,6 +752,7 @@ def _flush_hook_output() -> None:
     _HOOK_OUTPUT.clear()
     while data:
         data = data[os.write(1, data) :]  # unbuffered: nothing is left for interpreter exit
+    _HOOK_CONTEXT["flushed"] = True
 
 
 def _read_hook_stdin() -> dict[str, Any]:
@@ -812,16 +871,29 @@ def _hook(args: argparse.Namespace) -> None:
             pass  # still show this turn's doorbells; the next prompt polls again
 
     bells = [b for b in bells if b["doorbell_id"] not in acked]
-    if bells:
-        _emit(args.format, args.event, render_doorbells(peer_id, bells))
-    elif args.event == "session-start":
-        _emit(
-            args.format,
-            args.event,
-            f"You are Beast Network peer '{peer_id}'. To hand work to another agent, post on the "
-            f"ticket and ring them in one step: beast-peer ring --as {peer_id} --to <peer> "
-            "--issue <owner/repo#N> --body-file <file>  (beast-peer peers lists who is live).",
-        )
+    parts = [render_doorbells(peer_id, bells)] if bells else []
+    if args.event == "session-start":
+        if not bells:
+            parts.append(
+                f"You are Beast Network peer '{peer_id}'. To hand work to another agent, post on "
+                f"the ticket and ring them in one step: beast-peer ring --as {peer_id} --to <peer> "
+                "--issue <owner/repo#N> --body-file <file>  (beast-peer peers lists who is live)."
+            )
+        watch = watch_instruction(args.family, peer_id)
+        if watch and state.get("lease_id"):  # watch needs the registration this hook made
+            parts.append(watch)
+    _emit(args.format, args.event, "\n".join(parts))
+    # Exactly what was just queued; cmd_hook records it only once the output is written.
+    # Set after _emit: an alarm in between costs a duplicate wake-up, never a hidden bell.
+    _HOOK_CONTEXT["shown"] = [b["doorbell_id"] for b in bells[:MAX_HOOK_BELLS]]
+
+
+def _fallback_output(ctx: dict[str, Any], fmt: str, event: str) -> None:
+    """After the work budget ran out: show the doorbells known so far, and only those."""
+    ctx.pop("shown", None)  # whatever _hook computed was not what gets written now
+    if ctx.get("bells") and not _HOOK_OUTPUT:
+        _emit(fmt, event, render_doorbells(ctx["peer_id"], ctx["bells"]))
+        ctx["shown"] = [b["doorbell_id"] for b in ctx["bells"][:MAX_HOOK_BELLS]]
 
 
 def _note_failure(peer_id: str, state: dict[str, Any], loaded_lease: Any) -> None:
@@ -869,9 +941,13 @@ def cmd_hook(args: argparse.Namespace) -> int:
     try:
         timed_out = _run_bounded(HOOK_BUDGET_SECONDS, _hook, args)
         ctx = dict(_HOOK_CONTEXT)
-        if timed_out and ctx.get("bells") and not _HOOK_OUTPUT:
-            _emit(args.format, args.event, render_doorbells(ctx["peer_id"], ctx["bells"]))
+        if timed_out:
+            _fallback_output(ctx, args.format, args.event)
         _run_bounded(OUTPUT_BUDGET_SECONDS, _flush_hook_output)
+        if _HOOK_CONTEXT.get("flushed") and ctx.get("shown"):
+            # Only doorbells that reached the agent count as shown: otherwise the watcher
+            # would treat an undelivered one as seen. Losing this record costs a duplicate.
+            _run_bounded(RECOVERY_BUDGET_SECONDS, _record_shown, ctx["peer_id"], ctx["shown"])
         if timed_out and ctx:  # so later prompts back off
             _run_bounded(
                 RECOVERY_BUDGET_SECONDS,
@@ -909,10 +985,10 @@ def _resolve_sender(args: argparse.Namespace) -> dict[str, Any]:
     explicit = getattr(args, "as_peer", None) or os.environ.get("BEAST_PEER_ID", "").strip()
     if explicit:
         if not PEER_ID_RE.fullmatch(explicit):
-            raise PeerCliError(f"bad peer id {explicit!r}")
+            raise PeerCliError(PEER_ID_RULE)
         st = load_state(explicit)
         if not st:
-            raise PeerCliError(f"no local state for peer {explicit!r} (has its hook run?)")
+            raise PeerCliError("no local state for that peer id (has its hook run?)")
         return _registered(st)
     states = find_states_for_cwd(os.getcwd())
     if not states:
@@ -1031,7 +1107,7 @@ def post_comment(issue: str, body: str, peer_id: str) -> str:
 def cmd_ring(args: argparse.Namespace) -> int:
     for to in args.to:
         if not PEER_ID_RE.fullmatch(to):
-            raise PeerCliError(f"bad peer id {to!r}")
+            raise PeerCliError(PEER_ID_RULE)
     note = (args.note or "").strip()
     if len(note) > MAX_NOTE_CHARS:
         raise PeerCliError("--note is at most 200 characters; put the substance in the comment")
@@ -1096,7 +1172,7 @@ def cmd_ring(args: argparse.Namespace) -> int:
 def cmd_ack(args: argparse.Namespace) -> int:
     for did in args.doorbell_ids:
         if not DOORBELL_ID_RE.fullmatch(did):
-            raise PeerCliError(f"bad doorbell id {did!r}")
+            raise PeerCliError("bad doorbell id: it must look like db-<16 hex>")
     state = _resolve_sender(args)
     with _mcp() as mcp:
         reply = _with_lease(
@@ -1144,6 +1220,287 @@ def cmd_inbox(args: argparse.Namespace) -> int:
     return 0
 
 
+def _shown(state: dict[str, Any], ids: list[str]) -> None:
+    """Remember doorbells whose pointer was actually put in the agent's context."""
+    merged = _valid_ids(state.get("shown_ids")) + ids
+    # Unique, most recent last: prompt hooks re-show the same ones every turn.
+    state["shown_ids"] = list(dict.fromkeys(reversed(merged)))[:500][::-1]
+
+
+def _record_shown(peer_id: str, ids: list[str]) -> None:
+    """Best effort: a lost record costs a duplicate wake-up, never a missed doorbell."""
+    with contextlib.suppress(Exception), _locked(peer_id, timeout=0.5):
+        latest = load_state(peer_id)
+        before = _valid_ids(latest.get("shown_ids"))
+        if latest:
+            _shown(latest, ids)
+            if latest["shown_ids"] != before:  # prompts re-show the same ones every turn
+                save_state(peer_id, latest)
+
+
+def _watch_ignore(peer_id: str) -> list[str]:
+    """Unread doorbells already shown to this peer (by a hook or an earlier watcher).
+
+    Only ones actually shown: a hook lists at most MAX_HOOK_BELLS per turn, so cached but
+    unshown doorbells must still wake the watcher. shown_ids is peer-wide: a doorbell a
+    sibling session sharing this peer was shown can skip this watcher's mid-turn wake;
+    this session's next prompt hook still shows it, as it does every unacked one.
+    """
+    with contextlib.suppress(PeerCliError, OSError):
+        st = load_state(peer_id)
+        acked = set(_valid_ids(st.get("acked_ids")))
+        shown = set(_valid_ids(st.get("shown_ids")))
+        ids = [b["doorbell_id"] for b in _valid_bells(st.get("unread"))]
+        return [i for i in ids if i in shown and i not in acked][-INBOX_LIMIT:]
+    return []
+
+
+def _watch_output(
+    peer_id: str, new: list[dict[str, Any]], restart: str
+) -> tuple[str, list[dict[str, Any]]]:
+    """The most of `new` that fits WATCH_MAX_PRINT and the output budget, rendered,
+    and the doorbells it shows. A note may be 200 non-ASCII characters (12 bytes each as
+    JSON), so the budget is measured, not assumed. One doorbell always fits."""
+    tail = f"After handling it, start the watcher again in the background: {restart}"
+    budget = WATCH_MAX_OUTPUT_BYTES - WATCH_MAX_RETRY_BYTES
+    for n in range(min(len(new), WATCH_MAX_PRINT), 0, -1):
+        # The rest are listed as "more not shown"; they wake the next watcher at once.
+        text = render_doorbells(peer_id, new, n) + "\n" + tail
+        if n == 1 or len(text.encode("ascii", "replace")) + 1 <= budget:
+            return text, new[:n]
+    return "", []
+
+
+def _watch_write(stream: Any, text: str) -> int:
+    """Write the watcher's (ASCII) output as the exact bytes its budget measured, whatever
+    encoding the stream was opened with (PYTHONIOENCODING may say utf-16)."""
+    data = text.encode("ascii", "replace")
+    buf = getattr(stream, "buffer", None)
+    if buf is None:  # a text-only stream, as in tests
+        stream.write(data.decode("ascii"))
+    else:
+        stream.flush()
+        buf.write(data)
+        buf.flush()
+    stream.flush()
+    return len(data)
+
+
+def _lock_budget(hard_end: float) -> float:
+    """Lock wait for a watcher's best-effort cache write: never past its hard end.
+    At or below zero the write is skipped."""
+    return min(LOCK_TIMEOUT_SECONDS, hard_end - time.monotonic())
+
+
+def _watch_poll(
+    mcp: StdioMcp, state: dict[str, Any], wait: float, ignore: list[str], hard_end: float
+) -> dict[str, Any]:
+    """One long-poll of this peer's inbox; renews a lost lease the way hooks do."""
+
+    def fetch() -> dict[str, Any]:
+        return mcp.call(
+            "peer_inbox",
+            {
+                "peer_id": state["peer_id"],
+                "lease_id": state.get("lease_id", ""),
+                "limit": INBOX_LIMIT,
+                "wait_seconds": wait,
+                "ignore_doorbell_ids": ignore,
+            },
+        )
+
+    reply = fetch()
+    if not reply.get("ok") and _sender_lease_lost(state["peer_id"], reply.get("message")):
+        # Another session of this peer may have re-registered: take its cached lease
+        # rather than registering again, which would cut that session off.
+        cached: dict[str, Any] = {}
+        with contextlib.suppress(PeerCliError, OSError):  # only the local read is optional
+            cached = load_state(state["peer_id"])
+        if (
+            cached.get("lease_id")
+            and cached["lease_id"] != state.get("lease_id")
+            and cached.get("family") == state.get("family")
+        ):
+            # The lease and its generation travel together. A transport error on this
+            # fetch propagates to the reconnect loop: it must never fall through to a
+            # re-registration that would cut off the session that owns this lease.
+            state["lease_id"] = cached["lease_id"]
+            state["lease_generation"] = cached.get("lease_generation")
+            reply = fetch()
+        if not reply.get("ok") and _sender_lease_lost(state["peer_id"], reply.get("message")):
+            prior = state.get("lease_id")
+            ensure_registered(mcp, state)
+            # Publish the new lease before the long wait, so this peer's hooks use it
+            # instead of registering again over it (best effort, like every cache write).
+            budget = _lock_budget(hard_end)
+            if budget > 0:
+                with (
+                    contextlib.suppress(PeerCliError, OSError),
+                    _locked(state["peer_id"], budget),
+                ):
+                    latest = load_state(state["peer_id"]) or dict(state)
+                    _merge_lease(latest, state, prior)
+                    save_state(state["peer_id"], latest)
+            reply = fetch()
+    if not reply.get("ok"):
+        raise PeerCliError(_one_line(reply.get("message") or "peer_inbox failed"))
+    return reply
+
+
+_WATCH_SAFE_ERRORS = (
+    "beast-harness did not answer in time",
+    "beast-harness proxy exited",
+    "beast-harness reply too large",
+    "peer state is busy",
+)
+
+
+def _watch_diag(exc: BaseException) -> str:
+    """A fixed, safe line for a watcher failure. The watcher's output lands in an agent
+    transcript, so text that came from the server or the proxy (an MCP error, a tool's
+    refusal message) is never echoed: it could quote a lease or a credential."""
+    if isinstance(exc, OSError):
+        return "lost the connection to the beast-harness proxy"
+    text = str(exc)
+    if text in _WATCH_SAFE_ERRORS:
+        return text
+    if text.startswith("cannot start beast-harness proxy"):
+        return "cannot start beast-harness proxy"
+    if text.startswith("MCP error"):
+        return "beast-harness returned an MCP error"
+    if text.startswith("unexpected "):
+        return "beast-harness sent an unexpected reply"
+    return "beast-harness refused the request (run beast-peer inbox for details)"
+
+
+def _sigterm(_signum: int, _frame: Any) -> None:
+    raise SystemExit(143)
+
+
+def cmd_watch(args: argparse.Namespace) -> int:
+    timeout = args.timeout
+    if not 0 < timeout <= WATCH_MAX_TIMEOUT_SECONDS:
+        raise PeerCliError(f"--timeout must be between 1 and {int(WATCH_MAX_TIMEOUT_SECONDS)} s")
+    try:
+        state = _resolve_sender(args)
+    except (PeerCliError, OSError) as exc:
+        # A watcher's output lands in an agent transcript: startup failures are fixed
+        # text too (a state path or id in the message could be whatever was pasted).
+        safe = (PEER_ID_RULE, "no local state for that peer id (has its hook run?)")
+        raise PeerCliError(
+            str(exc)
+            if str(exc) in safe
+            else "cannot use this peer's local state; run beast-peer inbox for details"
+        ) from None
+    pid = state["peer_id"]
+    restart = f"beast-peer watch --as {pid}"
+    deadline = time.monotonic() + timeout
+    backoff, last_error = WATCH_BACKOFF_SECONDS[0], ""
+    cmd = shlex.split(os.environ.get("BEAST_PEER_MCP_CMD", "")) or [DEFAULT_MCP_CMD]
+    mcp: StdioMcp | None = None
+    previous = signal.signal(signal.SIGTERM, _sigterm)  # so the proxy is closed, not orphaned
+    early, polled, retry_lines, retry_bytes = 0, False, 0, 0
+    unusable: set[str] = set()  # doorbells this client cannot show: never wait on them again
+    try:
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or (remaining < 1.0 and polled):  # always look at least once
+                break
+            polled = True
+            loaded_lease = state.get("lease_id")
+            ignore = (_watch_ignore(pid) + sorted(unusable))[-INBOX_LIMIT:]
+            try:
+                # Every MCP step, proxy start included, ends by the watcher's own deadline
+                # (plus a short grace for the reply in flight): --timeout is a hard bound.
+                hard_end = deadline + WATCH_REPLY_GRACE_SECONDS
+                if mcp is None:
+                    mcp = StdioMcp(cmd, min(CALL_TIMEOUT_SECONDS, hard_end - time.monotonic()))
+                left = deadline - time.monotonic()
+                wait = max(0.0, min(WATCH_WAIT_SECONDS, left))
+                mcp.extend(min(wait + CALL_TIMEOUT_SECONDS, hard_end - time.monotonic()))
+                sent_at = time.time()
+                reply = _watch_poll(mcp, state, wait, ignore, hard_end)
+                read_at = time.time()
+            except (PeerCliError, OSError) as exc:  # server, proxy or pipe trouble: reconnect
+                if mcp is not None:
+                    mcp.close()
+                    mcp = None
+                last_error = _watch_diag(exc)
+                retry_lines += 1
+                quiet = " (further retries quiet)" if retry_lines == WATCH_MAX_RETRY_LINES else ""
+                line = f"beast-peer watch: {last_error}; retrying in {backoff:.0f} s{quiet}\n"
+                size = len(line.encode("ascii", "replace"))
+                if (
+                    retry_lines <= WATCH_MAX_RETRY_LINES
+                    and retry_bytes + size <= WATCH_MAX_RETRY_BYTES
+                ):
+                    retry_bytes += _watch_write(sys.stderr, line)
+                time.sleep(max(0.0, min(backoff, deadline - time.monotonic())))
+                backoff = min(backoff * 2, WATCH_BACKOFF_SECONDS[1])
+                continue
+            backoff, last_error = WATCH_BACKOFF_SECONDS[0], ""
+            bells = _valid_bells(reply.get("doorbells"))
+            raw = reply.get("doorbells") if isinstance(reply.get("doorbells"), list) else []
+            unusable |= {
+                d["doorbell_id"]
+                for d in raw
+                if isinstance(d, dict)
+                and isinstance(d.get("doorbell_id"), str)
+                and DOORBELL_ID_RE.fullmatch(d["doorbell_id"])
+                and not _valid_bell(d)
+            }
+            seen = set(ignore)
+            with contextlib.suppress(PeerCliError, OSError):
+                # Acked meanwhile. Not "shown meanwhile": shown_ids is peer-wide, and a
+                # session sharing this peer may have shown it; this session's agent
+                # still needs the wake (a duplicate costs less than a missed ring).
+                seen |= set(_valid_ids(load_state(pid).get("acked_ids")))
+            new = [b for b in bells if b["doorbell_id"] not in seen]
+            if new:
+                # Print before caching: once cached, a restarted watcher treats the bell
+                # as delivered, so a kill in between must cost a duplicate, never a miss.
+                # Bounded output (see WATCH_MAX_OUTPUT_BYTES). Only the printed ones are
+                # cached; the rest wake the next watcher at once.
+                text, new = _watch_output(pid, new, restart)
+                _watch_write(sys.stdout, text + "\n")
+            budget = _lock_budget(hard_end)
+            if budget > 0:
+                with contextlib.suppress(PeerCliError, OSError), _locked(pid, budget):
+                    latest = load_state(pid) or dict(state)
+                    _merge_lease(latest, state, loaded_lease)
+                    _store_poll(latest, bells, sent_at, read_at)
+                    if new:
+                        _shown(latest, [b["doorbell_id"] for b in new])
+                    save_state(pid, latest)
+            if new:
+                return 0
+            left = deadline - time.monotonic()
+            if not reply.get("wait_supported"):  # an older server answers at once
+                time.sleep(max(0.0, min(WATCH_FALLBACK_POLL_SECONDS, left)))
+            elif read_at - sent_at < min(WATCH_EARLY_SECONDS, wait / 2):
+                # It answered at once with nothing new to us (say a doorbell this client
+                # cannot parse): back off rather than spin on it.
+                early += 1
+                pause = min(
+                    WATCH_BACKOFF_SECONDS[0] * 2 ** min(early - 1, 6), WATCH_BACKOFF_SECONDS[1]
+                )
+                time.sleep(max(0.0, min(pause, left)))
+            else:
+                early = 0
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+        if mcp is not None:
+            mcp.close()
+    why = f" (last error: {last_error})" if last_error else ""
+    _watch_write(
+        sys.stdout,
+        f"beast-peer watch: no new doorbell for '{pid}' in {timeout:.0f} s{why}. "
+        f"Doorbells still reach you at your next prompt (or: beast-peer inbox --as {pid}). "
+        f"To keep listening, start it again in the background: {restart}\n",
+    )
+    return 0
+
+
 def cmd_peers(_args: argparse.Namespace) -> int:
     with _mcp() as mcp:
         reply = mcp.call("harness_discover", {})
@@ -1164,8 +1521,21 @@ def cmd_peers(_args: argparse.Namespace) -> int:
     return 0
 
 
+class _QuietParser(argparse.ArgumentParser):
+    """argparse's errors quote the rejected argument, which may be anything an agent
+    pasted (a secret, a long string). Say only which option or command was wrong."""
+
+    def error(self, message: str) -> NoReturn:
+        # Name the option only if argparse's message starts with one of this parser's own
+        # option strings; anything else in the message may be user input.
+        known = sorted(self._option_string_actions, key=len, reverse=True)
+        named = next((o for o in known if message.startswith(f"argument {o}:")), None)
+        where = f" ({named})" if named else ""
+        self.exit(2, f"{self.prog}: bad arguments{where}; see {self.prog} --help\n")
+
+
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="beast-peer", description=DESCRIPTION)
+    parser = _QuietParser(prog="beast-peer", description=DESCRIPTION)
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     hook = sub.add_parser("hook", help="run from an agent hook (session start / each prompt)")
@@ -1204,6 +1574,19 @@ def main(argv: list[str] | None = None) -> int:
     inbox.add_argument("--as", dest="as_peer")
     inbox.set_defaults(fn=cmd_inbox)
 
+    watch = sub.add_parser(
+        "watch",
+        help="block until a new doorbell arrives, print it and exit (run in the background)",
+    )
+    watch.add_argument("--as", dest="as_peer", help="peer id to watch (default: this session's)")
+    watch.add_argument(
+        "--timeout",
+        type=float,
+        default=WATCH_TIMEOUT_SECONDS,
+        help=f"give up after this many seconds (default {int(WATCH_TIMEOUT_SECONDS)})",
+    )
+    watch.set_defaults(fn=cmd_watch)
+
     peers = sub.add_parser("peers", help="list live peers")
     peers.set_defaults(fn=cmd_peers)
 
@@ -1216,7 +1599,10 @@ def main(argv: list[str] | None = None) -> int:
         print(f"beast-peer: {exc}", file=sys.stderr)
         return 2
     except Exception as exc:
-        print(f"beast-peer: {type(exc).__name__}: {_one_line(exc, 300)}", file=sys.stderr)
+        if args.cmd == "watch":  # its output is an agent's transcript: the type, no text
+            print(f"beast-peer watch: unexpected {type(exc).__name__}", file=sys.stderr)
+        else:
+            print(f"beast-peer: {type(exc).__name__}: {_one_line(exc, 300)}", file=sys.stderr)
         return 2
 
 
