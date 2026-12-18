@@ -1205,8 +1205,9 @@ def _watch_ignore(peer_id: str) -> list[str]:
 
 
 def _lock_budget(hard_end: float) -> float:
-    """Lock wait for a watcher's best-effort cache write: never past its hard end."""
-    return max(0.1, min(LOCK_TIMEOUT_SECONDS, hard_end - time.monotonic()))
+    """Lock wait for a watcher's best-effort cache write: never past its hard end.
+    At or below zero the write is skipped."""
+    return min(LOCK_TIMEOUT_SECONDS, hard_end - time.monotonic())
 
 
 def _watch_poll(
@@ -1249,13 +1250,15 @@ def _watch_poll(
             ensure_registered(mcp, state)
             # Publish the new lease before the long wait, so this peer's hooks use it
             # instead of registering again over it (best effort, like every cache write).
-            with (
-                contextlib.suppress(PeerCliError, OSError),
-                _locked(state["peer_id"], _lock_budget(hard_end)),
-            ):
-                latest = load_state(state["peer_id"]) or dict(state)
-                _merge_lease(latest, state, prior)
-                save_state(state["peer_id"], latest)
+            budget = _lock_budget(hard_end)
+            if budget > 0:
+                with (
+                    contextlib.suppress(PeerCliError, OSError),
+                    _locked(state["peer_id"], budget),
+                ):
+                    latest = load_state(state["peer_id"]) or dict(state)
+                    _merge_lease(latest, state, prior)
+                    save_state(state["peer_id"], latest)
             reply = fetch()
     if not reply.get("ok"):
         raise PeerCliError(_one_line(reply.get("message") or "peer_inbox failed"))
@@ -1352,10 +1355,10 @@ def cmd_watch(args: argparse.Namespace) -> int:
             }
             seen = set(ignore)
             with contextlib.suppress(PeerCliError, OSError):
-                # Acked, or shown meanwhile by a prompt hook: the agent already has it.
-                now_state = load_state(pid)
-                seen |= set(_valid_ids(now_state.get("acked_ids")))
-                seen |= set(_valid_ids(now_state.get("shown_ids")))
+                # Acked meanwhile. Not "shown meanwhile": shown_ids is peer-wide, and a
+                # session sharing this peer may have shown it; this session's agent
+                # still needs the wake (a duplicate costs less than a missed ring).
+                seen |= set(_valid_ids(load_state(pid).get("acked_ids")))
             new = [b for b in bells if b["doorbell_id"] not in seen]
             if new:
                 # Print before caching: once cached, a restarted watcher treats the bell
@@ -1365,13 +1368,15 @@ def cmd_watch(args: argparse.Namespace) -> int:
                     f"After handling it, start the watcher again in the background: {restart}",
                     flush=True,
                 )
-            with contextlib.suppress(PeerCliError, OSError), _locked(pid, _lock_budget(hard_end)):
-                latest = load_state(pid) or dict(state)
-                _merge_lease(latest, state, loaded_lease)
-                _store_poll(latest, bells, sent_at, read_at)
-                if new:
-                    _shown(latest, [b["doorbell_id"] for b in new])
-                save_state(pid, latest)
+            budget = _lock_budget(hard_end)
+            if budget > 0:
+                with contextlib.suppress(PeerCliError, OSError), _locked(pid, budget):
+                    latest = load_state(pid) or dict(state)
+                    _merge_lease(latest, state, loaded_lease)
+                    _store_poll(latest, bells, sent_at, read_at)
+                    if new:
+                        _shown(latest, [b["doorbell_id"] for b in new])
+                    save_state(pid, latest)
             if new:
                 return 0
             left = deadline - time.monotonic()
