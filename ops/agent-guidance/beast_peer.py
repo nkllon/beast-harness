@@ -1268,6 +1268,7 @@ def cmd_watch(args: argparse.Namespace) -> int:
     mcp: StdioMcp | None = None
     previous = signal.signal(signal.SIGTERM, _sigterm)  # so the proxy is closed, not orphaned
     early, polled = 0, False
+    unusable: set[str] = set()  # doorbells this client cannot show: never wait on them again
     try:
         while True:
             remaining = deadline - time.monotonic()
@@ -1275,7 +1276,7 @@ def cmd_watch(args: argparse.Namespace) -> int:
                 break
             polled = True
             loaded_lease = state.get("lease_id")
-            ignore = _watch_ignore(pid)
+            ignore = (_watch_ignore(pid) + sorted(unusable))[-INBOX_LIMIT:]
             wait = max(0.0, min(WATCH_WAIT_SECONDS, remaining))
             try:
                 if mcp is None:
@@ -1299,6 +1300,15 @@ def cmd_watch(args: argparse.Namespace) -> int:
                 continue
             backoff, last_error = WATCH_BACKOFF_SECONDS[0], ""
             bells = _valid_bells(reply.get("doorbells"))
+            raw = reply.get("doorbells") if isinstance(reply.get("doorbells"), list) else []
+            unusable |= {
+                d["doorbell_id"]
+                for d in raw
+                if isinstance(d, dict)
+                and isinstance(d.get("doorbell_id"), str)
+                and DOORBELL_ID_RE.fullmatch(d["doorbell_id"])
+                and not _valid_bell(d)
+            }
             seen = set(ignore)
             with contextlib.suppress(PeerCliError, OSError):
                 seen |= set(_valid_ids(load_state(pid).get("acked_ids")))

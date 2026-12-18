@@ -1429,6 +1429,41 @@ def test_watch_backs_off_when_a_long_poll_answers_early_with_nothing_new(
     assert sleeps[:4] == [5.0, 10.0, 20.0, 40.0] and len(sleeps) < 15
 
 
+def test_watch_stops_waking_for_a_doorbell_it_cannot_show(monkeypatch: pytest.MonkeyPatch) -> None:
+    pid = "codex-unusable-00000000"
+    beast_peer.save_state(
+        pid, {"peer_id": pid, "family": "codex", "label": "x", "lease_id": "L", "cwd": "/"}
+    )
+    bad = {"doorbell_id": "db-00000000000000bb", "from_peer": "x", "url": "nope"}
+    ignores: list[object] = []
+    now = [0.0]
+
+    class Mcp:
+        def __init__(self, *_a: object, **_k: object) -> None:
+            pass
+
+        def extend(self, _s: float) -> None:
+            pass
+
+        def call(self, tool: str, args: dict[str, object]) -> dict[str, object]:
+            ignores.append(list(args["ignore_doorbell_ids"]))  # type: ignore[call-overload]
+            if bad["doorbell_id"] in args["ignore_doorbell_ids"]:  # type: ignore[operator]
+                now[0] += float(args["wait_seconds"])  # type: ignore[arg-type]
+                return {"ok": True, "wait_supported": True, "doorbells": [bad]}
+            return {"ok": True, "wait_supported": True, "doorbells": [bad]}
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(beast_peer, "StdioMcp", Mcp)
+    monkeypatch.setattr(beast_peer.time, "sleep", lambda s: now.__setitem__(0, now[0] + s))
+    monkeypatch.setattr(beast_peer.time, "monotonic", lambda: now[0])
+    assert beast_peer.cmd_watch(argparse.Namespace(as_peer=pid, timeout=300.0)) == 0
+    # First call learns it is unusable; every later long-poll ignores it and waits fully.
+    assert ignores[0] == [] and all(bad["doorbell_id"] in i for i in ignores[1:])
+    assert len(ignores) <= 5
+
+
 def test_a_short_watch_does_not_spin_either(monkeypatch: pytest.MonkeyPatch) -> None:
     pid = "codex-short-00000000"
     beast_peer.save_state(
