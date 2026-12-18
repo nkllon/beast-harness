@@ -2111,19 +2111,23 @@ def test_watch_output_fits_an_undrained_pipe(tmp_path: Path) -> None:
         "    def close(self): pass\n"
         "    def call(self, tool, args):\n"
         "        calls.append(1)\n"
-        "        if len(calls) < 40: raise bp.PeerCliError('beast-harness proxy exited')\n"
+        "        if len(calls) < 40 or sys.argv[2] == 'never':\n"
+        "            raise bp.PeerCliError('beast-harness proxy exited')\n"
         "        return {'ok': True, 'wait_supported': True, 'doorbells': bells}\n"
         "bp.StdioMcp = Mcp\n"
         "bp.time.sleep = lambda s: None\n"
-        "sys.exit(bp.cmd_watch(argparse.Namespace(as_peer=pid, timeout=600.0)))\n"
+        "timeout = 2.0 if sys.argv[2] == 'never' else 600.0\n"
+        "sys.exit(bp.cmd_watch(argparse.Namespace(as_peer=pid, timeout=timeout)))\n"
     )
     env = {**os.environ, "BEAST_PEER_STATE_DIR": str(tmp_path / "state")}
     # A pipe we read only after exit: if the watcher wrote past the buffer, wait() would
     # hang and the timeout would fire.
-    for merged, encoding in ((False, None), (True, None), (True, "utf-16")):
+    cases = [(False, None, "ring"), (True, None, "ring"), (True, "utf-16", "ring")]
+    cases.append((True, "utf-16", "never"))  # the timeout path: retries, then gives up
+    for merged, encoding, mode in cases:
         run_env = {**env, "PYTHONIOENCODING": encoding} if encoding else env
         proc = subprocess.Popen(
-            [sys.executable, str(script), COMMENT],
+            [sys.executable, str(script), COMMENT, mode],
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT if merged else subprocess.PIPE,
             env=run_env,
@@ -2136,6 +2140,22 @@ def test_watch_output_fits_an_undrained_pipe(tmp_path: Path) -> None:
         err = b"" if merged else proc.stderr.read()  # type: ignore[union-attr]
         # Both streams together stay under the lifetime budget (8 KiB): a merged pipe of
         # any default size is never filled.
-        assert len(out) + len(err) <= beast_peer.WATCH_MAX_OUTPUT_BYTES and b"db-" in out
+        assert len(out) + len(err) <= beast_peer.WATCH_MAX_OUTPUT_BYTES
+        assert (b"db-" in out) == (mode == "ring")
+        assert (b"no new doorbell" in out) == (mode == "never")
         assert (out + err).count(b"retrying") == beast_peer.WATCH_MAX_RETRY_LINES
         assert b"quiet" in out + err
+
+
+def test_ten_of_the_longest_retry_lines_fit_their_byte_budget() -> None:
+    """The quiet notice rides on the 10th line: the byte cap must never drop it."""
+    errors = [beast_peer.PeerCliError(t) for t in beast_peer._WATCH_SAFE_ERRORS] + [
+        beast_peer.PeerCliError("cannot start beast-harness proxy: x"),
+        beast_peer.PeerCliError("MCP error: x"),
+        beast_peer.PeerCliError("unexpected peer_inbox reply"),
+        beast_peer.PeerCliError("anything else"),
+        OSError(9, "x"),
+    ]
+    worst = max(len(beast_peer._watch_diag(e)) for e in errors)
+    line = f"beast-peer watch: {'x' * worst}; retrying in 300 s (further retries quiet)\n"
+    assert beast_peer.WATCH_MAX_RETRY_LINES * len(line) <= beast_peer.WATCH_MAX_RETRY_BYTES
