@@ -700,6 +700,7 @@ def _flush_hook_output() -> None:
     _HOOK_OUTPUT.clear()
     while data:
         data = data[os.write(1, data) :]  # unbuffered: nothing is left for interpreter exit
+    _HOOK_CONTEXT["flushed"] = True
 
 
 def _read_hook_stdin() -> dict[str, Any]:
@@ -819,8 +820,8 @@ def _hook(args: argparse.Namespace) -> None:
 
     bells = [b for b in bells if b["doorbell_id"] not in acked]
     parts = [render_doorbells(peer_id, bells)] if bells else []
-    if bells:
-        _record_shown(peer_id, [b["doorbell_id"] for b in bells[:MAX_HOOK_BELLS]])
+    if bells:  # recorded by cmd_hook only once the output has actually been written
+        _HOOK_CONTEXT["shown"] = [b["doorbell_id"] for b in bells[:MAX_HOOK_BELLS]]
     if args.event == "session-start":
         if not bells:
             parts.append(
@@ -882,6 +883,10 @@ def cmd_hook(args: argparse.Namespace) -> int:
         if timed_out and ctx.get("bells") and not _HOOK_OUTPUT:
             _emit(args.format, args.event, render_doorbells(ctx["peer_id"], ctx["bells"]))
         _run_bounded(OUTPUT_BUDGET_SECONDS, _flush_hook_output)
+        if _HOOK_CONTEXT.get("flushed") and ctx.get("shown"):
+            # Only doorbells that reached the agent count as shown: otherwise the watcher
+            # would treat an undelivered one as seen. Losing this record costs a duplicate.
+            _run_bounded(RECOVERY_BUDGET_SECONDS, _record_shown, ctx["peer_id"], ctx["shown"])
         if timed_out and ctx:  # so later prompts back off
             _run_bounded(
                 RECOVERY_BUDGET_SECONDS,

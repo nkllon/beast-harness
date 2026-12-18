@@ -1202,6 +1202,7 @@ def test_a_ring_mid_turn_wakes_a_background_watcher(
 
         # ...a new one does, at once.
         fresh = COMMENT.replace("987654321", "987654322")
+        rung_at = time.monotonic()  # includes the ring's own start-up: a strict bound
         rung = json.loads(
             _run(
                 env,
@@ -1209,7 +1210,6 @@ def test_a_ring_mid_turn_wakes_a_background_watcher(
                 cwd=coord_dir,
             ).stdout
         )
-        rung_at = time.monotonic()
         out, err = watcher.communicate(timeout=120)
         woke_after = time.monotonic() - rung_at
     finally:
@@ -1592,3 +1592,39 @@ def test_shown_ids_stay_unique_across_repeated_prompts() -> None:
         beast_peer._shown(st, [f"db-{n:016x}" for n in range(10)])
     beast_peer._shown(st, ["db-00000000000000ff"])
     assert len(st["shown_ids"]) == 11 and st["shown_ids"][-1] == "db-00000000000000ff"
+
+
+def test_a_hook_whose_output_never_got_out_does_not_mark_doorbells_shown(
+    env: dict[str, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    coord_dir, codex_dir = tmp_path / "coord", tmp_path / "codex"
+    coord_dir.mkdir()
+    codex_dir.mkdir()
+    codex_id = _peer_id("codex", codex_dir)
+    _hook(env, "claude-code", "session-start", coord_dir)
+    _hook(env, "codex", "session-start", codex_dir)
+    _run(env, ["ring", "--to", codex_id, "--url", COMMENT], cwd=coord_dir)
+    state_file = Path(env["BEAST_PEER_STATE_DIR"]) / f"{codex_id}.json"
+
+    # stdout is closed: the hook cannot deliver, so nothing may be recorded as shown.
+    proc = subprocess.run(
+        [sys.executable, str(CLI), "hook", "--family", "codex", "--event", "prompt"],
+        input=json.dumps({"cwd": str(codex_dir)}),
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        text=True,
+        cwd=codex_dir,
+        env=env,
+        timeout=300,
+        preexec_fn=lambda: os.close(1),
+    )
+    assert proc.returncode == 0
+    st = json.loads(state_file.read_text())
+    assert len(st["unread"]) == 1 and not st.get("shown_ids")
+    monkeypatch.setattr(beast_peer, "STATE_DIR", Path(env["BEAST_PEER_STATE_DIR"]))
+    assert beast_peer._watch_ignore(codex_id) == []  # so the watcher will still deliver it
+
+    # Delivered normally: now it is recorded.
+    _hook(env, "codex", "prompt", codex_dir)
+    st = json.loads(state_file.read_text())
+    assert st["shown_ids"] == [st["unread"][0]["doorbell_id"]]
