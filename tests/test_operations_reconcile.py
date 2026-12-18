@@ -718,12 +718,14 @@ def _fake_run(
             return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
         if "--dry-run" in cmd:
             image = model_after if (state["deployed"] and model_after) else model_image
-            out = json.dumps(
-                {
-                    "receipt": {"package_id": "pkg-1", "source_commit": MODEL_SHA},
-                    "docker_run_args": ["docker", "run", "-d", "--name", "harness", image],
-                }
-            )
+            dry = {
+                "receipt": {"package_id": "pkg-1", "source_commit": MODEL_SHA},
+                "docker_run_args": ["docker", "run", "-d", "--name", "harness", image],
+            }
+            if kwargs.get("cwd") is not None:
+                # Every test runner locks <eudorus_root>/runner.lock: the modeled host lock.
+                dry["host_lock_file"] = str(Path(kwargs["cwd"]) / "runner.lock")
+            out = json.dumps(dry)
             return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
         state["deployed"] = True
         if deploy_rc == 0:
@@ -1605,8 +1607,46 @@ def test_runner_records_a_refused_deploy_and_passes_the_held_lock(tmp_path: Path
         log=lambda _m: None,
         log_dir=tmp_path / "logs",
     )
-    runner._wait_healthy = lambda: True  # type: ignore[method-assign]
+
+    def _no_wait() -> bool:
+        raise AssertionError("a refused deploy changed nothing: no health wait")
+
+    runner._wait_healthy = _no_wait  # type: ignore[method-assign]
     result = runner.run_once()
     assert result["status"] == "failed"
     assert client.updates()[-1]["reason"] == "deploy_refused"
-    assert len(seen_fds) == 1 and len(seen_fds[0]) == 1
+    assert len(seen_fds) == 1
+    deploy_cmd = next(c for c in log if c[0].endswith("deploy.sh") and "--dry-run" not in c)
+    assert seen_fds[0] == (int(deploy_cmd[deploy_cmd.index("--held-lock-fd") + 1]),)
+    # Nothing changed, so the runner did not wait for health or reconnect.
+    assert client.connects == 0
+
+
+def test_runner_execute_refuses_a_deploy_that_reports_no_host_lock(tmp_path: Path):
+    runner_mod = _load_runner()
+    client = _FakeOpsClient([_request(status="claimed", claimed_at="2000-01-01T00:00:00Z")])
+    base_run, log = _fake_run("img:new", "sha256:old")
+
+    def run(cmd, **kwargs):
+        proc = base_run(cmd, **kwargs)
+        if "--dry-run" in cmd:
+            data = json.loads(proc.stdout)
+            data.pop("host_lock_file", None)
+            proc = subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(data), stderr="")
+        return proc
+
+    runner = runner_mod.ReconcileRunner(
+        client=client,
+        eudorus_root=tmp_path,
+        lock_file=tmp_path / "runner.lock",
+        environment="production",
+        base_url="http://127.0.0.1:1",
+        execute=True,
+        run=run,
+        log=lambda _m: None,
+        log_dir=tmp_path / "logs",
+    )
+    with pytest.raises(runner_mod.RunnerError, match="predates the modeled host lock"):
+        runner.run_once()
+    # Checked first: not even a stale-claim failure was written.
+    assert client.updates() == []

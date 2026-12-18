@@ -319,7 +319,18 @@ class ReconcileRunner:
         return cmd
 
     def _require_modeled_lock(self, target: ModelTarget) -> None:
-        if target.host_lock_file is not None and Path(target.host_lock_file) != self.lock_file:
+        if target.host_lock_file is None:
+            if self.execute:
+                raise RunnerError(
+                    "The eudorus deploy reports no host_lock_file; it predates the modeled host "
+                    "lock and would reject --held-lock-fd. Update the eudorus checkout."
+                )
+            return
+        try:
+            same = os.path.samefile(target.host_lock_file, self.lock_file)
+        except OSError:
+            same = False
+        if not same:
             raise RunnerError(
                 f"Runner lock {self.lock_file} is not the modeled host lock "
                 f"{target.host_lock_file}; pass --lock-file {target.host_lock_file}."
@@ -523,6 +534,10 @@ class ReconcileRunner:
             return self._run_locked()
 
     def _run_locked(self) -> dict[str, Any]:
+        if self.execute:
+            # Nothing is written, not even a stale-claim failure, under a lock that is not the
+            # modeled one.
+            self._require_modeled_lock(self.model_target())
         stale = self._fail_stale_claims()
         if stale:
             self.log(json.dumps({"stale_claims": stale, "failed": self.execute}, sort_keys=True))
@@ -594,6 +609,20 @@ class ReconcileRunner:
             pass_fds=(self._lock_fd,) if self._lock_fd is not None else (),
         )
         log_path = self._write_deploy_log(request_id, proc)
+        if proc.returncode == DEPLOY_REFUSED_RC:
+            # A precondition failed before the deploy changed anything: no health wait.
+            moved = not self._matches_request(self.model_target(), req)
+            status, reason = (
+                ("superseded", "model_moved") if moved else ("failed", "deploy_refused")
+            )
+            self._update(request_id, status, reason=reason, deploy_rc=proc.returncode)
+            return {
+                **decision,
+                "executed": True,
+                "status": status,
+                "deploy_rc": proc.returncode,
+                "deploy_log": str(log_path),
+            }
         if not self._wait_healthy():
             raise RunnerError(
                 f"Harness not healthy after deploy (rc={proc.returncode}); request "
@@ -602,10 +631,7 @@ class ReconcileRunner:
         # The container behind base_url changed (or was restored): start a new MCP session.
         self.client.connect()
         reason: str | None
-        if proc.returncode == DEPLOY_REFUSED_RC:
-            # A precondition failed before the deploy changed anything.
-            status, reason = "failed", "deploy_refused"
-        elif proc.returncode != 0:
+        if proc.returncode != 0:
             status, reason = "failed", "deploy_failed"
         else:
             # The deploy re-reads the model; confirm it deployed what this request asked for.
