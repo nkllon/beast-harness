@@ -703,7 +703,7 @@ def _fake_run(
                 (tag for tag, image_id in ids.items() if image_id == state["running"]),
                 "img:unknown",
             )
-            out = f"{json.dumps(state['running'])} {json.dumps(ref)}\n"
+            out = f"true {json.dumps(state['running'])} {json.dumps(ref)}\n"
             return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
         if cmd[:3] == ["docker", "image", "inspect"]:
             ref = cmd[-1]
@@ -1423,3 +1423,27 @@ def test_reference_only_change_on_the_same_image_bytes_is_deployed_not_current(t
     assert runner.run_once()["action"] == "deploy"
     runner._running_container = lambda t: ("sha256:new", "img:new")  # type: ignore[method-assign]
     assert runner._runs_exactly(target, req, "sha256:new") is True
+
+
+def test_stopped_container_is_never_already_current(tmp_path: Path):
+    runner_mod = _load_runner()
+
+    def run(cmd, **kwargs):
+        if cmd[:3] == ["docker", "container", "inspect"]:
+            out = 'false "sha256:new" "img:new"\n'
+            return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
+        return base(cmd, **kwargs)
+
+    base, _ = _fake_run("img:new", "sha256:new")
+    runner = runner_mod.ReconcileRunner(
+        client=_FakeOpsClient([_request()]),
+        eudorus_root=tmp_path,
+        lock_file=tmp_path / "runner.lock",
+        environment="production",
+        base_url="http://127.0.0.1:1",
+        execute=False,
+        run=run,
+        log=lambda _m: None,
+        log_dir=tmp_path / "logs",
+    )
+    assert runner.run_once()["action"] == "deploy"

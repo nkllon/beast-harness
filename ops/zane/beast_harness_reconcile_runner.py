@@ -215,7 +215,7 @@ class OpsMcpClient:
             raise RunnerError(f"{tool} returned malformed JSON.") from None
         if not isinstance(payload, dict):
             raise RunnerError(f"{tool} returned an unexpected payload.")
-        if not payload.get("ok"):
+        if payload.get("ok") is not True:
             raise RunnerError(
                 f"{tool} failed: {_safe_text(payload.get('error_type'), 60)}: "
                 f"{_safe_text(payload.get('message'))}"
@@ -259,6 +259,13 @@ def parse_deploy_dry_run(stdout: str) -> ModelTarget:
 
 
 Runner = Callable[..., subprocess.CompletedProcess]
+
+
+def _replacement_list(payload: dict[str, Any]) -> list[Any]:
+    items = payload.get("replacements")
+    if not isinstance(items, list):
+        raise RunnerError("harness_ops_replacements returned an unexpected payload.")
+    return items
 
 
 @dataclass
@@ -305,24 +312,27 @@ class ReconcileRunner:
         return proc.stdout.strip() or None
 
     def _running_container(self, target: ModelTarget) -> tuple[str | None, str | None]:
-        """Immutable image id and the image reference the container was created from, read in
-        one inspect."""
+        """Immutable image id and the image reference a running container was created from, read
+        in one inspect (None, None if it is not running)."""
         raw = self._inspect(
             [
                 "docker",
                 "container",
                 "inspect",
                 "--format",
-                "{{json .Image}} {{json .Config.Image}}",
+                "{{json .State.Running}} {{json .Image}} {{json .Config.Image}}",
                 target.container_name,
             ]
         )
-        if not raw or " " not in raw:
+        parts = raw.split(" ") if raw else []
+        if len(parts) != 3:
             return None, None
-        id_part, ref_part = raw.split(" ", 1)
         try:
-            image_id, reference = json.loads(id_part), json.loads(ref_part)
+            running, image_id, reference = (json.loads(part) for part in parts)
         except ValueError:
+            return None, None
+        if running is not True:
+            # A stopped or crash-looping container never counts as running the build.
             return None, None
         return (
             image_id if isinstance(image_id, str) and image_id else None,
@@ -429,7 +439,7 @@ class ReconcileRunner:
         every new request; fail it so the operator can request again."""
         claimed = self.client.call("harness_ops_replacements", {"status": "claimed"})
         failed: list[str] = []
-        for req in claimed.get("replacements") or []:
+        for req in _replacement_list(claimed):
             if not isinstance(req, dict):
                 continue
             request_id = req.get("receipt_id")
@@ -486,7 +496,7 @@ class ReconcileRunner:
         pending = self.client.call("harness_ops_replacements", {"status": "pending"})
         requests = [
             r
-            for r in pending.get("replacements") or []
+            for r in _replacement_list(pending)
             if isinstance(r, dict)
             and isinstance(r.get("receipt_id"), str)
             and _RECEIPT_ID_RE.match(r["receipt_id"])
