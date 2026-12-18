@@ -1744,6 +1744,21 @@ def test_a_watcher_publishes_a_renewed_lease_before_it_waits() -> None:
             if args["lease_id"] == "OLD":
                 return _lease_lost(pid)
             on_disk_during_wait.append(beast_peer.load_state(pid).get("lease_id"))
+            # A prompt hook of the same peer running now polls with the renewed lease
+            # and never registers over it.
+            hook_calls: list[tuple[str, object]] = []
+
+            class HookMcp:
+                def call(self, tool: str, a: dict[str, object]) -> dict[str, object]:
+                    hook_calls.append((tool, a.get("lease_id")))
+                    if tool == "peer_register":
+                        raise AssertionError("the hook re-registered over the watcher's lease")
+                    if a["lease_id"] != "NEW":
+                        return _lease_lost(pid)
+                    return {"ok": True, "doorbells": []}
+
+            beast_peer.poll_inbox(HookMcp(), beast_peer.load_state(pid))  # type: ignore[arg-type]
+            assert hook_calls == [("peer_inbox", "NEW")]
             return {"ok": True, "wait_supported": True, "doorbells": []}
 
     state = beast_peer.load_state(pid)
@@ -1813,3 +1828,44 @@ def test_a_hook_alarm_around_emit_never_records_an_unwritten_doorbell(
     assert recorded <= written  # never a record of something not written
     if mode == "before":
         assert recorded == written  # the fallback wrote them and recorded exactly them
+
+
+def test_watch_diagnostics_never_echo_a_lease_or_bearer(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    pid = "codex-redact-00000000"
+    lease = "LEASE-SENTINEL-1234567890"
+    beast_peer.save_state(
+        pid, {"peer_id": pid, "family": "codex", "label": "x", "lease_id": lease, "cwd": "/"}
+    )
+
+    class Mcp:
+        def __init__(self, *_a: object, **_k: object) -> None:
+            pass
+
+        def extend(self, _s: float) -> None:
+            pass
+
+        def call(self, tool: str, args: dict[str, object]) -> dict[str, object]:
+            calls.append(tool)
+            if len(calls) % 2:  # a JSON-RPC error, as StdioMcp raises it
+                raise beast_peer.PeerCliError(
+                    f"MCP error: bad lease_id={lease} Authorization: Bearer TOKEN-SENTINEL"
+                )
+            # a tool-level refusal carrying the same text
+            return {"ok": False, "message": f"refused {lease} sk-TOKEN-SENTINEL"}
+
+        def close(self) -> None:
+            pass
+
+    now, calls = [0.0], []
+    monkeypatch.setattr(beast_peer, "StdioMcp", Mcp)
+    monkeypatch.setattr(beast_peer.time, "sleep", lambda s: now.__setitem__(0, now[0] + s))
+    monkeypatch.setattr(beast_peer.time, "monotonic", lambda: now[0])
+    assert beast_peer.cmd_watch(argparse.Namespace(as_peer=pid, timeout=30.0)) == 0
+    out = capsys.readouterr()
+    text = out.out + out.err
+    assert "retrying" in out.err and "last error" in out.out
+    assert len(calls) >= 2
+    assert "returned an MCP error" in out.err and "refused the request" in out.err
+    assert lease not in text and "TOKEN-SENTINEL" not in text

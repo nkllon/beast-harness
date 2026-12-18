@@ -1251,6 +1251,30 @@ def _watch_poll(
     return reply
 
 
+_WATCH_SAFE_ERRORS = (
+    "beast-harness did not answer in time",
+    "beast-harness proxy exited",
+    "beast-harness reply too large",
+    "peer state is busy",
+)
+
+
+def _watch_diag(exc: BaseException) -> str:
+    """A fixed, safe line for a watcher failure. The watcher's output lands in an agent
+    transcript, so text that came from the server or the proxy (an MCP error, a tool's
+    refusal message) is never echoed: it could quote a lease or a credential."""
+    text = str(exc)
+    if text in _WATCH_SAFE_ERRORS:
+        return text
+    if text.startswith("cannot start beast-harness proxy"):
+        return "cannot start beast-harness proxy"
+    if text.startswith("MCP error"):
+        return "beast-harness returned an MCP error"
+    if text.startswith("unexpected "):
+        return "beast-harness sent an unexpected reply"
+    return "beast-harness refused the request (run beast-peer inbox for details)"
+
+
 def _sigterm(_signum: int, _frame: Any) -> None:
     raise SystemExit(143)
 
@@ -1289,7 +1313,7 @@ def cmd_watch(args: argparse.Namespace) -> int:
                 if mcp is not None:
                     mcp.close()
                     mcp = None
-                last_error = _one_line(exc, 200)
+                last_error = _watch_diag(exc)
                 print(
                     f"beast-peer watch: {last_error}; retrying in {backoff:.0f} s",
                     file=sys.stderr,
