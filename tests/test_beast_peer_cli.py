@@ -1152,7 +1152,11 @@ def http_env(env: dict[str, str], tmp_path: Path) -> Iterator[dict[str, str]]:
                     raise RuntimeError("test server did not start") from None
                 time.sleep(0.2)
         bridge = [sys.executable, str(ROOT / "tests" / "mcp_http_bridge.py")]
-        yield dict(env, BEAST_PEER_MCP_CMD=shlex.join([*bridge, f"http://127.0.0.1:{port}/mcp"]))
+        yield dict(
+            env,
+            BEAST_PEER_MCP_CMD=shlex.join([*bridge, f"http://127.0.0.1:{port}/mcp"]),
+            TEST_METRICS_URL=f"http://127.0.0.1:{port}/metrics",
+        )
     finally:
         server.kill()
         server.wait(timeout=10)
@@ -1186,8 +1190,15 @@ def test_a_ring_mid_turn_wakes_a_background_watcher(
 
     watcher = _watch(env, codex_id, codex_dir)
     try:
-        time.sleep(8)  # the watcher is connected and blocked in the long-poll
-        assert watcher.poll() is None, watcher.communicate()
+        # Ring only once the server holds the watcher's long-poll (its waiter gauge).
+        import urllib.request
+
+        gauge = f'beast_harness_peer_inbox_waiters{{peer="{codex_id}"}} 1'
+        deadline = time.monotonic() + 120
+        while gauge not in urllib.request.urlopen(env["TEST_METRICS_URL"]).read().decode():
+            assert watcher.poll() is None, watcher.communicate()
+            assert time.monotonic() < deadline, "watcher never started waiting"
+            time.sleep(0.2)
 
         # ...a new one does, at once.
         fresh = COMMENT.replace("987654321", "987654322")
@@ -1416,3 +1427,33 @@ def test_watch_backs_off_when_a_long_poll_answers_early_with_nothing_new(
     monkeypatch.setattr(beast_peer.time, "monotonic", lambda: now[0])
     assert beast_peer.cmd_watch(argparse.Namespace(as_peer=pid, timeout=600.0)) == 0
     assert sleeps[:4] == [5.0, 10.0, 20.0, 40.0] and len(sleeps) < 15
+
+
+def test_a_short_watch_does_not_spin_either(monkeypatch: pytest.MonkeyPatch) -> None:
+    pid = "codex-short-00000000"
+    beast_peer.save_state(
+        pid, {"peer_id": pid, "family": "codex", "label": "x", "lease_id": "L", "cwd": "/"}
+    )
+    calls: list[float] = []
+    now = [0.0]
+
+    class Mcp:
+        def __init__(self, *_a: object, **_k: object) -> None:
+            pass
+
+        def extend(self, _s: float) -> None:
+            pass
+
+        def call(self, tool: str, args: dict[str, object]) -> dict[str, object]:
+            calls.append(now[0])
+            bad = {"doorbell_id": "db-00000000000000bb", "from_peer": "x", "url": "nope"}
+            return {"ok": True, "wait_supported": True, "doorbells": [bad]}
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(beast_peer, "StdioMcp", Mcp)
+    monkeypatch.setattr(beast_peer.time, "sleep", lambda s: now.__setitem__(0, now[0] + s))
+    monkeypatch.setattr(beast_peer.time, "monotonic", lambda: now[0])
+    assert beast_peer.cmd_watch(argparse.Namespace(as_peer=pid, timeout=2.0)) == 0
+    assert len(calls) == 1  # one call, then the backoff outlasts the deadline

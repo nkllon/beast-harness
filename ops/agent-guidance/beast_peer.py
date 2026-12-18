@@ -1225,7 +1225,7 @@ def cmd_watch(args: argparse.Namespace) -> int:
     try:
         while True:
             remaining = deadline - time.monotonic()
-            if remaining <= 0:
+            if remaining < 1.0:  # too short to be worth one more round trip
                 break
             loaded_lease = state.get("lease_id")
             ignore = _watch_ignore(pid)
@@ -1274,7 +1274,7 @@ def cmd_watch(args: argparse.Namespace) -> int:
             left = deadline - time.monotonic()
             if not reply.get("wait_supported"):  # an older server answers at once
                 time.sleep(max(0.0, min(WATCH_FALLBACK_POLL_SECONDS, left)))
-            elif wait > WATCH_EARLY_SECONDS and read_at - sent_at < WATCH_EARLY_SECONDS:
+            elif read_at - sent_at < min(WATCH_EARLY_SECONDS, wait / 2):
                 # It answered at once with nothing new to us (say a doorbell this client
                 # cannot parse): back off rather than spin on it.
                 early += 1

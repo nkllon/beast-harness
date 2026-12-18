@@ -635,9 +635,14 @@ async def test_a_ring_landing_during_the_inbox_read_is_not_lost(
     real_inbox = registry.inbox
     rung: list[str] = []
 
+    reads = [0]
+
     def inbox_then_ring(**kwargs: Any) -> dict[str, Any]:
-        body = real_inbox(**kwargs)  # read sees nothing new...
-        if not rung:  # ...and the ring lands before the waiter starts waiting
+        reads[0] += 1
+        body = real_inbox(**kwargs)  # the waiter's first read sees nothing new...
+        # ...and the ring lands right after it, before the waiter sleeps. Read 1 is the
+        # lease check before the waiter is registered; read 2 is the waiter's own.
+        if reads[0] == 2:
             rung.append(
                 registry.notify(
                     from_peer=a["peer_id"],
@@ -658,6 +663,7 @@ async def test_a_ring_landing_during_the_inbox_read_is_not_lost(
     )
     assert _time.monotonic() - started < 5  # not the 60 s recheck
     assert [d["doorbell_id"] for d in body["doorbells"]] == rung
+    assert reads[0] == 3  # woken by the event, then one read that finds it
 
 
 async def test_waiting_watchers_are_visible_in_metrics(tmp_path: Path) -> None:
