@@ -60,6 +60,21 @@ _COMMIT_RE = re.compile(r"^[0-9a-f]{7,64}$")
 _IMAGE_REF_RE = re.compile(
     r"^[a-z0-9][a-z0-9._/-]{0,200}(:[A-Za-z0-9._-]{1,128})?(@sha256:[0-9a-f]{64})?$"
 )
+_DRIVER_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_HOST_VALUE_RE = re.compile(r"^[A-Za-z0-9._:/@=+-]{1,256}$")
+
+
+def _is_safe_literal(value: Any, pattern: re.Pattern[str]) -> bool:
+    """A model literal that may be echoed to the operator: matches its pattern and is not a
+    secret reference in any spelling."""
+    return (
+        isinstance(value, str)
+        and bool(pattern.match(value))
+        and "op:" not in value.lower()
+        and "://" not in value
+    )
+
+
 _MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 _RECENT_TAIL_BYTES = 512 * 1024
 _RECEIPT_GENERATIONS = 8
@@ -396,6 +411,8 @@ def extract_deployment_contract(active: ActivePackage) -> DeploymentContract:
     enabled = tuple(_values(index, PLAN_NODE, "enabledDriver"))
     if not enabled:
         raise OperationsError("Active deployment contract declares no enabled drivers.")
+    if not all(_is_safe_literal(driver, _DRIVER_ID_RE) for driver in enabled):
+        raise OperationsError("bhzd:enabledDriver must be plain driver ids.")
 
     image_reference = _one(index, PLAN_NODE, "imageReference")
     if not _IMAGE_REF_RE.match(image_reference):
@@ -408,10 +425,15 @@ def extract_deployment_contract(active: ActivePackage) -> DeploymentContract:
     for local in HOST_OBSERVED_FIELDS:
         if local in _MULTI_VALUED_HOST_FIELDS:
             vals = _values(index, PLAN_NODE, local)
-            if vals:
-                host_fields.append((local, ",".join(vals)))
+            values = vals
         else:
-            host_fields.append((local, _one(index, PLAN_NODE, local)))
+            values = [_one(index, PLAN_NODE, local)]
+        # Every model literal that the drift report echoes must be a plain value: never a
+        # secret reference or anything that could carry one. The error names the field only.
+        if not all(_is_safe_literal(value, _HOST_VALUE_RE) for value in values):
+            raise OperationsError(f"bhzd:{local} is not a plain host value.")
+        if values:
+            host_fields.append((local, ",".join(values)))
 
     pkg = active.package
     package_id, manifest_digest = pkg.get("package_id"), pkg.get("manifest_digest")
@@ -1259,7 +1281,8 @@ class ReconcileService:
                 f'beast_harness_ops_calls_recent{{tool="{tool}",outcome="{outcome}"}} {count}'
             )
         open_count = len(
-            [r for r in self.ledger.replacements() if r.get("status") in {"pending", "claimed"}]
+            # Unreadable requests block new ones too, so they count as open here as well.
+            [r for r in self.ledger.replacements() if r.get("status") in _OPEN_STATES]
         )
         lines.extend(
             [

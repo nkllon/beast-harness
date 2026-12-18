@@ -1447,3 +1447,28 @@ def test_stopped_container_is_never_already_current(tmp_path: Path):
         log_dir=tmp_path / "logs",
     )
     assert runner.run_once()["action"] == "deploy"
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        [_stmt(PLAN_NODE, "enabledDriver", "op://vault/item/password")],
+        [_stmt(PLAN_NODE, "backgroundFacetDriver", "op://vault/item/password")],
+        [_stmt(PLAN_NODE, "backgroundFacetDriver", "OP://Vault/Item/Field")],
+    ],
+)
+def test_model_literals_echoed_in_drift_cannot_carry_references(tmp_path: Path, extra):
+    with pytest.raises(OperationsError) as info:
+        extract_deployment_contract(_active(_package(extra=extra)))
+    assert "op://" not in str(info.value).lower()
+    svc, _, _ = _service(tmp_path, _package(extra=extra))
+    with pytest.raises(OperationsError):
+        svc.reconcile(mode="report")
+    assert "op://" not in json.dumps(svc.ledger.recent(10)).lower()
+
+
+def test_host_value_with_a_reference_is_rejected(tmp_path: Path):
+    package = _package(omit_host=("logDriver",))
+    package[1].append(_stmt(PLAN_NODE, "logDriver", "op://vault/item/field"))
+    with pytest.raises(OperationsError, match="logDriver"):
+        extract_deployment_contract(_active(package))

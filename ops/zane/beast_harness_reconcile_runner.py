@@ -332,7 +332,8 @@ class ReconcileRunner:
         except ValueError:
             return None, None
         if running is not True:
-            # A stopped or crash-looping container never counts as running the build.
+            # A stopped container never counts as running the build. (One caught between
+            # restarts while crash-looping is caught by the post-deploy health check.)
             return None, None
         return (
             image_id if isinstance(image_id, str) and image_id else None,
