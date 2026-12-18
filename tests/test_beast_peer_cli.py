@@ -2185,3 +2185,15 @@ def test_ten_of_the_longest_retry_lines_fit_their_byte_budget() -> None:
     most = beast_peer.WATCH_BACKOFF_SECONDS[1]
     line = f"beast-peer watch: {'x' * worst}; retrying in {most:.0f} s (further retries quiet)\n"
     assert beast_peer.WATCH_MAX_RETRY_LINES * len(line) <= beast_peer.WATCH_MAX_RETRY_BYTES
+
+
+def test_an_unexpected_watcher_error_prints_only_its_type(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def boom(_args: argparse.Namespace) -> int:
+        raise KeyError("lease LEASE-SENTINEL")
+
+    monkeypatch.setattr(beast_peer, "cmd_watch", boom)
+    assert beast_peer.main(["watch", "--as", "codex-x-00000000"]) == 2
+    err = capsys.readouterr().err
+    assert "KeyError" in err and "SENTINEL" not in err

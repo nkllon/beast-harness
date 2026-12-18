@@ -1562,7 +1562,10 @@ def main(argv: list[str] | None = None) -> int:
         print(f"beast-peer: {exc}", file=sys.stderr)
         return 2
     except Exception as exc:
-        print(f"beast-peer: {type(exc).__name__}: {_one_line(exc, 300)}", file=sys.stderr)
+        if args.cmd == "watch":  # its output is an agent's transcript: the type, no text
+            print(f"beast-peer watch: unexpected {type(exc).__name__}", file=sys.stderr)
+        else:
+            print(f"beast-peer: {type(exc).__name__}: {_one_line(exc, 300)}", file=sys.stderr)
         return 2
 
 
