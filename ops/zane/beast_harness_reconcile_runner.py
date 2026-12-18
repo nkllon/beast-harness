@@ -25,10 +25,11 @@ can therefore only go stale once the runner and its deploy have both exited. A d
 the same lock and creates the lock file and the private log directory, nothing else.
 
 Without ``--execute`` it only prints what it would do and changes no request or container.
-It never prints the operator bearer; deploy output goes to a private 0600 log file, not to
-stdout. The bearer never follows a redirect and is sent over plain http only to a loopback or
-tailnet address. Standard library only, so it runs with the host's python3. Exit status: 0 done
-or nothing to do, 1 runner error, 2 the deploy failed.
+It never prints the operator bearer. Deploy output is never printed or stored: a private 0600
+log keeps only its exit status, sizes and digests. The bearer never follows a redirect and is
+sent over plain http only to a loopback or tailnet address. Standard library only, so it runs
+with the host's python3. Exit status: 0 done or nothing to do, 1 runner error, 2 the deploy
+failed.
 """
 
 from __future__ import annotations
@@ -67,6 +68,7 @@ _PRINTABLE_RE = re.compile(r"[^ -~]")
 DEFAULT_CLAIM_TIMEOUT_SECONDS = 1800.0
 # One path for every account on the host (/run/lock is the shared, sticky lock directory).
 DEFAULT_LOCK_FILE = Path("/run/lock/beast-harness-reconcile.lock")
+_BEARER_RE = re.compile(r"^[\x21-\x7e]{1,4096}$")
 
 
 def _safe_text(value: Any, limit: int = 200) -> str:
@@ -154,6 +156,8 @@ class OpsMcpClient:
             raise RunnerError(f"Operator endpoint returned HTTP {exc.code}.") from None
         except (urllib.error.URLError, OSError) as exc:
             raise RunnerError(f"Operator endpoint unreachable ({type(exc).__name__}).") from None
+        except ValueError:
+            raise RunnerError("Operator request could not be built (malformed header).") from None
         return _parse_mcp_body(body, resp_headers.get("content-type", "")), resp_headers
 
     def _request(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
@@ -280,38 +284,51 @@ class ReconcileRunner:
             return None
         return proc.stdout.strip() or None
 
-    def runs_model_image(self, target: ModelTarget) -> bool:
-        """True only when the container runs the exact image (by immutable id) that the
-        modeled reference resolves to on this host. A reused tag never counts as current."""
-        running_id = self._inspect(
+    def _running_image_id(self, target: ModelTarget) -> str | None:
+        return self._inspect(
             ["docker", "container", "inspect", "--format", "{{.Image}}", target.container_name]
         )
-        model_id = self._inspect(
-            ["docker", "image", "inspect", "--format", "{{.Id}}", target.image_reference]
-        )
-        return bool(running_id and model_id and running_id == model_id)
 
-    def model_image_revision(self, target: ModelTarget) -> str | None:
-        """The build revision baked into the local image the modeled reference resolves to."""
+    def _image_facts(self, ref: str) -> tuple[str | None, str | None]:
+        """Immutable id and baked build revision of one image, read in a single inspect so
+        the two always describe the same image even if a tag moves meanwhile."""
         raw = self._inspect(
-            [
-                "docker",
-                "image",
-                "inspect",
-                "--format",
-                "{{json .Config.Env}}",
-                target.image_reference,
-            ]
+            ["docker", "image", "inspect", "--format", "{{json .Id}} {{json .Config.Env}}", ref]
         )
+        if not raw or " " not in raw:
+            return None, None
+        id_part, env_part = raw.split(" ", 1)
         try:
-            env = json.loads(raw) if raw else []
+            image_id = json.loads(id_part)
+            env = json.loads(env_part)
         except ValueError:
-            return None
+            return None, None
+        if not isinstance(image_id, str) or not image_id:
+            return None, None
+        revision = None
         for item in env if isinstance(env, list) else []:
             if isinstance(item, str) and item.startswith("BEAST_HARNESS_IMAGE_REVISION="):
                 value = item.split("=", 1)[1].strip().lower()
-                return value if _SHA_RE.match(value) else None
+                revision = value if _SHA_RE.match(value) else None
+        return image_id, revision
+
+    def _requested_build_id(self, target: ModelTarget, req: dict[str, Any]) -> str | None:
+        """Immutable id of the local image behind the modeled tag, only if that image carries
+        the requested revision. A stale local tag can then neither count as current nor be
+        (re)deployed as the new build."""
+        image_id, revision = self._image_facts(target.image_reference)
+        if image_id and revision == req.get("expected_image_revision"):
+            return image_id
         return None
+
+    def _running_requested_build(self, target: ModelTarget, req: dict[str, Any]) -> bool:
+        """The container runs the requested build: its own immutable image id is inspected
+        directly, so no tag lookup sits between the id and the revision."""
+        running_id = self._running_image_id(target)
+        if not running_id:
+            return False
+        _, revision = self._image_facts(running_id)
+        return revision == req.get("expected_image_revision")
 
     @staticmethod
     def _matches_request(target: ModelTarget, req: dict[str, Any]) -> bool:
@@ -321,11 +338,6 @@ class ReconcileRunner:
             return False
         req_commit = req.get("source_commit") or ""
         return not (target.source_commit and req_commit and target.source_commit != req_commit)
-
-    def _image_is_requested_build(self, target: ModelTarget, req: dict[str, Any]) -> bool:
-        """The local image behind the modeled tag must be the requested revision, so a stale
-        local tag can neither count as current nor be (re)deployed as the new build."""
-        return self.model_image_revision(target) == req.get("expected_image_revision")
 
     def _update(self, request_id: str, status: str, **detail: Any) -> None:
         self.client.call(
@@ -442,11 +454,12 @@ class ReconcileRunner:
             "model_package_id": target.package_id,
             "model_image_reference": target.image_reference,
         }
+        build_id = self._requested_build_id(target, req)
         if not self._matches_request(target, req):
             decision["action"] = "superseded"
-        elif not self._image_is_requested_build(target, req):
+        elif build_id is None:
             decision["action"] = "image_revision_unavailable"
-        elif self.runs_model_image(target):
+        elif self._running_image_id(target) == build_id:
             decision["action"] = "already_current"
         else:
             decision["action"] = "deploy"
@@ -474,7 +487,7 @@ class ReconcileRunner:
         if not self._matches_request(final_target, req):
             self._update(request_id, "superseded", reason="model_moved")
             return {**decision, "executed": True, "status": "superseded"}
-        if not self._image_is_requested_build(final_target, req):
+        if self._requested_build_id(final_target, req) is None:
             # The local tag moved since the first inspection.
             self._update(request_id, "failed", reason="image_revision_unavailable")
             return {**decision, "executed": True, "status": "failed"}
@@ -503,7 +516,7 @@ class ReconcileRunner:
             after = self.model_target()
             if not self._matches_request(after, req):
                 status, reason = "superseded", "model_moved"
-            elif self.runs_model_image(after) and self._image_is_requested_build(after, req):
+            elif self._running_requested_build(after, req):
                 status, reason = "completed", None
             else:
                 status, reason = "failed", "post_deploy_mismatch"
@@ -527,6 +540,10 @@ def _read_token(args: argparse.Namespace) -> str:
         token = sys.stdin.read().strip()
     if not token:
         raise RunnerError("Operator bearer is empty.")
+    # Checked before it goes into a header: http.client would otherwise put a malformed
+    # value (say a second line in the token file) verbatim into an exception message.
+    if not _BEARER_RE.match(token):
+        raise RunnerError("Operator bearer is malformed (expected one line of visible ASCII).")
     return token
 
 

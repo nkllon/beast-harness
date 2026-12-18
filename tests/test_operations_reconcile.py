@@ -699,15 +699,16 @@ def _fake_run(
         log.append(list(cmd))
         if cmd[:3] == ["docker", "container", "inspect"]:
             return subprocess.CompletedProcess(cmd, 0, stdout=state["running"] + "\n", stderr="")
-        if cmd[:3] == ["docker", "image", "inspect"] and "{{json .Config.Env}}" in cmd:
-            ref = cmd[-1]
-            env = [f"BEAST_HARNESS_IMAGE_REVISION={revisions[ref]}"] if ref in revisions else []
-            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(env), stderr="")
         if cmd[:3] == ["docker", "image", "inspect"]:
             ref = cmd[-1]
-            if ref in ids:
-                return subprocess.CompletedProcess(cmd, 0, stdout=ids[ref] + "\n", stderr="")
-            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="no such image")
+            # A tag resolves to its id; an id resolves to itself. Revisions belong to tags.
+            by_id = {v: k for k, v in ids.items()}
+            tag = ref if ref in ids else by_id.get(ref)
+            if tag is None:
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="no such image")
+            env = [f"BEAST_HARNESS_IMAGE_REVISION={revisions[tag]}"] if tag in revisions else []
+            out = f"{json.dumps(ids[tag])} {json.dumps(env)}\n"
+            return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
         if "--dry-run" in cmd:
             image = model_after if (state["deployed"] and model_after) else model_image
             out = json.dumps(
@@ -1291,3 +1292,48 @@ def test_deploy_inherits_the_host_lock_and_runtime_reference_is_validated(tmp_pa
     )
     report = svc.reconcile(mode="report")
     assert "op://" not in json.dumps(report)
+
+
+def test_runner_rejects_a_malformed_bearer_without_echoing_it(tmp_path: Path, capsys):
+    runner_mod = _load_runner()
+    token_file = tmp_path / "token"
+    secret = "T" * 40
+    token_file.write_text(f"{secret}\nsecond-line\n")
+    (tmp_path / runner_mod.DEPLOY_SCRIPT).parent.mkdir(parents=True, exist_ok=True)
+    (tmp_path / runner_mod.DEPLOY_SCRIPT).write_text("#!/bin/sh\n")
+    rc = runner_mod.main(
+        [
+            "--eudorus-root",
+            str(tmp_path),
+            "--operator-token-file",
+            str(token_file),
+            "--lock-file",
+            str(tmp_path / "runner.lock"),
+        ]
+    )
+    captured = capsys.readouterr()
+    assert rc == 1
+    assert "malformed" in captured.err
+    assert secret not in captured.err + captured.out
+
+
+def test_running_build_is_checked_by_immutable_id_not_by_tag(tmp_path: Path):
+    runner_mod = _load_runner()
+    # The container runs sha256:old; the tag now points at the requested build. A tag lookup
+    # for the revision must not certify the running container.
+    run, _ = _fake_run("img:new", "sha256:old", image_revisions={"img:new": REV_NEW})
+    runner = runner_mod.ReconcileRunner(
+        client=_FakeOpsClient([]),
+        eudorus_root=tmp_path,
+        lock_file=tmp_path / "runner.lock",
+        environment="production",
+        base_url="http://127.0.0.1:1",
+        execute=False,
+        run=run,
+        log=lambda _m: None,
+        log_dir=tmp_path / "logs",
+    )
+    target = runner.model_target()
+    req = _request()
+    assert runner._requested_build_id(target, req) == "sha256:new"
+    assert runner._running_requested_build(target, req) is False
