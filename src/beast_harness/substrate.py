@@ -116,17 +116,17 @@ class HarnessSubstrate:
         for drv in self._drivers_by_id.values():
             if drv is self._beast_peer_driver:
                 continue
-            if (
-                self._enabled_driver_ids is not None
-                and drv.driver_id not in self._enabled_driver_ids
-            ):
-                continue
+            # Disabled drivers still reserve their endpoint ids, so a remote peer can never
+            # shadow an endpoint the operator turned off.
+            enabled = self._driver_enabled(drv.driver_id)
             drv_alive = drv.is_available()
             for raw_ttl in drv.announce_capabilities_ttl():
                 for ep in parse_and_validate_capability_ttl(raw_ttl, alive=drv_alive):
+                    local_endpoint_ids.add(ep.endpoint_id)
+                    if not enabled:
+                        continue
                     normalized = self._normalize_trust_tier(ep)
                     endpoints_by_id[normalized.endpoint_id] = normalized
-                    local_endpoint_ids.add(normalized.endpoint_id)
 
         if self._beast_peer_driver is not None:
             peer_eps = await self._beast_peer_driver.discover_live_peer_endpoints()
@@ -141,6 +141,9 @@ class HarnessSubstrate:
                 endpoints_by_id[normalized.endpoint_id] = normalized
 
         return sorted(endpoints_by_id.values(), key=lambda e: e.endpoint_id)
+
+    def _driver_enabled(self, driver_id: str) -> bool:
+        return self._enabled_driver_ids is None or driver_id in self._enabled_driver_ids
 
     def local_driver_ids(self) -> list[str]:
         """Ids of the locally registered drivers (Beast peer federation excluded)."""
@@ -157,7 +160,8 @@ class HarnessSubstrate:
     def set_enabled_driver_allowlist(self, driver_ids: Collection[str] | None) -> None:
         """Restrict new sessions to ``driver_ids`` (None restores every registered driver).
 
-        Sessions already running keep their driver; only discovery and new starts change.
+        Discovery and new starts change at once. Existing sessions on a disabled driver can
+        still be polled, waited on and cancelled, but take no follow-ups.
         """
         if driver_ids is None:
             self._enabled_driver_ids = None
@@ -418,6 +422,13 @@ class HarnessSubstrate:
         facets: dict[str, Any] | None = None,
     ) -> SessionRecord:
         session = self._ledger.assert_followup_allowed(session_id)
+        if session.driver_id != getattr(self._beast_peer_driver, "driver_id", None) and not (
+            self._driver_enabled(session.driver_id)
+        ):
+            raise CapabilityValidationError(
+                f"Driver {session.driver_id!r} is disabled by the operator; "
+                "this session takes no follow-ups."
+            )
         facets_dict = dict(facets or {})
 
         all_eps = await self._all_endpoints()

@@ -6,6 +6,7 @@ import json
 import os
 import shutil
 import subprocess
+import threading
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
@@ -122,6 +123,9 @@ class OnePasswordSecretProvider:
         self._timeout = float(timeout)
         self._cache_enabled = bool(cache)
         self._cache: dict[str, str] = {}
+        # Guards _refs and _cache so a reference rebind cannot be undone by a lookup that
+        # started against the old reference and finishes afterwards.
+        self._lock = threading.Lock()
 
     @classmethod
     def from_env(
@@ -182,11 +186,12 @@ class OnePasswordSecretProvider:
         return self._resolve_token() is not None
 
     def get_secret(self, name: str) -> str | None:
-        ref = self._refs.get(name)
-        if not ref:
-            return None
-        if self._cache_enabled and name in self._cache:
-            return self._cache[name]
+        with self._lock:
+            ref = self._refs.get(name)
+            if not ref:
+                return None
+            if self._cache_enabled and name in self._cache:
+                return self._cache[name]
 
         op_path = shutil.which(self._op_binary)
         if op_path is None:
@@ -222,16 +227,21 @@ class OnePasswordSecretProvider:
         if not stripped:
             return None
         if self._cache_enabled:
-            self._cache[name] = stripped
+            with self._lock:
+                # Publish only if the binding we resolved is still current.
+                if self._refs.get(name) == ref:
+                    self._cache[name] = stripped
         return stripped
 
     def reference_names(self) -> frozenset[str]:
         """Names (not values or references) of the secrets this provider can resolve."""
-        return frozenset(self._refs)
+        with self._lock:
+            return frozenset(self._refs)
 
     def reference_matches(self, name: str, ref: str) -> bool:
         """True when ``name`` is bound to exactly ``ref``; never exposes the bound reference."""
-        return self._refs.get(name) == ref.strip()
+        with self._lock:
+            return self._refs.get(name) == ref.strip()
 
     def update_references(self, refs_by_name: Mapping[str, str]) -> list[str]:
         """Add or rebind ``op://`` references in place, dropping cached values for changed names.
@@ -239,17 +249,21 @@ class OnePasswordSecretProvider:
         Names not given are left untouched, so a reconcile never removes a reference the
         model does not declare. Returns the names whose binding changed.
         """
-        changed: list[str] = []
+        cleaned_refs: dict[str, str] = {}
         for name, ref in refs_by_name.items():
             cleaned = ref.strip()
             if not name or not cleaned.startswith("op://"):
                 raise SecretResolutionError(
                     f"Refusing non-op:// reference update for secret {name!r}."
                 )
-            if self._refs.get(name) != cleaned:
-                self._refs[name] = cleaned
-                self._cache.pop(name, None)
-                changed.append(name)
+            cleaned_refs[name] = cleaned
+        changed: list[str] = []
+        with self._lock:
+            for name, cleaned in cleaned_refs.items():
+                if self._refs.get(name) != cleaned:
+                    self._refs[name] = cleaned
+                    self._cache.pop(name, None)
+                    changed.append(name)
         return sorted(changed)
 
     def __repr__(self) -> str:

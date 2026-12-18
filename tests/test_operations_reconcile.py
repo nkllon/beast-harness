@@ -45,6 +45,29 @@ REF_A = "op://energration/aaaaaaaaaaaaaaaaaaaaaaaaaa/password"
 REF_B = "op://energration/bbbbbbbbbbbbbbbbbbbbbbbbbb/password"
 REF_B_OLD = "op://energration/oldoldoldoldoldoldoldoldol/password"
 REF_UNMODELED = "op://energration/uuuuuuuuuuuuuuuuuuuuuuuuuu/password"
+HOST_FIELD_VALUES = {
+    "containerName": "eudorus-beast-harness-mcp",
+    "hostName": "zane.local",
+    "bindAddress": "100.67.155.96",
+    "hostPort": "8127",
+    "containerPort": "8127",
+    "stateVolume": "state",
+    "stateMountPath": "/var/lib/beast-harness",
+    "secretsVolume": "secrets",
+    "secretsMountPath": "/run/secrets",
+    "runAsUid": "10000",
+    "runAsGid": "10000",
+    "readOnlyRootFilesystem": "true",
+    "noNewPrivileges": "true",
+    "seccompProfile": "unconfined",
+    "cpuLimit": "4",
+    "containerMemoryMiB": "6144",
+    "pidsLimit": "512",
+    "restartPolicy": "unless-stopped",
+    "logDriver": "json-file",
+    "logMaxSize": "20m",
+    "logMaxFile": "5",
+}
 
 
 def _stmt(subject: str, local: str, obj: str, kind: str = "LITERAL") -> dict[str, Any]:
@@ -70,12 +93,18 @@ def _package(
     extra: list[dict[str, Any]] | None = None,
     status: str = "ACTIVE",
     ref_a: str = REF_A,
+    omit_host: tuple[str, ...] = (),
+    package_overrides: dict[str, Any] | None = None,
 ) -> list[Any]:
     statements = [
         _stmt(PLAN_NODE, "vaultName", "energration"),
         _stmt(PLAN_NODE, "imageReference", image_reference),
         _stmt(PLAN_NODE, "imageRevision", image_revision),
-        _stmt(PLAN_NODE, "hostPort", "8127"),
+        *[
+            _stmt(PLAN_NODE, local, value)
+            for local, value in HOST_FIELD_VALUES.items()
+            if local not in (omit_host or ())
+        ],
         _stmt(PLAN_NODE, "hasSecretBinding", f"{BHZD}secretA", "IRI"),
         _stmt(PLAN_NODE, "hasSecretBinding", f"{BHZD}secretB", "IRI"),
         _stmt(f"{BHZD}secretA", "envVarName", "BEAST_HARNESS_OP_REF_A_KEY"),
@@ -91,6 +120,7 @@ def _package(
         "source_commit": "c0ffee",
         "manifest_digest": "d1g3st",
         "target_graph_id": TARGET_GRAPH_ID,
+        **(package_overrides or {}),
     }
     return [package, statements, []]
 
@@ -232,6 +262,9 @@ def test_reader_posts_to_public_semantic_package_api_and_requires_active(tmp_pat
     for bad, match in (
         (_package(status="STAGED"), "not ACTIVE"),
         ({"not": "a list"}, r"\[package, statements, ns\]"),
+        (_package(package_overrides={"target_graph_id": None}), "different target graph"),
+        (_package(package_overrides={"package_id": None}), "no valid package_id"),
+        (_package(package_overrides={"manifest_digest": ""}), "no valid manifest_digest"),
     ):
         transport.response = bad
         with pytest.raises(OperationsError, match=match):
@@ -293,6 +326,19 @@ def test_contract_extraction_and_fail_closed_cases():
     assert wrong_vault not in str(excinfo.value)
     with pytest.raises(OperationsError):
         extract_deployment_contract(_active(_package(ref_a="akv://vault/secret")))
+
+    with pytest.raises(OperationsError, match="exactly one bhzd:pidsLimit"):
+        extract_deployment_contract(_active(_package(omit_host=("pidsLimit",))))
+    leaky = _package(
+        extra=[
+            _stmt(PLAN_NODE, "hasSecretBinding", f"{BHZD}secretC", "IRI"),
+            _stmt(f"{BHZD}secretC", "envVarName", REF_UNMODELED),
+            _stmt(f"{BHZD}secretC", "secretReference", REF_A),
+        ]
+    )
+    with pytest.raises(OperationsError) as leak_info:
+        extract_deployment_contract(_active(leaky))
+    assert "op://" not in str(leak_info.value)
 
     with pytest.raises(OperationsError, match="40-hex"):
         extract_deployment_contract(_active(_package(image_revision="06149b3")))
@@ -378,24 +424,35 @@ def test_replacement_request_lifecycle_and_single_open_request(tmp_path: Path):
 
     with pytest.raises(OperationsError, match="already open"):
         svc.reconcile(mode="report", request_replacement=True)
+    # Refused before mutating: an apply that also asks for a replacement changes nothing.
+    sub = svc._substrate
+    with pytest.raises(OperationsError, match="nothing was applied"):
+        svc.reconcile(mode="apply", request_replacement=True)
+    assert sub.enabled_driver_allowlist is None
+    assert not sub.secrets.onepassword_provider().reference_matches("B_KEY", REF_B)
 
     pending = svc.replacements(status="pending")["replacements"]
     assert [r["receipt_id"] for r in pending] == [req_id]
     with pytest.raises(OperationsError, match="cannot move from pending to completed"):
         svc.update_replacement(request_id=req_id, status="completed")
-    svc.update_replacement(request_id=req_id, status="claimed", note="deploying")
-    done = svc.update_replacement(request_id=req_id, status="completed", note="rc=0")
+    svc.update_replacement(request_id=req_id, status="claimed", image_reference="img:new")
+    done = svc.update_replacement(request_id=req_id, status="completed", deploy_rc=0)
     assert done["replacement"]["status"] == "completed"
     assert [h["to"] for h in done["replacement"]["history"]] == ["claimed", "completed"]
+    assert done["replacement"]["history"][1]["deploy_rc"] == 0
+    with pytest.raises(OperationsError, match="not a valid image reference"):
+        svc.update_replacement(request_id=req_id, status="claimed", image_reference="op://x/y/z")
     with pytest.raises(OperationsError):
         svc.update_replacement(request_id="../../etc/passwd", status="claimed")
 
 
 def test_every_call_leaves_a_private_receipt_without_secrets(tmp_path: Path):
     svc, _, _ = _service(tmp_path)
-    svc.reconcile(mode="apply", note="operator check; token=abc\n")
+    svc.reconcile(mode="apply")
     with pytest.raises(OperationsError):
-        svc.reconcile(mode="bogus")
+        svc.reconcile(mode=REF_A)  # caller input never lands in a receipt
+    with pytest.raises(OperationsError):
+        svc.update_replacement(request_id=REF_B, status=REF_B_OLD, image_reference=REF_UNMODELED)
     svc.receipts(limit=5)
     svc.record_denied(peer="100.1.2.3", reason="bad_bearer")
 
@@ -409,10 +466,12 @@ def test_every_call_leaves_a_private_receipt_without_secrets(tmp_path: Path):
     assert [(r["tool"], r["outcome"]) for r in lines] == [
         ("harness_reconcile", "ok"),
         ("harness_reconcile", "error"),
+        ("harness_ops_update_replacement", "error"),
         ("harness_ops_receipts", "ok"),
         ("ops_endpoint", "denied"),
     ]
-    assert "\n" not in lines[0]["note"]
+    assert lines[1]["mode"] == "invalid"
+    assert lines[2]["request_id"] == "invalid" and lines[2]["status"] == "invalid"
     metrics = "\n".join(svc.prometheus_lines())
     assert 'beast_harness_ops_calls_recent{tool="harness_reconcile",outcome="ok"} 1' in metrics
 
@@ -452,7 +511,8 @@ def _session(client: TestClient, path: str, token: str) -> dict[str, str]:
     headers = {**_MCP_HEADERS, "Authorization": f"Bearer {token}"}
     init = client.post(path, json=_INIT, headers=headers)
     assert init.status_code == 200, init.text
-    headers["mcp-session-id"] = init.headers["mcp-session-id"]
+    if "mcp-session-id" in init.headers:  # the stateless /ops/mcp issues none
+        headers["mcp-session-id"] = init.headers["mcp-session-id"]
     client.post(
         path, json={"jsonrpc": "2.0", "method": "notifications/initialized"}, headers=headers
     )
@@ -513,8 +573,11 @@ def test_ops_endpoint_is_operator_only_and_separate_from_requester_mcp(tmp_path:
         ):
             assert client.post("/ops/mcp", json=_INIT, headers=headers).status_code == 401
         denied = [r for r in svc.ledger.recent(10) if r["outcome"] == "denied"]
-        # "missing_bearer" once, "bad_bearer" once: the repeat within a minute is counted.
-        assert sorted(r["reason"] for r in denied) == ["bad_bearer", "missing_bearer"]
+        assert sorted(r["reason"] for r in denied) == ["bad_bearer", "bad_bearer", "missing_bearer"]
+        # Non-ASCII bearers are a plain mismatch, not a server error.
+        weird = {**_MCP_HEADERS, "Authorization": b"Bearer \xc3\xa9\xff"}
+        assert client.post("/ops/mcp", json=_INIT, headers=weird).status_code == 401
+        assert client.post("/mcp", json=_INIT, headers=weird).status_code == 401
 
         # The operator bearer does not open the requester endpoint.
         op_on_mcp = {**_MCP_HEADERS, "Authorization": f"Bearer {OPERATOR}"}
@@ -544,6 +607,13 @@ def test_ops_endpoint_is_operator_only_and_separate_from_requester_mcp(tmp_path:
         ok_receipt = [r for r in svc.ledger.recent(20) if r["tool"] == "harness_reconcile"][0]
         assert ok_receipt["receipt_id"] == payload["receipt_id"]
         assert ok_receipt["peer"] == "testclient"
+
+        # Receipts name the peer of each request, not of whoever opened the session.
+        client._transport.client = ("100.70.0.9", 4242)
+        listed = _call(client, "/ops/mcp", ops_headers, "harness_ops_receipts", {"limit": 1})
+        assert listed["ok"] is True
+        last = [r for r in svc.ledger.recent(5) if r["tool"] == "harness_ops_receipts"][0]
+        assert last["peer"] == "100.70.0.9"
 
         metrics = client.get("/metrics").text
         assert "beast_harness_ops_replacements_open 1" in metrics
@@ -592,22 +662,46 @@ class _FakeOpsClient:
         return {"ok": True}
 
 
-def _fake_run(model_image: str, running_image: str, deploy_rc: int = 0):
+def _fake_run(
+    model_image: str,
+    running_image_id: str,
+    deploy_rc: int = 0,
+    *,
+    image_ids: dict[str, str] | None = None,
+    model_after: str | None = None,
+):
+    """Fake subprocess: deploy dry-run, docker inspect by immutable id, and the real deploy."""
     log: list[list[str]] = []
+    state = {"deployed": False, "running": running_image_id}
+    ids = image_ids or {
+        "img:new": "sha256:new",
+        "img:newer": "sha256:newer",
+        "img:old": "sha256:old",
+    }
 
     def run(cmd, **kwargs):
         log.append(list(cmd))
-        if cmd[0] == "docker":
-            return subprocess.CompletedProcess(cmd, 0, stdout=running_image + "\n", stderr="")
+        if cmd[:3] == ["docker", "container", "inspect"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout=state["running"] + "\n", stderr="")
+        if cmd[:3] == ["docker", "image", "inspect"]:
+            ref = cmd[-1]
+            if ref in ids:
+                return subprocess.CompletedProcess(cmd, 0, stdout=ids[ref] + "\n", stderr="")
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="no such image")
         if "--dry-run" in cmd:
+            image = model_after if (state["deployed"] and model_after) else model_image
             out = json.dumps(
                 {
                     "receipt": {"package_id": "pkg-1", "source_commit": "c0ffee"},
-                    "docker_run_args": ["docker", "run", "-d", "--name", "harness", model_image],
+                    "docker_run_args": ["docker", "run", "-d", "--name", "harness", image],
                 }
             )
             return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
-        return subprocess.CompletedProcess(cmd, deploy_rc, stdout="", stderr="")
+        state["deployed"] = True
+        if deploy_rc == 0:
+            image = model_after or model_image
+            state["running"] = ids.get(image, "sha256:unknown")
+        return subprocess.CompletedProcess(cmd, deploy_rc, stdout="op://x/y/z leaked?", stderr="")
 
     return run, log
 
@@ -624,9 +718,9 @@ def _request(image: str = "img:new") -> dict[str, Any]:
 @pytest.mark.parametrize(
     ("model_image", "running", "request_image", "expected"),
     [
-        ("img:new", "img:old", "img:new", "deploy"),
-        ("img:new", "img:new", "img:new", "already_current"),
-        ("img:newer", "img:old", "img:new", "superseded"),
+        ("img:new", "sha256:old", "img:new", "deploy"),
+        ("img:new", "sha256:new", "img:new", "already_current"),
+        ("img:newer", "sha256:old", "img:new", "superseded"),
     ],
 )
 def test_runner_dry_run_decides_without_changing_anything(
@@ -651,10 +745,26 @@ def test_runner_dry_run_decides_without_changing_anything(
     assert all("--dry-run" in c or c[0] == "docker" for c in log)
 
 
+def test_runner_reused_tag_is_not_current(tmp_path: Path):
+    runner_mod = _load_runner()
+    # Container was started from an older build of the same tag: ids differ.
+    run, _ = _fake_run("img:new", "sha256:stale-build-of-same-tag")
+    runner = runner_mod.ReconcileRunner(
+        client=_FakeOpsClient([_request()]),
+        eudorus_root=tmp_path,
+        environment="production",
+        base_url="http://127.0.0.1:1",
+        execute=False,
+        run=run,
+        log=lambda _m: None,
+    )
+    assert runner.run_once()["action"] == "deploy"
+
+
 def test_runner_execute_claims_deploys_through_eudorus_path_and_records_outcome(tmp_path: Path):
     runner_mod = _load_runner()
     client = _FakeOpsClient([_request()])
-    run, log = _fake_run("img:new", "img:old", deploy_rc=0)
+    run, log = _fake_run("img:new", "sha256:old", deploy_rc=0)
     runner = runner_mod.ReconcileRunner(
         client=client,
         eudorus_root=tmp_path,
@@ -663,22 +773,29 @@ def test_runner_execute_claims_deploys_through_eudorus_path_and_records_outcome(
         execute=True,
         run=run,
         log=lambda _m: None,
+        log_dir=tmp_path / "logs",
     )
     runner._wait_healthy = lambda: True  # type: ignore[method-assign]
     result = runner.run_once()
     assert result["status"] == "completed"
     deploys = [c for c in log if c[0].endswith("beast-harness-zane-deploy.sh")]
-    assert deploys[-1] == [
-        str(tmp_path / "ops/beast-harness/zane/beast-harness-zane-deploy.sh"),
-        "--environment",
-        "production",
+    assert [c for c in deploys if "--dry-run" not in c] == [
+        [
+            str(tmp_path / "ops/beast-harness/zane/beast-harness-zane-deploy.sh"),
+            "--environment",
+            "production",
+        ]
     ]
-    updates = [a["status"] for t, a in client.calls if t == "harness_ops_update_replacement"]
-    assert updates == ["claimed", "completed"]
+    updates = [a for t, a in client.calls if t == "harness_ops_update_replacement"]
+    assert [u["status"] for u in updates] == ["claimed", "completed"]
+    assert updates[1]["deploy_rc"] == 0 and "note" not in updates[1]
     assert client.connects == 1
+    log_file = Path(result["deploy_log"])
+    assert stat.S_IMODE(log_file.stat().st_mode) == 0o600
+    assert "op://x/y/z" not in json.dumps(result)
 
     failing = _FakeOpsClient([_request()])
-    run_fail, _ = _fake_run("img:new", "img:old", deploy_rc=3)
+    run_fail, _ = _fake_run("img:new", "sha256:old", deploy_rc=3)
     runner_fail = runner_mod.ReconcileRunner(
         client=failing,
         eudorus_root=tmp_path,
@@ -687,9 +804,38 @@ def test_runner_execute_claims_deploys_through_eudorus_path_and_records_outcome(
         execute=True,
         run=run_fail,
         log=lambda _m: None,
+        log_dir=tmp_path / "logs",
     )
     runner_fail._wait_healthy = lambda: True  # type: ignore[method-assign]
     assert runner_fail.run_once()["status"] == "failed"
+
+    # The model moved while the deploy ran: the old request is superseded, not completed.
+    moved = _FakeOpsClient([_request()])
+    run_moved, _ = _fake_run("img:new", "sha256:old", model_after="img:newer")
+    runner_moved = runner_mod.ReconcileRunner(
+        client=moved,
+        eudorus_root=tmp_path,
+        environment="production",
+        base_url="http://127.0.0.1:1",
+        execute=True,
+        run=run_moved,
+        log=lambda _m: None,
+        log_dir=tmp_path / "logs",
+    )
+    runner_moved._wait_healthy = lambda: True  # type: ignore[method-assign]
+    assert runner_moved.run_once()["status"] == "superseded"
+
+
+def test_runner_url_guard_and_no_redirects():
+    runner_mod = _load_runner()
+    for ok in ("https://h.example", "http://127.0.0.1:8127", "http://100.67.155.96:8127"):
+        runner_mod.require_safe_base_url(ok)
+    for bad in ("http://example.com", "http://10.0.0.1:8127", "https://u:p@h.example", "ftp://h"):
+        with pytest.raises(runner_mod.RunnerError):
+            runner_mod.require_safe_base_url(bad)
+    handler = runner_mod._NoRedirect()
+    with pytest.raises(runner_mod.RunnerError, match="redirect"):
+        handler.redirect_request(None, None, 302, "Found", {}, "https://evil.example/")
 
 
 def test_runner_mcp_body_parser_handles_sse_and_json():
@@ -699,14 +845,16 @@ def test_runner_mcp_body_parser_handles_sse_and_json():
     assert runner_mod._parse_mcp_body(b'{"id":1,"result":{}}', "application/json")["id"] == 1
 
 
-def test_denied_receipts_are_throttled_per_peer_and_counted(tmp_path: Path):
+def test_every_denied_call_is_receipted_and_the_ledger_rotates(tmp_path: Path):
     svc, _, _ = _service(tmp_path)
-    assert svc.record_denied(peer="p1", reason="bad_bearer", now=100.0) is not None
-    for i in range(5):
-        assert svc.record_denied(peer="p1", reason="bad_bearer", now=101.0 + i) is None
-    assert svc.record_denied(peer="p2", reason="bad_bearer", now=102.0) is not None
-    later = svc.record_denied(peer="p1", reason="bad_bearer", now=161.0)
-    assert later is not None and later["suppressed_since_last"] == 5
+    svc.ledger._max_bytes = 2_000
+    for _ in range(60):
+        svc.record_denied(peer="p1", reason="bad_bearer")
+    files = sorted(p.name for p in (tmp_path / "ops").glob("receipts*.jsonl"))
+    assert "receipts.jsonl" in files and "receipts.1.jsonl" in files
+    total = sum(len(p.read_text().splitlines()) for p in (tmp_path / "ops").glob("receipts*.jsonl"))
+    assert total == 60
+    assert svc.record_denied(peer="p1", reason=REF_A)["reason"] == "invalid"
 
 
 def test_recent_reads_only_the_tail_of_a_large_ledger(tmp_path: Path):
@@ -718,3 +866,51 @@ def test_recent_reads_only_the_tail_of_a_large_ledger(tmp_path: Path):
     recent = ledger.recent(200)
     assert len(recent) == 200
     assert recent[0]["receipt_id"] == f"ops-{2999:020x}"
+
+
+def test_apply_with_no_modeled_driver_present_changes_nothing(tmp_path: Path):
+    svc, _, sub = _service(tmp_path, _package(drivers=("not-installed",)))
+    with pytest.raises(OperationsError, match="nothing was applied"):
+        svc.reconcile(mode="apply")
+    assert sub.enabled_driver_allowlist is None
+    assert not sub.secrets.onepassword_provider().reference_matches("B_KEY", REF_B)
+
+
+def test_rebind_wins_over_a_lookup_that_started_on_the_old_reference(tmp_path: Path, monkeypatch):
+    op = OnePasswordSecretProvider({"B_KEY": REF_B_OLD}, service_account_token="t")
+    monkeypatch.setattr("beast_harness.secrets.shutil.which", lambda _b: "/usr/bin/op")
+
+    def fake_run(cmd, **kwargs):
+        # The operator rebinds while `op read` for the old reference is in flight.
+        op.update_references({"B_KEY": REF_B})
+        return subprocess.CompletedProcess(cmd, 0, stdout="old-value", stderr="")
+
+    monkeypatch.setattr("beast_harness.secrets.subprocess.run", fake_run)
+    assert op.get_secret("B_KEY") == "old-value"
+    assert "B_KEY" not in op._cache  # stale value is not published under the new binding
+
+
+@pytest.mark.asyncio
+async def test_disabled_drivers_reserve_endpoint_ids_and_refuse_followups(tmp_path: Path):
+    from beast_harness.types import CapabilityValidationError
+
+    sub = _substrate(tmp_path)
+    sub.set_enabled_driver_allowlist(["drv-a"])
+    assert [ep.endpoint_id for ep in await sub.discover()] == ["drv-a"]
+
+    class _Peer:
+        driver_id = "beast-peer"
+
+        async def discover_live_peer_endpoints(self):
+            eps = await HarnessSubstrate.discover(_substrate(tmp_path / "x"))
+            return [ep for ep in eps if ep.endpoint_id == "drv-b"]
+
+    sub._beast_peer_driver = _Peer()
+    assert "drv-b" not in [ep.endpoint_id for ep in await sub._all_endpoints()]
+
+    class _Session:
+        driver_id = "drv-b"
+
+    sub._ledger.assert_followup_allowed = lambda _sid: _Session()  # type: ignore[method-assign]
+    with pytest.raises(CapabilityValidationError, match="disabled by the operator"):
+        await sub.send(session_id="bh-x", prompt="hi")

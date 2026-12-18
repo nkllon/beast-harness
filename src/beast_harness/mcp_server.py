@@ -21,7 +21,7 @@ except ImportError:
 
 from mcp.server.transport_security import TransportSecuritySettings
 
-from beast_harness.operations import ReconcileService
+from beast_harness.operations import ReconcileService, public_error_message
 from beast_harness.peers import DEFAULT_TTL_SECONDS, PeerError
 from beast_harness.secrets import OnePasswordSecretProvider
 from beast_harness.substrate import HarnessSubstrate, create_default_substrate
@@ -420,18 +420,18 @@ def build_ops_mcp_server(service: ReconcileService):
     """Operator-only MCP server. Served solely on /ops/mcp behind the operator bearer."""
     ops = FastMCP("beast-harness-ops")
 
-    def _run(fn, **kwargs) -> str:
+    def _run(fn, peer: str | None, **kwargs) -> str:
         with bind_trace_context() as trace_id:
             try:
-                return _ok(fn(peer=_OPS_PEER.get(), **kwargs), trace_id=trace_id)
+                return _ok(fn(peer=peer, **kwargs), trace_id=trace_id)
             except Exception as exc:
-                return _err(exc, trace_id=trace_id)
+                # Only this module's own messages go back; anything else is named by type.
+                return _err(RuntimeError(public_error_message(exc)), trace_id=trace_id)
 
     @ops.tool()
     async def harness_reconcile(
         mode: str = "report",
         request_replacement: bool = False,
-        note: str = "",
     ) -> str:
         """Compare the running harness with its active ModelOps deployment model.
 
@@ -444,31 +444,40 @@ def build_ops_mcp_server(service: ReconcileService):
         return await asyncio.to_thread(
             _run,
             service.reconcile,
+            _OPS_PEER.get(),
             mode=mode,
             request_replacement=request_replacement,
-            note=note,
         )
 
     @ops.tool()
     async def harness_ops_receipts(limit: int = 20) -> str:
         """Most recent operator receipts, newest first (names, ids and digests only)."""
-        return await asyncio.to_thread(_run, service.receipts, limit=limit)
+        return await asyncio.to_thread(_run, service.receipts, _OPS_PEER.get(), limit=limit)
 
     @ops.tool()
     async def harness_ops_replacements(status: str | None = None) -> str:
         """Container replacement requests, optionally filtered by status."""
-        return await asyncio.to_thread(_run, service.replacements, status=status)
+        return await asyncio.to_thread(_run, service.replacements, _OPS_PEER.get(), status=status)
 
     @ops.tool()
-    async def harness_ops_update_replacement(request_id: str, status: str, note: str = "") -> str:
+    async def harness_ops_update_replacement(
+        request_id: str,
+        status: str,
+        deploy_rc: int | None = None,
+        image_reference: str | None = None,
+        package_id: str | None = None,
+    ) -> str:
         """Advance a replacement request (claimed, completed, failed, superseded,
-        already_current). Used by the zane host runner."""
+        already_current) with structured detail only. Used by the zane host runner."""
         return await asyncio.to_thread(
             _run,
             service.update_replacement,
+            _OPS_PEER.get(),
             request_id=request_id,
             status=status,
-            note=note,
+            deploy_rc=deploy_rc,
+            image_reference=image_reference,
+            package_id=package_id,
         )
 
     return ops
@@ -482,6 +491,15 @@ def _bearer_from_scope(scope: dict[str, Any]) -> str:
                 return auth_header[7:].strip()
             return ""
     return ""
+
+
+def _bearer_matches(supplied: str, expected: str) -> bool:
+    """Constant-time comparison on bytes, so non-ASCII input is a plain mismatch."""
+    if not supplied:
+        return False
+    return hmac.compare_digest(
+        supplied.encode("utf-8", "surrogateescape"), expected.encode("utf-8")
+    )
 
 
 def _client_host(scope: dict[str, Any]) -> str | None:
@@ -544,12 +562,13 @@ class _BearerAuthAndHealthASGI:
             await send({"type": "lifespan.startup.failed", "message": str(exc)})
             return
         await send({"type": "lifespan.startup.complete"})
-        message = await receive()
+        await receive()
         try:
             await stack.aclose()
-        finally:
-            if message.get("type") == "lifespan.shutdown":
-                await send({"type": "lifespan.shutdown.complete"})
+        except BaseException as exc:
+            await send({"type": "lifespan.shutdown.failed", "message": str(exc)})
+            return
+        await send({"type": "lifespan.shutdown.complete"})
 
     async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
         if scope.get("type") == "lifespan" and self._ops_app is not None:
@@ -625,7 +644,7 @@ class _BearerAuthAndHealthASGI:
             supplied = ""
             if auth_header.lower().startswith("bearer "):
                 supplied = auth_header[7:].strip()
-            if not supplied or not hmac.compare_digest(supplied, self._auth_token):
+            if not _bearer_matches(supplied, self._auth_token):
                 body = json.dumps(
                     {
                         "ok": False,
@@ -658,7 +677,7 @@ class _BearerAuthAndHealthASGI:
             return
         peer = _client_host(scope)
         supplied = _bearer_from_scope(scope)
-        if not supplied or not hmac.compare_digest(supplied, self._operator_token):
+        if not _bearer_matches(supplied, self._operator_token):
             if self._ops_service is not None:
                 await asyncio.to_thread(
                     self._ops_service.record_denied,
@@ -723,9 +742,13 @@ def build_streamable_http_app(
 
     service = ops_service or ReconcileService.from_substrate(active_substrate)
     METRICS.register_collector("operator_reconcile", service.prometheus_lines)
+    # Stateless: every operator request runs in its own context, so receipts are attributed
+    # to the request that made the call, not to whoever opened a session first.
     ops_inner = build_ops_mcp_server(service).streamable_http_app(
         streamable_http_path=OPS_MCP_PATH,
         transport_security=security,
+        stateless_http=True,
+        json_response=True,
     )
     return _BearerAuthAndHealthASGI(
         inner,
