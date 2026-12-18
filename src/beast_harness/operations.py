@@ -200,11 +200,18 @@ class ModelOpsReaderConfig:
     timeout_seconds: float = 30.0
 
     def __post_init__(self) -> None:
-        parsed = urlparse(self.base_url)
-        loopback_http = parsed.scheme == "http" and _is_loopback(parsed.hostname)
+        try:
+            parsed = urlparse(self.base_url)
+            hostname = parsed.hostname
+            username, password = parsed.username, parsed.password
+            parsed.port  # noqa: B018 - raises ValueError on a malformed port
+        except ValueError:
+            # Fixed text: a malformed URL is never echoed (it may carry credentials).
+            raise OperationsError("BEAST_HARNESS_MODELOPS_URL is not a valid URL.") from None
+        loopback_http = parsed.scheme == "http" and _is_loopback(hostname)
         if not ((parsed.scheme == "https" and parsed.netloc) or loopback_http):
             raise OperationsError("BEAST_HARNESS_MODELOPS_URL must be an https:// URL.")
-        if parsed.username or parsed.password or parsed.query or parsed.fragment:
+        if username or password or parsed.query or parsed.fragment:
             raise OperationsError("BEAST_HARNESS_MODELOPS_URL must not carry credentials.")
         if self.environment not in {"production", "development"}:
             raise OperationsError("BEAST_HARNESS_MODELOPS_ENVIRONMENT is unsupported.")

@@ -22,7 +22,7 @@ uv sync --extra all --extra dev
 
 ## `/metrics` authentication
 
-`/healthz` is open. `/metrics` needs a bearer whenever the server has one: either the requester bearer or a scrape-only token set with `BEAST_HARNESS_METRICS_TOKEN` or `BEAST_HARNESS_METRICS_TOKEN_FILE` (at least 32 characters, different from the operator token). The scrape-only token opens `/metrics` and nothing else. Give it to Prometheus through `authorization: {type: Bearer, credentials_file: ...}` on the scrape job. A scraper without it gets `401` and the target shows as down. `BEAST_HARNESS_METRICS_PUBLIC=1` serves `/metrics` without authentication (logged as a warning at startup): use it only on a tailnet-bound listener while a scraper is moved over. Without any auth token (`--allow-unauthenticated`, local dev) `/metrics` stays open.
+`/healthz` is open. `/metrics` needs a bearer whenever the server has one: either the requester bearer or a scrape-only token set with `BEAST_HARNESS_METRICS_TOKEN` or `BEAST_HARNESS_METRICS_TOKEN_FILE` (at least 32 characters, different from both the requester and the operator token; both names are scrubbed from driver environments). The scrape-only token opens `/metrics` and nothing else. Give it to Prometheus through `authorization: {type: Bearer, credentials_file: ...}` on the scrape job. A scraper without it gets `401` and the target shows as down. `BEAST_HARNESS_METRICS_PUBLIC=1` serves `/metrics` without authentication (logged as a warning at startup): use it only on a tailnet-bound listener while a scraper is moved over. Without any auth token (`--allow-unauthenticated`, local dev) `/metrics` stays open.
 
 ## Interactive peers and doorbells
 

@@ -1707,6 +1707,13 @@ def test_bad_modelops_url_disables_reconcile_but_not_server_start(tmp_path: Path
     svc = ReconcileService.from_substrate(_substrate(tmp_path), env=env)
     with pytest.raises(OperationsError, match="invalid configuration.*https"):
         svc.reconcile()
+    for malformed in ("https://u:p@[invalid", "https://modelops.example:notaport"):
+        bad = ReconcileService.from_substrate(
+            _substrate(tmp_path), env={**env, "BEAST_HARNESS_MODELOPS_URL": malformed}
+        )
+        with pytest.raises(OperationsError, match="not a valid URL") as info:
+            bad.reconcile()
+        assert "u:p" not in str(info.value) and "notaport" not in str(info.value)
     assert svc.ledger.recent(1)[0]["outcome"] == "not_configured"
     # The whole app (review and peer service, /ops) still builds and serves.
     app = build_streamable_http_app(
@@ -1780,6 +1787,19 @@ def test_metrics_needs_a_bearer_and_accepts_a_scrape_only_token(tmp_path: Path):
         assert client.get("/metrics").status_code == 200
     with pytest.raises(ValueError, match="metrics token"):
         build_streamable_http_app(_substrate(tmp_path), auth_token=REQUESTER, metrics_token="x")
+    for same in (REQUESTER, OPERATOR):
+        with pytest.raises(ValueError, match="metrics token must differ"):
+            build_streamable_http_app(
+                _substrate(tmp_path),
+                auth_token=REQUESTER,
+                operator_token=OPERATOR,
+                metrics_token=same,
+            )
+    from beast_harness.secrets import SCRUBBED_DRIVER_ENV_KEYS
+
+    assert {"BEAST_HARNESS_METRICS_TOKEN", "BEAST_HARNESS_METRICS_TOKEN_FILE"} <= (
+        SCRUBBED_DRIVER_ENV_KEYS
+    )
 
 
 @pytest.mark.asyncio

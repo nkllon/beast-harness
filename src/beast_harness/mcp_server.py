@@ -1071,6 +1071,9 @@ def build_streamable_http_app(
             raise ValueError("The metrics token must be at least 32 characters.")
         if cleaned_operator is not None and _bearer_matches(cleaned_metrics, cleaned_operator):
             raise ValueError("The metrics token must differ from the operator token.")
+        if cleaned_token is not None and _bearer_matches(cleaned_metrics, cleaned_token):
+            # Equal to the requester bearer it would open /mcp too: not scrape-only.
+            raise ValueError("The metrics token must differ from the requester auth token.")
     if metrics_public and cleaned_token is not None:
         logger.warning("/metrics is served without authentication (metrics_public).")
     metrics_kwargs = {"metrics_token": cleaned_metrics, "metrics_public": metrics_public}
