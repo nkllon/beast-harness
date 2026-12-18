@@ -51,6 +51,16 @@ _IMAGE_REF_RE = re.compile(
     r"^[a-z0-9][a-z0-9._/-]{0,200}(:[A-Za-z0-9._-]{1,128})?(@sha256:[0-9a-f]{64})?$"
 )
 _TAILNET = ipaddress.ip_network("100.64.0.0/10")
+_RECEIPT_ID_RE = re.compile(r"^ops-[0-9a-f]{20}$")
+_IDENT_RE = re.compile(r"^[A-Za-z0-9._:-]{1,200}$")
+_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+_CONTAINER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+_PRINTABLE_RE = re.compile(r"[^ -~]")
+DEFAULT_CLAIM_TIMEOUT_SECONDS = 1800.0
+
+
+def _safe_text(value: Any, limit: int = 200) -> str:
+    return _PRINTABLE_RE.sub("?", str(value))[:limit]
 
 
 class RunnerError(RuntimeError):
@@ -144,7 +154,9 @@ class OpsMcpClient:
         if method == "initialize":
             self._session = headers.get("mcp-session-id")
         if "error" in resp:
-            raise RunnerError(f"MCP {method} failed: {resp['error'].get('message', 'error')}")
+            raise RunnerError(
+                f"MCP {method} failed: {_safe_text(resp['error'].get('message', 'error'))}"
+            )
         return resp.get("result", {})
 
     def connect(self) -> None:
@@ -171,7 +183,8 @@ class OpsMcpClient:
         payload = json.loads(texts[0])
         if not payload.get("ok"):
             raise RunnerError(
-                f"{tool} failed: {payload.get('error_type')}: {payload.get('message')}"
+                f"{tool} failed: {_safe_text(payload.get('error_type'), 60)}: "
+                f"{_safe_text(payload.get('message'))}"
             )
         return payload
 
@@ -191,15 +204,23 @@ def parse_deploy_dry_run(stdout: str) -> ModelTarget:
     if not isinstance(args, list) or len(args) < 3 or "--name" not in args:
         raise RunnerError("Deploy dry-run returned no docker run arguments.")
     name_idx = args.index("--name") + 1
-    image = str(args[-1]).strip()
-    package_id = str(receipt.get("package_id", "")).strip()
-    if not _IMAGE_REF_RE.match(image) or not package_id:
-        raise RunnerError("Deploy dry-run returned no valid image reference or package id.")
+    image, container = args[-1], args[name_idx] if name_idx < len(args) else None
+    package_id, commit = receipt.get("package_id"), receipt.get("source_commit") or ""
+    if not (
+        isinstance(image, str)
+        and _IMAGE_REF_RE.match(image)
+        and isinstance(container, str)
+        and _CONTAINER_RE.match(container)
+        and isinstance(package_id, str)
+        and _IDENT_RE.match(package_id)
+        and isinstance(commit, str)
+    ):
+        raise RunnerError("Deploy dry-run returned an invalid image, container or package id.")
     return ModelTarget(
         package_id=package_id,
-        source_commit=str(receipt.get("source_commit", "")).strip(),
+        source_commit=commit,
         image_reference=image,
-        container_name=str(args[name_idx]).strip(),
+        container_name=container,
     )
 
 
@@ -220,6 +241,8 @@ class ReconcileRunner:
     log_dir: Path = field(
         default_factory=lambda: Path.home() / ".local" / "state" / "beast-harness-reconcile"
     )
+    claim_timeout: float = DEFAULT_CLAIM_TIMEOUT_SECONDS
+    now: Callable[[], float] = time.time
 
     def _deploy_cmd(self, *, dry_run: bool) -> list[str]:
         cmd = [str(self.eudorus_root / DEPLOY_SCRIPT), "--environment", self.environment]
@@ -256,11 +279,41 @@ class ReconcileRunner:
         )
         return bool(running_id and model_id and running_id == model_id)
 
+    def model_image_revision(self, target: ModelTarget) -> str | None:
+        """The build revision baked into the local image the modeled reference resolves to."""
+        raw = self._inspect(
+            [
+                "docker",
+                "image",
+                "inspect",
+                "--format",
+                "{{json .Config.Env}}",
+                target.image_reference,
+            ]
+        )
+        try:
+            env = json.loads(raw) if raw else []
+        except ValueError:
+            return None
+        for item in env if isinstance(env, list) else []:
+            if isinstance(item, str) and item.startswith("BEAST_HARNESS_IMAGE_REVISION="):
+                value = item.split("=", 1)[1].strip().lower()
+                return value if _SHA_RE.match(value) else None
+        return None
+
     @staticmethod
     def _matches_request(target: ModelTarget, req: dict[str, Any]) -> bool:
-        return target.package_id == req.get("package_id") and target.image_reference == req.get(
-            "expected_image_reference"
-        )
+        if target.package_id != req.get("package_id"):
+            return False
+        if target.image_reference != req.get("expected_image_reference"):
+            return False
+        req_commit = req.get("source_commit") or ""
+        return not (target.source_commit and req_commit and target.source_commit != req_commit)
+
+    def _image_is_requested_build(self, target: ModelTarget, req: dict[str, Any]) -> bool:
+        """The local image behind the modeled tag must be the requested revision, so a stale
+        local tag can neither count as current nor be (re)deployed as the new build."""
+        return self.model_image_revision(target) == req.get("expected_image_revision")
 
     def _update(self, request_id: str, status: str, **detail: Any) -> None:
         self.client.call(
@@ -283,24 +336,63 @@ class ReconcileRunner:
         return False
 
     def _write_deploy_log(self, request_id: str, proc: subprocess.CompletedProcess) -> Path:
-        """Deploy output goes to a private file, never to this runner's stdout."""
+        """A structured summary only: exit status, sizes and digests of the deploy output.
+        The output itself is never stored or printed; rerun the deploy by hand to read it."""
+        import hashlib
+
+        if not _RECEIPT_ID_RE.match(request_id):
+            raise RunnerError("Refusing to log for an invalid request id.")
         self.log_dir.mkdir(parents=True, exist_ok=True)
         os.chmod(self.log_dir, 0o700)
-        path = self.log_dir / f"{request_id}.deploy.log"
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        path = self.log_dir / f"{request_id}.deploy.json"
+        summary = {"request_id": request_id, "deploy_rc": proc.returncode}
+        for stream in ("stdout", "stderr"):
+            data = (getattr(proc, stream) or "").encode("utf-8", "replace")
+            summary[f"{stream}_bytes"] = len(data)
+            summary[f"{stream}_sha256"] = hashlib.sha256(data).hexdigest()
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+        os.fchmod(fd, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(f"rc={proc.returncode}\n--- stdout ---\n{proc.stdout or ''}")
-            fh.write(f"\n--- stderr ---\n{proc.stderr or ''}")
+            json.dump(summary, fh, sort_keys=True)
         return path
 
+    def _fail_stale_claims(self) -> list[str]:
+        """A claimed request older than claim_timeout (runner crash, health timeout) blocks
+        every new request; fail it so the operator can request again."""
+        claimed = self.client.call("harness_ops_replacements", {"status": "claimed"})
+        failed: list[str] = []
+        for req in claimed.get("replacements") or []:
+            request_id = req.get("receipt_id")
+            if not isinstance(request_id, str) or not _RECEIPT_ID_RE.match(request_id):
+                continue
+            updated = req.get("updated_at")
+            try:
+                from datetime import datetime
+
+                age = self.now() - datetime.fromisoformat(str(updated)).timestamp()
+            except ValueError:
+                age = self.claim_timeout + 1
+            if age > self.claim_timeout:
+                if self.execute:
+                    self._update(request_id, "failed", reason="stale_claim")
+                failed.append(request_id)
+        return failed
+
     def run_once(self) -> dict[str, Any]:
+        stale = self._fail_stale_claims()
+        if stale:
+            self.log(json.dumps({"stale_claims": stale, "failed": self.execute}, sort_keys=True))
         pending = self.client.call("harness_ops_replacements", {"status": "pending"})
-        requests = pending.get("replacements") or []
+        requests = [
+            r
+            for r in pending.get("replacements") or []
+            if isinstance(r.get("receipt_id"), str) and _RECEIPT_ID_RE.match(r["receipt_id"])
+        ]
         if not requests:
             self.log("No pending replacement requests.")
-            return {"action": "none"}
+            return {"action": "none", "stale_claims": stale}
         req = requests[0]
-        request_id = str(req["receipt_id"])
+        request_id = req["receipt_id"]
         target = self.model_target()
         decision: dict[str, Any] = {
             "request_id": request_id,
@@ -309,6 +401,8 @@ class ReconcileRunner:
         }
         if not self._matches_request(target, req):
             decision["action"] = "superseded"
+        elif not self._image_is_requested_build(target, req):
+            decision["action"] = "image_revision_unavailable"
         elif self.runs_model_image(target):
             decision["action"] = "already_current"
         else:
@@ -318,12 +412,24 @@ class ReconcileRunner:
             self.log("Dry run: nothing changed (pass --execute to act).")
             return {**decision, "executed": False}
 
-        ident = {"package_id": target.package_id, "image_reference": target.image_reference}
-        if decision["action"] in {"superseded", "already_current"}:
-            self._update(request_id, decision["action"], **ident)
-            return {**decision, "executed": True, "status": decision["action"]}
+        if decision["action"] == "superseded":
+            self._update(request_id, "superseded", reason="model_moved")
+            return {**decision, "executed": True, "status": "superseded"}
+        if decision["action"] == "already_current":
+            self._update(request_id, "already_current")
+            return {**decision, "executed": True, "status": "already_current"}
+        if decision["action"] == "image_revision_unavailable":
+            # Build or pull the requested revision on this host first; deploying the stale
+            # local tag would change nothing.
+            self._update(request_id, "claimed")
+            self._update(request_id, "failed", reason="image_revision_unavailable")
+            return {**decision, "executed": True, "status": "failed"}
 
-        self._update(request_id, "claimed", **ident)
+        self._update(request_id, "claimed")
+        # Last look right before the mutation, to keep the window to the deploy minimal.
+        if not self._matches_request(self.model_target(), req):
+            self._update(request_id, "superseded", reason="model_moved")
+            return {**decision, "executed": True, "status": "superseded"}
         proc = self.run(
             self._deploy_cmd(dry_run=False),
             check=False,
@@ -335,22 +441,26 @@ class ReconcileRunner:
         if not self._wait_healthy():
             raise RunnerError(
                 f"Harness not healthy after deploy (rc={proc.returncode}); request "
-                f"{request_id} stays claimed for the operator to inspect ({log_path})."
+                f"{request_id} stays claimed until the stale-claim timeout ({log_path})."
             )
         # The container behind base_url changed (or was restored): start a new MCP session.
         self.client.connect()
+        reason: str | None
         if proc.returncode != 0:
-            status = "failed"
+            status, reason = "failed", "deploy_failed"
         else:
             # The deploy re-reads the model; confirm it deployed what this request asked for.
             after = self.model_target()
             if not self._matches_request(after, req):
-                status = "superseded"
-            elif self.runs_model_image(after):
-                status = "completed"
+                status, reason = "superseded", "model_moved"
+            elif self.runs_model_image(after) and self._image_is_requested_build(after, req):
+                status, reason = "completed", None
             else:
-                status = "failed"
-        self._update(request_id, status, deploy_rc=proc.returncode, **ident)
+                status, reason = "failed", "post_deploy_mismatch"
+        update: dict[str, Any] = {"deploy_rc": proc.returncode}
+        if reason:
+            update["reason"] = reason
+        self._update(request_id, status, **update)
         return {
             **decision,
             "executed": True,
@@ -381,6 +491,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     group.add_argument("--operator-token-stdin", action="store_true")
     group.add_argument("--operator-token-file")
     parser.add_argument("--execute", action="store_true", help="Act; default is a dry run.")
+    parser.add_argument(
+        "--claim-timeout-seconds", type=float, default=DEFAULT_CLAIM_TIMEOUT_SECONDS
+    )
     args = parser.parse_args(list(argv) if argv is not None else None)
 
     root = args.eudorus_root.resolve()
@@ -393,6 +506,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             environment=args.environment,
             base_url=args.base_url,
             execute=args.execute,
+            claim_timeout=args.claim_timeout_seconds,
         )
         result = runner.run_once()
     except RunnerError as exc:

@@ -117,7 +117,7 @@ def _package(
     package = {
         "package_id": "pkg-1",
         "status": status,
-        "source_commit": "c0ffee",
+        "source_commit": MODEL_SHA,
         "manifest_digest": "d1g3st",
         "target_graph_id": TARGET_GRAPH_ID,
         **(package_overrides or {}),
@@ -435,13 +435,13 @@ def test_replacement_request_lifecycle_and_single_open_request(tmp_path: Path):
     assert [r["receipt_id"] for r in pending] == [req_id]
     with pytest.raises(OperationsError, match="cannot move from pending to completed"):
         svc.update_replacement(request_id=req_id, status="completed")
-    svc.update_replacement(request_id=req_id, status="claimed", image_reference="img:new")
+    svc.update_replacement(request_id=req_id, status="claimed")
     done = svc.update_replacement(request_id=req_id, status="completed", deploy_rc=0)
     assert done["replacement"]["status"] == "completed"
     assert [h["to"] for h in done["replacement"]["history"]] == ["claimed", "completed"]
     assert done["replacement"]["history"][1]["deploy_rc"] == 0
-    with pytest.raises(OperationsError, match="not a valid image reference"):
-        svc.update_replacement(request_id=req_id, status="claimed", image_reference="op://x/y/z")
+    with pytest.raises(OperationsError, match="reason must be one of"):
+        svc.update_replacement(request_id=req_id, status="failed", reason="op://x/y/z")
     with pytest.raises(OperationsError):
         svc.update_replacement(request_id="../../etc/passwd", status="claimed")
 
@@ -452,7 +452,7 @@ def test_every_call_leaves_a_private_receipt_without_secrets(tmp_path: Path):
     with pytest.raises(OperationsError):
         svc.reconcile(mode=REF_A)  # caller input never lands in a receipt
     with pytest.raises(OperationsError):
-        svc.update_replacement(request_id=REF_B, status=REF_B_OLD, image_reference=REF_UNMODELED)
+        svc.update_replacement(request_id=REF_B, status=REF_B_OLD, reason=REF_UNMODELED)
     svc.receipts(limit=5)
     svc.record_denied(peer="100.1.2.3", reason="bad_bearer")
 
@@ -464,14 +464,18 @@ def test_every_call_leaves_a_private_receipt_without_secrets(tmp_path: Path):
         assert secret not in raw
     lines = [json.loads(line) for line in raw.splitlines()]
     assert [(r["tool"], r["outcome"]) for r in lines] == [
+        ("harness_reconcile", "applying"),  # write-ahead, before anything changes
         ("harness_reconcile", "ok"),
         ("harness_reconcile", "error"),
         ("harness_ops_update_replacement", "error"),
         ("harness_ops_receipts", "ok"),
-        ("ops_endpoint", "denied"),
     ]
-    assert lines[1]["mode"] == "invalid"
-    assert lines[2]["request_id"] == "invalid" and lines[2]["status"] == "invalid"
+    assert lines[0]["for_receipt_id"] == lines[1]["receipt_id"]
+    assert lines[2]["mode"] == "invalid"
+    assert lines[3]["request_id"] == "invalid" and lines[3]["status"] == "invalid"
+    denied_file = tmp_path / "ops" / "denied.jsonl"
+    assert stat.S_IMODE(denied_file.stat().st_mode) == 0o600
+    assert json.loads(denied_file.read_text())["outcome"] == "denied"
     metrics = "\n".join(svc.prometheus_lines())
     assert 'beast_harness_ops_calls_recent{tool="harness_reconcile",outcome="ok"} 1' in metrics
 
@@ -572,7 +576,8 @@ def test_ops_endpoint_is_operator_only_and_separate_from_requester_mcp(tmp_path:
             {**_MCP_HEADERS, "Authorization": "Bearer nope"},
         ):
             assert client.post("/ops/mcp", json=_INIT, headers=headers).status_code == 401
-        denied = [r for r in svc.ledger.recent(10) if r["outcome"] == "denied"]
+        denied = svc.ledger.recent_denied(10)
+        assert not [r for r in svc.ledger.recent(50) if r["outcome"] == "denied"]
         assert sorted(r["reason"] for r in denied) == ["bad_bearer", "bad_bearer", "missing_bearer"]
         # Non-ASCII bearers are a plain mismatch, not a server error.
         weird = {**_MCP_HEADERS, "Authorization": b"Bearer \xc3\xa9\xff"}
@@ -647,8 +652,8 @@ def _load_runner():
 
 
 class _FakeOpsClient:
-    def __init__(self, pending: list[dict[str, Any]]) -> None:
-        self.pending = pending
+    def __init__(self, pending: list[dict[str, Any]], claimed: list[dict[str, Any]] = ()) -> None:
+        self.by_status = {"pending": list(pending), "claimed": list(claimed)}
         self.calls: list[tuple[str, dict[str, Any]]] = []
         self.connects = 0
 
@@ -658,8 +663,11 @@ class _FakeOpsClient:
     def call(self, tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
         self.calls.append((tool, arguments))
         if tool == "harness_ops_replacements":
-            return {"ok": True, "replacements": self.pending}
+            return {"ok": True, "replacements": self.by_status.get(arguments["status"], [])}
         return {"ok": True}
+
+    def updates(self) -> list[dict[str, Any]]:
+        return [a for t, a in self.calls if t == "harness_ops_update_replacement"]
 
 
 def _fake_run(
@@ -669,6 +677,7 @@ def _fake_run(
     *,
     image_ids: dict[str, str] | None = None,
     model_after: str | None = None,
+    image_revisions: dict[str, str] | None = None,
 ):
     """Fake subprocess: deploy dry-run, docker inspect by immutable id, and the real deploy."""
     log: list[list[str]] = []
@@ -678,11 +687,16 @@ def _fake_run(
         "img:newer": "sha256:newer",
         "img:old": "sha256:old",
     }
+    revisions = image_revisions or {"img:new": REV_NEW, "img:newer": REV_NEWER}
 
     def run(cmd, **kwargs):
         log.append(list(cmd))
         if cmd[:3] == ["docker", "container", "inspect"]:
             return subprocess.CompletedProcess(cmd, 0, stdout=state["running"] + "\n", stderr="")
+        if cmd[:3] == ["docker", "image", "inspect"] and "{{json .Config.Env}}" in cmd:
+            ref = cmd[-1]
+            env = [f"BEAST_HARNESS_IMAGE_REVISION={revisions[ref]}"] if ref in revisions else []
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(env), stderr="")
         if cmd[:3] == ["docker", "image", "inspect"]:
             ref = cmd[-1]
             if ref in ids:
@@ -692,7 +706,7 @@ def _fake_run(
             image = model_after if (state["deployed"] and model_after) else model_image
             out = json.dumps(
                 {
-                    "receipt": {"package_id": "pkg-1", "source_commit": "c0ffee"},
+                    "receipt": {"package_id": "pkg-1", "source_commit": MODEL_SHA},
                     "docker_run_args": ["docker", "run", "-d", "--name", "harness", image],
                 }
             )
@@ -706,12 +720,19 @@ def _fake_run(
     return run, log
 
 
-def _request(image: str = "img:new") -> dict[str, Any]:
+REV_NEW = "1" * 40
+REV_NEWER = "2" * 40
+
+
+def _request(image: str = "img:new", revision: str = REV_NEW, **extra: Any) -> dict[str, Any]:
     return {
         "receipt_id": "ops-" + "a" * 20,
         "package_id": "pkg-1",
+        "source_commit": MODEL_SHA,
         "expected_image_reference": image,
+        "expected_image_revision": revision,
         "status": "pending",
+        **extra,
     }
 
 
@@ -741,7 +762,7 @@ def test_runner_dry_run_decides_without_changing_anything(
     result = runner.run_once()
     assert result["action"] == expected
     assert result["executed"] is False
-    assert [c[0] for c in client.calls] == ["harness_ops_replacements"]
+    assert [c[0] for c in client.calls] == ["harness_ops_replacements"] * 2
     assert all("--dry-run" in c or c[0] == "docker" for c in log)
 
 
@@ -786,9 +807,9 @@ def test_runner_execute_claims_deploys_through_eudorus_path_and_records_outcome(
             "production",
         ]
     ]
-    updates = [a for t, a in client.calls if t == "harness_ops_update_replacement"]
+    updates = client.updates()
     assert [u["status"] for u in updates] == ["claimed", "completed"]
-    assert updates[1]["deploy_rc"] == 0 and "note" not in updates[1]
+    assert updates[1] == {"request_id": "ops-" + "a" * 20, "status": "completed", "deploy_rc": 0}
     assert client.connects == 1
     log_file = Path(result["deploy_log"])
     assert stat.S_IMODE(log_file.stat().st_mode) == 0o600
@@ -845,15 +866,16 @@ def test_runner_mcp_body_parser_handles_sse_and_json():
     assert runner_mod._parse_mcp_body(b'{"id":1,"result":{}}', "application/json")["id"] == 1
 
 
-def test_every_denied_call_is_receipted_and_the_ledger_rotates(tmp_path: Path):
+def test_every_denied_call_is_receipted_in_its_own_rotating_ledger(tmp_path: Path):
     svc, _, _ = _service(tmp_path)
     svc.ledger._max_bytes = 2_000
     for _ in range(60):
         svc.record_denied(peer="p1", reason="bad_bearer")
-    files = sorted(p.name for p in (tmp_path / "ops").glob("receipts*.jsonl"))
-    assert "receipts.jsonl" in files and "receipts.1.jsonl" in files
-    total = sum(len(p.read_text().splitlines()) for p in (tmp_path / "ops").glob("receipts*.jsonl"))
-    assert total == 60
+    files = sorted(p.name for p in (tmp_path / "ops").glob("denied*.jsonl"))
+    assert "denied.jsonl" in files and "denied.1.jsonl" in files
+    # Denials never touch the operator receipt ledger.
+    assert not (tmp_path / "ops" / "receipts.jsonl").exists()
+    assert len(svc.ledger.recent_denied(200)) >= 1
     assert svc.record_denied(peer="p1", reason=REF_A)["reason"] == "invalid"
 
 
@@ -914,3 +936,125 @@ async def test_disabled_drivers_reserve_endpoint_ids_and_refuse_followups(tmp_pa
     sub._ledger.assert_followup_allowed = lambda _sid: _Session()  # type: ignore[method-assign]
     with pytest.raises(CapabilityValidationError, match="disabled by the operator"):
         await sub.send(session_id="bh-x", prompt="hi")
+
+
+def test_runner_stale_local_tag_is_neither_current_nor_deployed(tmp_path: Path):
+    runner_mod = _load_runner()
+    # The modeled tag still points at an old local build: same id as the running container,
+    # but its baked revision is not the requested one.
+    client = _FakeOpsClient([_request()])
+    run, log = _fake_run("img:new", "sha256:new", image_revisions={"img:new": "9" * 40})
+    runner = runner_mod.ReconcileRunner(
+        client=client,
+        eudorus_root=tmp_path,
+        environment="production",
+        base_url="http://127.0.0.1:1",
+        execute=True,
+        run=run,
+        log=lambda _m: None,
+        log_dir=tmp_path / "logs",
+    )
+    result = runner.run_once()
+    assert result["action"] == "image_revision_unavailable"
+    assert [u["status"] for u in client.updates()] == ["claimed", "failed"]
+    assert client.updates()[1]["reason"] == "image_revision_unavailable"
+    assert not [c for c in log if c[0].endswith("deploy.sh") and "--dry-run" not in c]
+
+
+def test_runner_fails_stale_claims_only_after_the_timeout(tmp_path: Path):
+    from datetime import datetime
+
+    runner_mod = _load_runner()
+    old = _request(status="claimed", updated_at="2026-01-01T00:00:00+00:00")
+    fresh = dict(old, receipt_id="ops-" + "b" * 20, updated_at="2026-12-18T00:00:00+00:00")
+    client = _FakeOpsClient([], claimed=[old, fresh])
+    run, _ = _fake_run("img:new", "sha256:old")
+    runner = runner_mod.ReconcileRunner(
+        client=client,
+        eudorus_root=tmp_path,
+        environment="production",
+        base_url="http://127.0.0.1:1",
+        execute=True,
+        run=run,
+        log=lambda _m: None,
+        now=lambda: datetime.fromisoformat("2026-12-18T00:10:00+00:00").timestamp(),
+    )
+    result = runner.run_once()
+    assert result["stale_claims"] == ["ops-" + "a" * 20]
+    assert client.updates() == [
+        {"request_id": "ops-" + "a" * 20, "status": "failed", "reason": "stale_claim"}
+    ]
+
+
+def test_runner_deploy_log_is_a_summary_without_output(tmp_path: Path):
+    runner_mod = _load_runner()
+    client = _FakeOpsClient([_request()])
+    run, _ = _fake_run("img:new", "sha256:old")
+    runner = runner_mod.ReconcileRunner(
+        client=client,
+        eudorus_root=tmp_path,
+        environment="production",
+        base_url="http://127.0.0.1:1",
+        execute=True,
+        run=run,
+        log=lambda _m: None,
+        log_dir=tmp_path / "logs",
+    )
+    runner._wait_healthy = lambda: True  # type: ignore[method-assign]
+    result = runner.run_once()
+    text = Path(result["deploy_log"]).read_text()
+    assert "op://" not in text and json.loads(text)["deploy_rc"] == 0
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"manifest_digest": REF_A},
+        {"package_id": "op://vault/item/field"},
+        {"source_commit": "not-a-sha"},
+    ],
+)
+def test_model_identity_fields_are_validated_before_reaching_receipts(tmp_path: Path, overrides):
+    svc, _, _ = _service(tmp_path, _package(package_overrides=overrides))
+    with pytest.raises(OperationsError):
+        svc.reconcile()
+    assert "op://" not in (tmp_path / "ops" / "receipts.jsonl").read_text()
+
+
+def test_image_reference_is_validated_at_extraction():
+    with pytest.raises(OperationsError, match="imageReference"):
+        extract_deployment_contract(_active(_package(image_reference="op://vault/item/field")))
+
+
+def test_schema_invalid_replacement_records_count_as_open(tmp_path: Path):
+    svc, _, _ = _service(tmp_path)
+    (tmp_path / "ops" / "replacement-requests" / ("ops-" + "c" * 20 + ".json")).write_text("{}")
+    assert svc.ledger.has_open_replacement() is True
+    with pytest.raises(OperationsError, match="already open"):
+        svc.reconcile(mode="report", request_replacement=True)
+
+
+def test_malformed_and_unknown_ops_calls_are_receipted(tmp_path: Path):
+    svc, _, sub = _service(tmp_path)
+    app = build_streamable_http_app(
+        sub,
+        auth_token=REQUESTER,
+        operator_token=OPERATOR,
+        ops_service=svc,
+        allowed_hosts=["testserver"],
+    )
+    with TestClient(app) as client:
+        headers = _session(client, "/ops/mcp", OPERATOR)
+        unknown = _call(client, "/ops/mcp", headers, "harness_discover", {})
+        assert unknown.get("ok") is not True
+        bad_types = _call(client, "/ops/mcp", headers, "harness_ops_receipts", {"limit": "x"})
+        assert bad_types["ok"] is False
+        missing = _call(client, "/ops/mcp", headers, "harness_ops_update_replacement", {})
+        assert missing["ok"] is False
+        raw = client.post("/ops/mcp", content=b"{not json", headers=headers)
+        assert raw.status_code >= 400
+    outcomes = [(r["tool"], r["outcome"], r.get("reason")) for r in svc.ledger.recent(20)]
+    assert ("ops_endpoint", "error", "unknown_tool") in outcomes
+    assert ("ops_endpoint", "error", "malformed_request") in outcomes
+    assert ("harness_ops_receipts", "error", None) in outcomes
+    assert ("harness_ops_update_replacement", "error", None) in outcomes

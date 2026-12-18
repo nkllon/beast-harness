@@ -54,11 +54,18 @@ _ENV_VAR_RE = re.compile(r"^BEAST_HARNESS_OP_REF_[A-Z0-9_]+$")
 _SESSION_ID_RE = re.compile(r"^[A-Za-z0-9._:/-]{1,128}$")
 _SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 _RECEIPT_ID_RE = re.compile(r"^ops-[0-9a-f]{20}$")
+# Identity fields copied into receipts: no "/", so no op:// reference can ever pass.
+_IDENT_RE = re.compile(r"^[A-Za-z0-9._:-]{1,200}$")
+_COMMIT_RE = re.compile(r"^[0-9a-f]{7,64}$")
+_IMAGE_REF_RE = re.compile(
+    r"^[a-z0-9][a-z0-9._/-]{0,200}(:[A-Za-z0-9._-]{1,128})?(@sha256:[0-9a-f]{64})?$"
+)
 _MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 _RECENT_TAIL_BYTES = 512 * 1024
 _RECEIPT_GENERATIONS = 8
 _METRICS_CACHE_SECONDS = 15.0
 _DENY_REASONS = frozenset({"missing_bearer", "bad_bearer"})
+_REJECT_REASONS = frozenset({"unknown_tool", "invalid_arguments", "malformed_request"})
 
 # Container-level contract fields the process cannot observe from inside the container.
 # The deploy path applies them and its verifier checks them on the host.
@@ -280,8 +287,13 @@ class ModelOpsDeploymentReader:
             raise OperationsError("ModelOps returned a package for a different target graph.")
         for key in ("package_id", "manifest_digest"):
             value = package.get(key)
-            if not isinstance(value, str) or not value.strip():
+            if not isinstance(value, str) or not _IDENT_RE.match(value):
                 raise OperationsError(f"ModelOps semantic package carries no valid {key}.")
+        commit = package.get("source_commit")
+        if commit not in (None, "") and (
+            not isinstance(commit, str) or not _COMMIT_RE.match(commit)
+        ):
+            raise OperationsError("ModelOps semantic package carries an invalid source_commit.")
         if not isinstance(bindings, list):
             raise OperationsError("ModelOps semantic package has an unexpected shape.")
         return ActivePackage(
@@ -384,6 +396,8 @@ def extract_deployment_contract(active: ActivePackage) -> DeploymentContract:
         raise OperationsError("Active deployment contract declares no enabled drivers.")
 
     image_reference = _one(index, PLAN_NODE, "imageReference")
+    if not _IMAGE_REF_RE.match(image_reference):
+        raise OperationsError("bhzd:imageReference is not a valid image reference.")
     image_revision = _one(index, PLAN_NODE, "imageRevision").lower()
     if not _SHA_RE.match(image_revision):
         raise OperationsError("bhzd:imageRevision must be a full 40-hex commit SHA.")
@@ -398,11 +412,21 @@ def extract_deployment_contract(active: ActivePackage) -> DeploymentContract:
             host_fields.append((local, _one(index, PLAN_NODE, local)))
 
     pkg = active.package
-    source_commit = pkg.get("source_commit")
+    package_id, manifest_digest = pkg.get("package_id"), pkg.get("manifest_digest")
+    source_commit = pkg.get("source_commit") or ""
+    if not (
+        isinstance(package_id, str)
+        and _IDENT_RE.match(package_id)
+        and isinstance(manifest_digest, str)
+        and _IDENT_RE.match(manifest_digest)
+        and isinstance(source_commit, str)
+        and (source_commit == "" or _COMMIT_RE.match(source_commit))
+    ):
+        raise OperationsError("Active deployment package identity is invalid.")
     return DeploymentContract(
-        package_id=str(pkg["package_id"]).strip(),
-        source_commit=source_commit.strip() if isinstance(source_commit, str) else "",
-        manifest_digest=str(pkg["manifest_digest"]).strip(),
+        package_id=package_id,
+        source_commit=source_commit,
+        manifest_digest=manifest_digest,
         image_reference=image_reference,
         image_revision=image_revision,
         vault_name=plan_vault,
@@ -613,6 +637,70 @@ def new_receipt_id() -> str:
     return f"ops-{uuid.uuid4().hex[:20]}"
 
 
+def _require_request_schema(record: Any, stem: str) -> None:
+    """A replacement record is trusted only if every field it carries is well formed."""
+    if not isinstance(record, dict):
+        raise OperationsError("not an object")
+    checks = (
+        record.get("receipt_id") == stem and bool(_RECEIPT_ID_RE.match(stem)),
+        record.get("status") in REPLACEMENT_STATES,
+        isinstance(record.get("package_id"), str) and _IDENT_RE.match(record["package_id"]),
+        isinstance(record.get("manifest_digest"), str)
+        and _IDENT_RE.match(record["manifest_digest"]),
+        isinstance(record.get("expected_image_reference"), str)
+        and _IMAGE_REF_RE.match(record["expected_image_reference"]),
+        isinstance(record.get("expected_image_revision"), str)
+        and _SHA_RE.match(record["expected_image_revision"]),
+        isinstance(record.get("history"), list),
+    )
+    if not all(checks):
+        raise OperationsError("replacement record failed schema validation")
+
+
+def _rotate(path: Path, *, max_bytes: int, generations: int) -> None:
+    """Size-based rotation: path -> path.1 -> ... -> path.<generations> (then dropped)."""
+    try:
+        size = path.stat().st_size
+    except FileNotFoundError:
+        return
+    if size < max_bytes:
+        return
+    stem, suffix = path.stem, path.suffix
+    (path.parent / f"{stem}.{generations}{suffix}").unlink(missing_ok=True)
+    for gen in range(generations - 1, 0, -1):
+        src = path.parent / f"{stem}.{gen}{suffix}"
+        if src.exists():
+            os.replace(src, path.parent / f"{stem}.{gen + 1}{suffix}")
+    os.replace(path, path.parent / f"{stem}.1{suffix}")
+
+
+def _tail_records(path: Path, limit: int) -> list[dict[str, Any]]:
+    """Newest-first records from the tail of a JSONL file (receipts are small)."""
+    limit = max(1, min(int(limit), 200))
+    try:
+        fh = path.open("rb")
+    except FileNotFoundError:
+        return []
+    with fh:
+        size = fh.seek(0, os.SEEK_END)
+        start = max(0, size - _RECENT_TAIL_BYTES)
+        fh.seek(start)
+        if start > 0:
+            fh.readline()  # skip the partial first line
+        tail = fh.read()
+    out: list[dict[str, Any]] = []
+    for raw in reversed(tail.decode("utf-8", errors="replace").splitlines()):
+        try:
+            record = json.loads(raw)
+        except ValueError:
+            continue
+        if isinstance(record, dict):
+            out.append(record)
+        if len(out) >= limit:
+            break
+    return out
+
+
 class OpsReceiptLedger:
     """Append-only JSONL receipts plus the replacement-request state machine (0600 files)."""
 
@@ -621,8 +709,12 @@ class OpsReceiptLedger:
         self._root = ensure_directory(Path(root))
         os.chmod(self._root, 0o700)
         self._receipts = self._root / "receipts.jsonl"
+        self._denied = self._root / "denied.jsonl"
         self._requests = ensure_directory(self._root / "replacement-requests")
         self._lock = threading.Lock()
+        # Unauthenticated denials go to their own file and lock: a flood of them can never
+        # rotate operator receipts away or hold up operator calls.
+        self._denied_lock = threading.Lock()
 
     @property
     def root(self) -> Path:
@@ -643,44 +735,28 @@ class OpsReceiptLedger:
                 os.close(fd)
         return body
 
+    def append_denied(self, receipt: Mapping[str, Any]) -> dict[str, Any]:
+        body = {"created_at": _now_iso(), **receipt}
+        line = json.dumps(body, sort_keys=True, separators=(",", ":"), default=str) + "\n"
+        with self._denied_lock:
+            _rotate(self._denied, max_bytes=self._max_bytes // 2, generations=4)
+            fd = os.open(self._denied, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+            try:
+                _write_all(fd, line.encode("utf-8"))
+            finally:
+                os.close(fd)
+        return body
+
+    def recent_denied(self, limit: int = 20) -> list[dict[str, Any]]:
+        with self._denied_lock:
+            return _tail_records(self._denied, limit)
+
     def _rotate_if_needed(self) -> None:
-        """Bound disk use: keep receipts.jsonl plus _RECEIPT_GENERATIONS rotated files."""
-        try:
-            size = self._receipts.stat().st_size
-        except FileNotFoundError:
-            return
-        if size < self._max_bytes:
-            return
-        oldest = self._root / f"receipts.{_RECEIPT_GENERATIONS}.jsonl"
-        oldest.unlink(missing_ok=True)
-        for gen in range(_RECEIPT_GENERATIONS - 1, 0, -1):
-            src = self._root / f"receipts.{gen}.jsonl"
-            if src.exists():
-                os.replace(src, self._root / f"receipts.{gen + 1}.jsonl")
-        os.replace(self._receipts, self._root / "receipts.1.jsonl")
+        _rotate(self._receipts, max_bytes=self._max_bytes, generations=_RECEIPT_GENERATIONS)
 
     def recent(self, limit: int = 20) -> list[dict[str, Any]]:
-        limit = max(1, min(int(limit), 200))
-        if not self._receipts.exists():
-            return []
-        with self._lock, self._receipts.open("rb") as fh:
-            # Receipts are small; the tail holds far more than 200 of them.
-            size = fh.seek(0, os.SEEK_END)
-            start = max(0, size - _RECENT_TAIL_BYTES)
-            fh.seek(start)
-            tail = fh.read()
-        lines = tail.decode("utf-8", errors="replace").splitlines()
-        if start > 0 and lines:
-            lines = lines[1:]  # first line may be cut
-        out: list[dict[str, Any]] = []
-        for raw in reversed(lines):
-            try:
-                out.append(json.loads(raw))
-            except ValueError:
-                continue
-            if len(out) >= limit:
-                break
-        return out
+        with self._lock:
+            return _tail_records(self._receipts, limit)
 
     def outcome_counts(self) -> dict[tuple[str, str], int]:
         counts: dict[tuple[str, str], int] = {}
@@ -719,9 +795,8 @@ class OpsReceiptLedger:
         for path in sorted(self._requests.glob("ops-*.json")):
             try:
                 record = json.loads(path.read_text(encoding="utf-8"))
-                if not isinstance(record, dict):
-                    raise ValueError("not an object")
-            except (OSError, ValueError):
+                _require_request_schema(record, path.stem)
+            except (OSError, ValueError, OperationsError):
                 # Unreadable requests count as open, so the single-open guard fails closed.
                 record = {"receipt_id": path.stem, "status": "unreadable"}
             out.append(record)
@@ -749,7 +824,8 @@ class OpsReceiptLedger:
                 raise OperationsError("Unknown replacement request id.")
             try:
                 record = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
+                _require_request_schema(record, receipt_id)
+            except (OSError, ValueError, OperationsError):
                 raise OperationsError("Replacement request is unreadable.") from None
             current = str(record.get("status"))
             if new_status not in _REPLACEMENT_TRANSITIONS.get(current, frozenset()):
@@ -765,20 +841,21 @@ class OpsReceiptLedger:
         return record
 
 
-_IMAGE_REF_RE = re.compile(
-    r"^[a-z0-9][a-z0-9._/-]{0,200}(:[A-Za-z0-9._-]{1,128})?(@sha256:[0-9a-f]{64})?$"
+REPLACEMENT_REASONS = frozenset(
+    {
+        "deploy_failed",
+        "health_timeout",
+        "image_revision_unavailable",
+        "model_moved",
+        "post_deploy_mismatch",
+        "stale_claim",
+    }
 )
-_PACKAGE_ID_RE = re.compile(r"^[A-Za-z0-9._:/-]{1,200}$")
 
 
-def replacement_detail(
-    *,
-    deploy_rc: Any = None,
-    image_reference: Any = None,
-    package_id: Any = None,
-) -> dict[str, Any]:
-    """Structured, allowlisted detail for a replacement transition. No free text is stored,
-    so nothing pasted by mistake (a token, an op:// reference) can reach a receipt."""
+def replacement_detail(*, deploy_rc: Any = None, reason: Any = None) -> dict[str, Any]:
+    """Structured, allowlisted detail for a replacement transition. No free text and no
+    caller-supplied identity is stored: identity comes from the stored request."""
     detail: dict[str, Any] = {}
     if deploy_rc is not None:
         if (
@@ -788,14 +865,10 @@ def replacement_detail(
         ):
             raise OperationsError("deploy_rc must be an integer exit status.")
         detail["deploy_rc"] = deploy_rc
-    if image_reference is not None:
-        if not isinstance(image_reference, str) or not _IMAGE_REF_RE.match(image_reference):
-            raise OperationsError("image_reference is not a valid image reference.")
-        detail["image_reference"] = image_reference
-    if package_id is not None:
-        if not isinstance(package_id, str) or not _PACKAGE_ID_RE.match(package_id):
-            raise OperationsError("package_id is not a valid package id.")
-        detail["package_id"] = package_id
+    if reason is not None:
+        if not isinstance(reason, str) or reason not in REPLACEMENT_REASONS:
+            raise OperationsError(f"reason must be one of {sorted(REPLACEMENT_REASONS)}.")
+        detail["reason"] = reason
     return detail
 
 
@@ -869,20 +942,24 @@ class ReconcileService:
     def reconcile(
         self,
         *,
-        mode: str = "report",
-        request_replacement: bool = False,
+        mode: Any = "report",
+        request_replacement: Any = False,
         peer: str | None = None,
     ) -> dict[str, Any]:
         receipt_id = new_receipt_id()
         receipt = self._base_receipt("harness_reconcile", receipt_id, peer)
         receipt.update(
             mode=mode if mode in RECONCILE_MODES else "invalid",
-            request_replacement=bool(request_replacement),
+            request_replacement=(
+                request_replacement if isinstance(request_replacement, bool) else "invalid"
+            ),
         )
         actions: list[dict[str, Any]] = []
         try:
             if mode not in RECONCILE_MODES:
                 raise OperationsError(f"mode must be one of {list(RECONCILE_MODES)}.")
+            if not isinstance(request_replacement, bool):
+                raise OperationsError("request_replacement must be a boolean.")
             if self._reader is None:
                 raise OperationsNotConfiguredError(
                     "ModelOps reader not configured (BEAST_HARNESS_MODELOPS_URL, "
@@ -904,10 +981,10 @@ class ReconcileService:
                 image_status = next(
                     (d["status"] for d in drift if d["field"] == "imageRevision"), "unverifiable"
                 )
-                needs_replace = image_status in {"drift", "unverifiable"} or any(
-                    d["category"] == "replace" and d["status"] in {"drift", "missing"}
-                    for d in drift
-                )
+                # Only the image is replaced. A modeled driver missing from the image is
+                # reported but does not trigger a replacement: if the image already matches
+                # the model, replacing it again would loop without changing anything.
+                needs_replace = image_status in {"drift", "unverifiable"}
                 # Refuse before mutating anything: a reconcile either does all it was asked
                 # or nothing.
                 if request_replacement and needs_replace and self.ledger.has_open_replacement():
@@ -915,6 +992,16 @@ class ReconcileService:
                         "A replacement request is already open; nothing was applied."
                     )
                 if mode == "apply":
+                    # Write-ahead: the intent is on disk before anything changes.
+                    self.ledger.append(
+                        {
+                            **self._base_receipt("harness_reconcile", new_receipt_id(), peer),
+                            "outcome": "applying",
+                            "for_receipt_id": receipt_id,
+                            "package_id": contract.package_id,
+                            "drift_digest": receipt["drift_digest"],
+                        }
+                    )
                     actions = apply_in_place(contract, self._substrate, secrets)
                     receipt["actions"] = actions
                     drift_after = compute_drift(
@@ -978,10 +1065,12 @@ class ReconcileService:
             self.ledger.append(receipt)
             raise
 
-    def receipts(self, *, limit: int = 20, peer: str | None = None) -> dict[str, Any]:
+    def receipts(self, *, limit: Any = 20, peer: str | None = None) -> dict[str, Any]:
         receipt_id = new_receipt_id()
         base = self._base_receipt("harness_ops_receipts", receipt_id, peer)
         try:
+            if isinstance(limit, bool) or not isinstance(limit, int):
+                raise OperationsError("limit must be an integer.")
             items = self.ledger.recent(limit)
         except Exception as exc:
             self.ledger.append({**base, "outcome": "error", **_safe_error(exc)})
@@ -989,7 +1078,7 @@ class ReconcileService:
         self.ledger.append({**base, "outcome": "ok"})
         return {"receipt_id": receipt_id, "receipts": items}
 
-    def replacements(self, *, status: str | None = None, peer: str | None = None) -> dict[str, Any]:
+    def replacements(self, *, status: Any = None, peer: str | None = None) -> dict[str, Any]:
         receipt_id = new_receipt_id()
         base = self._base_receipt("harness_ops_replacements", receipt_id, peer)
         try:
@@ -999,29 +1088,32 @@ class ReconcileService:
         except Exception as exc:
             self.ledger.append({**base, "outcome": "error", **_safe_error(exc)})
             raise
-        self.ledger.append({**base, "outcome": "ok", "status": status})
+        self.ledger.append({**base, "outcome": "ok", "status": status or "any"})
         return {"receipt_id": receipt_id, "replacements": items}
 
     def update_replacement(
         self,
         *,
-        request_id: str,
-        status: str,
-        deploy_rc: int | None = None,
-        image_reference: str | None = None,
-        package_id: str | None = None,
+        request_id: Any,
+        status: Any,
+        deploy_rc: Any = None,
+        reason: Any = None,
         peer: str | None = None,
     ) -> dict[str, Any]:
         receipt_id = new_receipt_id()
         receipt = {
             **self._base_receipt("harness_ops_update_replacement", receipt_id, peer),
-            "request_id": request_id if _RECEIPT_ID_RE.match(str(request_id)) else "invalid",
+            "request_id": (
+                request_id
+                if isinstance(request_id, str) and _RECEIPT_ID_RE.match(request_id)
+                else "invalid"
+            ),
             "status": status if status in REPLACEMENT_STATES else "invalid",
         }
         try:
-            detail = replacement_detail(
-                deploy_rc=deploy_rc, image_reference=image_reference, package_id=package_id
-            )
+            if not isinstance(request_id, str) or not isinstance(status, str):
+                raise OperationsError("request_id and status must be strings.")
+            detail = replacement_detail(deploy_rc=deploy_rc, reason=reason)
             receipt.update(detail)
             record = self.ledger.transition_replacement(request_id, status, detail=detail)
         except Exception as exc:
@@ -1032,9 +1124,19 @@ class ReconcileService:
         self.ledger.append(receipt)
         return {"receipt_id": receipt_id, "replacement": record}
 
-    def record_denied(self, *, peer: str | None, reason: str) -> dict[str, Any]:
-        """Receipt every denied /ops call. Disk use is bounded by ledger rotation."""
+    def record_call_rejected(self, *, peer: str | None, reason: str) -> dict[str, Any]:
+        """Receipt an authenticated /ops call the tools never saw (unknown tool, bad JSON)."""
         return self.ledger.append(
+            {
+                **self._base_receipt("ops_endpoint", new_receipt_id(), peer),
+                "outcome": "error",
+                "reason": reason if reason in _REJECT_REASONS else "invalid",
+            }
+        )
+
+    def record_denied(self, *, peer: str | None, reason: str) -> dict[str, Any]:
+        """Receipt every denied /ops call, in the separate denied ledger (bounded by rotation)."""
+        return self.ledger.append_denied(
             {
                 **self._base_receipt("ops_endpoint", new_receipt_id(), peer),
                 "caller": "unauthenticated",

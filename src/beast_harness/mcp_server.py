@@ -430,8 +430,8 @@ def build_ops_mcp_server(service: ReconcileService):
 
     @ops.tool()
     async def harness_reconcile(
-        mode: str = "report",
-        request_replacement: bool = False,
+        mode: Any = "report",
+        request_replacement: Any = False,
     ) -> str:
         """Compare the running harness with its active ModelOps deployment model.
 
@@ -450,25 +450,24 @@ def build_ops_mcp_server(service: ReconcileService):
         )
 
     @ops.tool()
-    async def harness_ops_receipts(limit: int = 20) -> str:
+    async def harness_ops_receipts(limit: Any = 20) -> str:
         """Most recent operator receipts, newest first (names, ids and digests only)."""
         return await asyncio.to_thread(_run, service.receipts, _OPS_PEER.get(), limit=limit)
 
     @ops.tool()
-    async def harness_ops_replacements(status: str | None = None) -> str:
+    async def harness_ops_replacements(status: Any = None) -> str:
         """Container replacement requests, optionally filtered by status."""
         return await asyncio.to_thread(_run, service.replacements, _OPS_PEER.get(), status=status)
 
     @ops.tool()
     async def harness_ops_update_replacement(
-        request_id: str,
-        status: str,
-        deploy_rc: int | None = None,
-        image_reference: str | None = None,
-        package_id: str | None = None,
+        request_id: Any = None,
+        status: Any = None,
+        deploy_rc: Any = None,
+        reason: Any = None,
     ) -> str:
         """Advance a replacement request (claimed, completed, failed, superseded,
-        already_current) with structured detail only. Used by the zane host runner."""
+        already_current) with an optional deploy_rc and reason. Used by the zane host runner."""
         return await asyncio.to_thread(
             _run,
             service.update_replacement,
@@ -476,11 +475,65 @@ def build_ops_mcp_server(service: ReconcileService):
             request_id=request_id,
             status=status,
             deploy_rc=deploy_rc,
-            image_reference=image_reference,
-            package_id=package_id,
+            reason=reason,
         )
 
     return ops
+
+
+# Parameters are typed Any on purpose: argument validation happens in the service, so a
+# malformed call still produces a receipt instead of failing before any handler runs.
+OPS_TOOL_NAMES = frozenset(
+    {
+        "harness_reconcile",
+        "harness_ops_receipts",
+        "harness_ops_replacements",
+        "harness_ops_update_replacement",
+    }
+)
+_MAX_OPS_BODY = 1024 * 1024
+
+
+class _BodyTooLarge(Exception):
+    pass
+
+
+async def _read_body(receive: Any) -> bytes | None:
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        message = await receive()
+        if message.get("type") == "http.disconnect":
+            return None
+        body = message.get("body", b"")
+        total += len(body)
+        if total > _MAX_OPS_BODY:
+            raise _BodyTooLarge
+        chunks.append(body)
+        if not message.get("more_body", False):
+            return b"".join(chunks)
+
+
+def _rejection_reason(body: bytes) -> str | None:
+    """Why the ops tools would never see this request (None when they will)."""
+    if not body.strip():
+        return None
+    try:
+        decoded = json.loads(body)
+    except ValueError:
+        return "malformed_request"
+    messages = decoded if isinstance(decoded, list) else [decoded]
+    for message in messages:
+        if not isinstance(message, dict):
+            return "malformed_request"
+        if message.get("method") != "tools/call":
+            continue
+        params = message.get("params")
+        if not isinstance(params, dict) or params.get("name") not in OPS_TOOL_NAMES:
+            return "unknown_tool"
+        if not isinstance(params.get("arguments", {}), dict):
+            return "invalid_arguments"
+    return None
 
 
 def _bearer_from_scope(scope: dict[str, Any]) -> str:
@@ -691,9 +744,42 @@ class _BearerAuthAndHealthASGI:
                 extra=((b"www-authenticate", b"Bearer"),),
             )
             return
+        replay_receive = receive
+        if scope.get("method") == "POST":
+            try:
+                body = await _read_body(receive)
+            except _BodyTooLarge:
+                if self._ops_service is not None:
+                    await asyncio.to_thread(
+                        self._ops_service.record_call_rejected,
+                        peer=peer,
+                        reason="malformed_request",
+                    )
+                await _send_json(
+                    send,
+                    413,
+                    {"ok": False, "schema_version": SCHEMA_VERSION, "error": "too_large"},
+                )
+                return
+            if body is None:
+                return
+            reason = _rejection_reason(body)
+            if reason is not None and self._ops_service is not None:
+                await asyncio.to_thread(
+                    self._ops_service.record_call_rejected, peer=peer, reason=reason
+                )
+            replayed = False
+
+            async def replay_receive() -> dict[str, Any]:
+                nonlocal replayed
+                if not replayed:
+                    replayed = True
+                    return {"type": "http.request", "body": body, "more_body": False}
+                return await receive()
+
         token = _OPS_PEER.set(peer)
         try:
-            await self._ops_app(scope, receive, send)
+            await self._ops_app(scope, replay_receive, send)
         finally:
             _OPS_PEER.reset(token)
 
@@ -723,7 +809,7 @@ def build_streamable_http_app(
     if cleaned_operator is not None:
         if len(cleaned_operator) < 32:
             raise ValueError("The operator token must be at least 32 characters.")
-        if cleaned_token is not None and hmac.compare_digest(cleaned_operator, cleaned_token):
+        if cleaned_token is not None and _bearer_matches(cleaned_operator, cleaned_token):
             raise ValueError("The operator token must differ from the requester auth token.")
 
     hosts = list(allowed_hosts) if allowed_hosts else ["127.0.0.1:*", "localhost:*"]
