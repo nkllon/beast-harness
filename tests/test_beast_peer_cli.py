@@ -2083,7 +2083,8 @@ def test_watch_output_budget_holds_for_non_ascii_notes(tmp_path: Path) -> None:
     ]
     pid = "codex-" + "y" * 56
     text, shown = beast_peer._watch_output(pid, bells, f"beast-peer watch --as {pid}")
-    assert len(text.encode()) + 1 <= beast_peer.WATCH_MAX_OUTPUT_BYTES
+    budget = beast_peer.WATCH_MAX_OUTPUT_BYTES - beast_peer.WATCH_MAX_RETRY_BYTES
+    assert len(text.encode()) + 1 <= budget
     assert 1 <= len(shown) < len(bells) and all(b["doorbell_id"] in text for b in shown)
     assert f"{len(bells) - len(shown)} more not shown" in text
     one, shown1 = beast_peer._watch_output(pid, bells[:1], "x")
@@ -2119,16 +2120,21 @@ def test_watch_output_fits_an_undrained_pipe(tmp_path: Path) -> None:
     env = {**os.environ, "BEAST_PEER_STATE_DIR": str(tmp_path / "state")}
     # A pipe we read only after exit: if the watcher wrote past the buffer, wait() would
     # hang and the timeout would fire.
-    proc = subprocess.Popen(
-        [sys.executable, str(script), COMMENT],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        env=env,
-    )
-    try:
-        assert proc.wait(timeout=30) == 0
-    finally:
-        proc.kill()
-    out, err = proc.stdout.read(), proc.stderr.read()  # type: ignore[union-attr]
-    assert len(out) <= beast_peer.WATCH_MAX_OUTPUT_BYTES and b"db-" in out
-    assert err.count(b"retrying") == beast_peer.WATCH_MAX_RETRY_LINES and b"quiet" in err
+    for merged in (False, True):
+        proc = subprocess.Popen(
+            [sys.executable, str(script), COMMENT],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT if merged else subprocess.PIPE,
+            env=env,
+        )
+        try:
+            assert proc.wait(timeout=30) == 0
+        finally:
+            proc.kill()
+        out = proc.stdout.read()  # type: ignore[union-attr]
+        err = b"" if merged else proc.stderr.read()  # type: ignore[union-attr]
+        # Both streams together stay under the lifetime budget (8 KiB): a merged pipe of
+        # any default size is never filled.
+        assert len(out) + len(err) <= beast_peer.WATCH_MAX_OUTPUT_BYTES and b"db-" in out
+        assert (out + err).count(b"retrying") == beast_peer.WATCH_MAX_RETRY_LINES
+        assert b"quiet" in out + err

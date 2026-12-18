@@ -94,12 +94,14 @@ WATCH_MAX_TIMEOUT_SECONDS = 24 * 3600.0
 WATCH_FALLBACK_POLL_SECONDS = 60.0  # only against a server without the long-poll
 WATCH_BACKOFF_SECONDS = (5.0, 300.0)
 WATCH_EARLY_SECONDS = 2.0  # a long-poll that answers sooner with nothing new is throttled
-# What one watcher exit prints, at most: 20 doorbells and 8 KiB in all, so its output fits
-# any default pipe buffer even if the runtime drains it only after the watcher exits.
-WATCH_MAX_PRINT = 20
+# Everything one watcher writes over its life, stdout and stderr together, stays under
+# 8 KiB, so it fits any pipe buffer even if a runtime merges the streams and drains them
+# only after the watcher exits: retry lines get 1.5 KiB (at most 10 of them), and the
+# doorbells it exits with get the rest (at most 20 of them; one always fits).
 WATCH_MAX_OUTPUT_BYTES = 8192
-# Retry lines a watcher writes to stderr over its whole life, for the same reason.
+WATCH_MAX_RETRY_BYTES = 1536
 WATCH_MAX_RETRY_LINES = 10
+WATCH_MAX_PRINT = 20
 # How long past --timeout the watcher waits for a reply already in flight.
 WATCH_REPLY_GRACE_SECONDS = 2.0
 FAMILIES = ("claude-code", "codex", "antigravity", "kiro", "other")
@@ -1215,14 +1217,15 @@ def _watch_ignore(peer_id: str) -> list[str]:
 def _watch_output(
     peer_id: str, new: list[dict[str, Any]], restart: str
 ) -> tuple[str, list[dict[str, Any]]]:
-    """The most of `new` that fits WATCH_MAX_PRINT and WATCH_MAX_OUTPUT_BYTES, rendered,
+    """The most of `new` that fits WATCH_MAX_PRINT and the output budget, rendered,
     and the doorbells it shows. A note may be 200 non-ASCII characters (12 bytes each as
     JSON), so the budget is measured, not assumed. One doorbell always fits."""
     tail = f"After handling it, start the watcher again in the background: {restart}"
+    budget = WATCH_MAX_OUTPUT_BYTES - WATCH_MAX_RETRY_BYTES
     for n in range(min(len(new), WATCH_MAX_PRINT), 0, -1):
         # The rest are listed as "more not shown"; they wake the next watcher at once.
         text = render_doorbells(peer_id, new, n) + "\n" + tail
-        if n == 1 or len(text.encode("utf-8")) + 1 <= WATCH_MAX_OUTPUT_BYTES:
+        if n == 1 or len(text.encode("utf-8")) + 1 <= budget:
             return text, new[:n]
     return "", []
 
@@ -1330,7 +1333,7 @@ def cmd_watch(args: argparse.Namespace) -> int:
     cmd = shlex.split(os.environ.get("BEAST_PEER_MCP_CMD", "")) or [DEFAULT_MCP_CMD]
     mcp: StdioMcp | None = None
     previous = signal.signal(signal.SIGTERM, _sigterm)  # so the proxy is closed, not orphaned
-    early, polled, retry_lines = 0, False, 0
+    early, polled, retry_lines, retry_bytes = 0, False, 0, 0
     unusable: set[str] = set()  # doorbells this client cannot show: never wait on them again
     try:
         while True:
@@ -1358,13 +1361,16 @@ def cmd_watch(args: argparse.Namespace) -> int:
                     mcp = None
                 last_error = _watch_diag(exc)
                 retry_lines += 1
-                if retry_lines <= WATCH_MAX_RETRY_LINES:
-                    more = "" if retry_lines < WATCH_MAX_RETRY_LINES else " (further retries quiet)"
-                    print(
-                        f"beast-peer watch: {last_error}; retrying in {backoff:.0f} s{more}",
-                        file=sys.stderr,
-                        flush=True,
-                    )
+                quiet = " (further retries quiet)" if retry_lines == WATCH_MAX_RETRY_LINES else ""
+                line = f"beast-peer watch: {last_error}; retrying in {backoff:.0f} s{quiet}\n"
+                size = len(line.encode("utf-8"))
+                if (
+                    retry_lines <= WATCH_MAX_RETRY_LINES
+                    and retry_bytes + size <= WATCH_MAX_RETRY_BYTES
+                ):
+                    retry_bytes += size
+                    sys.stderr.write(line)
+                    sys.stderr.flush()
                 time.sleep(max(0.0, min(backoff, deadline - time.monotonic())))
                 backoff = min(backoff * 2, WATCH_BACKOFF_SECONDS[1])
                 continue
