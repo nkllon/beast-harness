@@ -377,6 +377,9 @@ def test_two_endpoints_on_one_vendor_are_one_family(world: World):
         ("URL", "https://ring1.example/a@b"),
         ("URL", "https://ring1.ex\u00e4mple"),
         ("URL", "https://ring1.example?x=1"),
+        ("URL", "https://ring1.example?"),
+        ("URL", "https://ring1.example#"),
+        ("URL", "https://ring1.example/base?#"),
         ("KEY_ID", ""),
         ("AUDIENCE", ""),
     ],
@@ -394,6 +397,10 @@ def _broken_provider(_name: str) -> str:
     raise SecretResolutionError("op failed: SECRET detail")
 
 
+def _crashing_provider(_name: str) -> str:
+    raise RuntimeError("SECRET detail")  # not a HarnessError
+
+
 @pytest.mark.parametrize(
     "provider",
     [
@@ -401,6 +408,7 @@ def _broken_provider(_name: str) -> str:
         EnvSecretProvider({"GITHUB_BROKER_SIGNING_KEY": "too-short"}),
         EnvSecretProvider({"GITHUB_TOKEN": "g" * 40}),
         CallbackSecretProvider(_broken_provider),
+        CallbackSecretProvider(_crashing_provider),
     ],
 )
 def test_unusable_caller_key_fails_closed(world: World, provider: Any):

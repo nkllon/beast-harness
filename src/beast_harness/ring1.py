@@ -24,7 +24,6 @@ import httpx
 
 from beast_harness.operations import mint_modelops_service_token
 from beast_harness.secrets import ChainedSecretProvider
-from beast_harness.types import HarnessError
 
 REVIEWS_PATH = "/v1/github/reviews"
 SIGNING_KEY_SECRET_NAME = "GITHUB_BROKER_SIGNING_KEY"
@@ -36,7 +35,7 @@ TOKEN_TTL_SECONDS = 60
 READ_TIMEOUT_SECONDS = 150.0
 
 _ENV = "BEAST_HARNESS_GITHUB_BROKER_"
-_URL_TEXT_RE = re.compile(r"[!-?A-~]+")  # printable ASCII without spaces or "@"
+_URL_TEXT_RE = re.compile(r'[!"$->A-~]+')  # printable ASCII without spaces, "#", "?" or "@"
 # 502 messages the broker raises only before its write. Any other 502 may follow the write.
 _PRE_WRITE_502 = (
     "Failed to resolve policy from ModelOps service",
@@ -104,7 +103,6 @@ class Ring1Config:
                 bool(_URL_TEXT_RE.fullmatch(required["URL"]))
                 and parsed.scheme == "https"
                 and bool(parsed.hostname)
-                and not (parsed.query or parsed.fragment)
                 and (parsed.port is None or parsed.port > 0)
             )
         except (ValueError, httpx.InvalidURL):
@@ -167,7 +165,7 @@ class Ring1ReviewPoster:
                 audience=self._config.audience,
                 ttl_seconds=TOKEN_TTL_SECONDS,
             )
-        except HarnessError:
+        except Exception:  # any provider error, whose text could hold a secret
             raise ReviewNotPosted("credential_unavailable") from None
 
     def post(
