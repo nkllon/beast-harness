@@ -427,9 +427,14 @@ class ReconcileRunner:
 
         self._update(request_id, "claimed")
         # Last look right before the mutation, to keep the window to the deploy minimal.
-        if not self._matches_request(self.model_target(), req):
+        final_target = self.model_target()
+        if not self._matches_request(final_target, req):
             self._update(request_id, "superseded", reason="model_moved")
             return {**decision, "executed": True, "status": "superseded"}
+        if not self._image_is_requested_build(final_target, req):
+            # The local tag moved since the first inspection.
+            self._update(request_id, "failed", reason="image_revision_unavailable")
+            return {**decision, "executed": True, "status": "failed"}
         proc = self.run(
             self._deploy_cmd(dry_run=False),
             check=False,

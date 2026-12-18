@@ -414,6 +414,10 @@ OPS_MCP_PATH = "/ops/mcp"
 _OPS_PEER: contextvars.ContextVar[str | None] = contextvars.ContextVar(
     "beast_harness_ops_peer", default=None
 )
+# Per-request counter of tool calls that reached a handler (and so wrote their own receipt).
+_OPS_HANDLED: contextvars.ContextVar[list[int] | None] = contextvars.ContextVar(
+    "beast_harness_ops_handled", default=None
+)
 
 
 def build_ops_mcp_server(service: ReconcileService):
@@ -421,6 +425,9 @@ def build_ops_mcp_server(service: ReconcileService):
     ops = FastMCP("beast-harness-ops")
 
     def _run(fn, peer: str | None, **kwargs) -> str:
+        handled = _OPS_HANDLED.get()
+        if handled is not None:
+            handled[0] += 1
         with bind_trace_context() as trace_id:
             try:
                 return _ok(fn(peer=peer, **kwargs), trace_id=trace_id)
@@ -514,26 +521,37 @@ async def _read_body(receive: Any) -> bytes | None:
             return b"".join(chunks)
 
 
-def _rejection_reason(body: bytes) -> str | None:
-    """Why the ops tools would never see this request (None when they will)."""
+def _classify_ops_body(body: bytes) -> tuple[list[str], int]:
+    """Split an /ops POST body into the reasons the ops tools would never see each call, and
+    the number of tools/call messages that should reach a tool handler."""
     if not body.strip():
-        return None
+        return ["malformed_request"], 0
     try:
         decoded = json.loads(body)
-    except ValueError:
-        return "malformed_request"
+    except (ValueError, RecursionError):
+        return ["malformed_request"], 0
     messages = decoded if isinstance(decoded, list) else [decoded]
+    if not messages:
+        return ["malformed_request"], 0
+    rejections: list[str] = []
+    accepted = 0
     for message in messages:
         if not isinstance(message, dict):
-            return "malformed_request"
+            rejections.append("malformed_request")
+            continue
         if message.get("method") != "tools/call":
             continue
         params = message.get("params")
-        if not isinstance(params, dict) or params.get("name") not in OPS_TOOL_NAMES:
-            return "unknown_tool"
-        if not isinstance(params.get("arguments", {}), dict):
-            return "invalid_arguments"
-    return None
+        name = params.get("name") if isinstance(params, dict) else None
+        if not isinstance(name, str) or name not in OPS_TOOL_NAMES:
+            rejections.append("unknown_tool")
+            continue
+        arguments = params.get("arguments")
+        if arguments is not None and not isinstance(arguments, dict):
+            rejections.append("invalid_arguments")
+            continue
+        accepted += 1
+    return rejections, accepted
 
 
 def _bearer_from_scope(scope: dict[str, Any]) -> str:
@@ -745,6 +763,7 @@ class _BearerAuthAndHealthASGI:
             )
             return
         replay_receive = receive
+        expected_calls = 0
         if scope.get("method") == "POST":
             try:
                 body = await _read_body(receive)
@@ -763,11 +782,12 @@ class _BearerAuthAndHealthASGI:
                 return
             if body is None:
                 return
-            reason = _rejection_reason(body)
-            if reason is not None and self._ops_service is not None:
-                await asyncio.to_thread(
-                    self._ops_service.record_call_rejected, peer=peer, reason=reason
-                )
+            rejections, expected_calls = _classify_ops_body(body)
+            if self._ops_service is not None:
+                for reason in rejections:
+                    await asyncio.to_thread(
+                        self._ops_service.record_call_rejected, peer=peer, reason=reason
+                    )
             replayed = False
 
             async def replay_receive() -> dict[str, Any]:
@@ -777,11 +797,24 @@ class _BearerAuthAndHealthASGI:
                     return {"type": "http.request", "body": body, "more_body": False}
                 return await receive()
 
+        handled = [0]
         token = _OPS_PEER.set(peer)
+        handled_token = _OPS_HANDLED.set(handled)
         try:
             await self._ops_app(scope, replay_receive, send)
         finally:
+            _OPS_HANDLED.reset(handled_token)
             _OPS_PEER.reset(token)
+            # A recognised tool call the transport refused (bad envelope, Accept header, ...)
+            # never reached a handler: receipt it here so every tools/call leaves a record.
+            missing = expected_calls - handled[0]
+            if missing > 0 and self._ops_service is not None:
+                for _ in range(missing):
+                    await asyncio.to_thread(
+                        self._ops_service.record_call_rejected,
+                        peer=peer,
+                        reason="transport_rejected",
+                    )
 
 
 def build_streamable_http_app(

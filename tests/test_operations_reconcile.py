@@ -1058,3 +1058,101 @@ def test_malformed_and_unknown_ops_calls_are_receipted(tmp_path: Path):
     assert ("ops_endpoint", "error", "malformed_request") in outcomes
     assert ("harness_ops_receipts", "error", None) in outcomes
     assert ("harness_ops_update_replacement", "error", None) in outcomes
+
+
+def test_unhashable_and_envelope_rejected_ops_calls_are_receipted(tmp_path: Path):
+    svc, _, sub = _service(tmp_path)
+    app = build_streamable_http_app(
+        sub,
+        auth_token=REQUESTER,
+        operator_token=OPERATOR,
+        ops_service=svc,
+        allowed_hosts=["testserver"],
+    )
+
+    def reasons() -> list[str]:
+        return [r.get("reason") for r in svc.ledger.recent(50) if r["tool"] == "ops_endpoint"]
+
+    with TestClient(app) as client:
+        headers = _session(client, "/ops/mcp", OPERATOR)
+        list_name = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": [], "arguments": {}},
+        }
+        assert client.post("/ops/mcp", json=list_name, headers=headers).status_code < 500
+        nested = b"[" * 100_000 + b"]" * 100_000
+        assert client.post("/ops/mcp", content=nested, headers=headers).status_code < 500
+        assert reasons().count("unknown_tool") == 1
+        assert reasons().count("malformed_request") == 1
+
+        bad_envelope = {
+            "jsonrpc": "1.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {"name": "harness_ops_receipts", "arguments": {}},
+        }
+        client.post("/ops/mcp", json=bad_envelope, headers=headers)
+        assert reasons().count("transport_rejected") == 1
+
+        # A well-formed call and a call with null arguments each leave exactly one receipt.
+        before = len(svc.ledger.recent(200))
+        assert _call(client, "/ops/mcp", headers, "harness_ops_receipts", {})["ok"] is True
+        null_args = {
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {"name": "harness_ops_receipts", "arguments": None},
+        }
+        client.post("/ops/mcp", json=null_args, headers=headers)
+        assert len(svc.ledger.recent(200)) == before + 2
+        assert reasons().count("transport_rejected") == 1
+
+        bad_status = _call(
+            client,
+            "/ops/mcp",
+            headers,
+            "harness_ops_update_replacement",
+            {"request_id": "ops-" + "a" * 20, "status": []},
+        )
+        assert bad_status["ok"] is False
+        listed = _call(client, "/ops/mcp", headers, "harness_ops_replacements", {"status": {}})
+        assert listed["ok"] is False
+    recorded = {r["tool"]: r for r in svc.ledger.recent(10)}
+    assert recorded["harness_ops_update_replacement"]["status"] == "invalid"
+    assert recorded["harness_ops_replacements"]["outcome"] == "error"
+
+
+def test_replacement_records_with_unknown_fields_or_bad_history_are_unreadable(tmp_path: Path):
+    svc, _, _ = _service(tmp_path)
+    svc.reconcile(mode="report", request_replacement=True)
+    (request,) = svc.ledger.replacements()
+    path = tmp_path / "ops" / "replacement-requests" / f"{request['receipt_id']}.json"
+    good = json.loads(path.read_text())
+
+    leaked = {**good, "note": "op://vault/item/secret"}
+    path.write_text(json.dumps(leaked))
+    (listed,) = svc.ledger.replacements()
+    assert listed == {"receipt_id": request["receipt_id"], "status": "unreadable"}
+
+    bad_history = {**good, "history": [{"from": "pending", "to": "claimed", "at": "x"}]}
+    path.write_text(json.dumps(bad_history))
+    assert svc.ledger.replacements()[0]["status"] == "unreadable"
+
+    secret_history = {
+        **good,
+        "history": [{"from": "pending", "to": "claimed", "at": good["updated_at"], "x": "op://v"}],
+    }
+    path.write_text(json.dumps(secret_history))
+    assert svc.ledger.replacements()[0]["status"] == "unreadable"
+
+    no_timestamp = {k: v for k, v in good.items() if k != "updated_at"}
+    path.write_text(json.dumps(no_timestamp))
+    assert svc.ledger.replacements()[0]["status"] == "unreadable"
+    assert svc.ledger.has_open_replacement() is True
+
+    path.write_text(json.dumps(good))
+    assert svc.ledger.replacements()[0]["status"] == "pending"
+    svc.ledger.transition_replacement(request["receipt_id"], "claimed", detail={})
+    assert svc.ledger.replacements()[0]["status"] == "claimed"

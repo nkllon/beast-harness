@@ -65,7 +65,9 @@ _RECENT_TAIL_BYTES = 512 * 1024
 _RECEIPT_GENERATIONS = 8
 _METRICS_CACHE_SECONDS = 15.0
 _DENY_REASONS = frozenset({"missing_bearer", "bad_bearer"})
-_REJECT_REASONS = frozenset({"unknown_tool", "invalid_arguments", "malformed_request"})
+_REJECT_REASONS = frozenset(
+    {"unknown_tool", "invalid_arguments", "malformed_request", "transport_rejected"}
+)
 
 # Container-level contract fields the process cannot observe from inside the container.
 # The deploy path applies them and its verifier checks them on the host.
@@ -637,21 +639,83 @@ def new_receipt_id() -> str:
     return f"ops-{uuid.uuid4().hex[:20]}"
 
 
+_REQUEST_KEYS = frozenset(
+    {
+        "receipt_id",
+        "status",
+        "created_at",
+        "updated_at",
+        "package_id",
+        "source_commit",
+        "manifest_digest",
+        "expected_image_reference",
+        "expected_image_revision",
+        "running_image_revision",
+        "history",
+    }
+)
+_HISTORY_KEYS = frozenset({"from", "to", "at", "deploy_rc", "reason"})
+
+
+def _is_iso_timestamp(value: Any) -> bool:
+    if not isinstance(value, str) or len(value) > 40:
+        return False
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return False
+    return parsed.tzinfo is not None
+
+
+def _is_ident(value: Any, pattern: re.Pattern[str]) -> bool:
+    return isinstance(value, str) and bool(pattern.match(value))
+
+
+def _valid_history_entry(entry: Any) -> bool:
+    if not isinstance(entry, dict) or not set(entry) <= _HISTORY_KEYS:
+        return False
+    if not (
+        isinstance(entry.get("from"), str)
+        and entry["from"] in REPLACEMENT_STATES
+        and isinstance(entry.get("to"), str)
+        and entry["to"] in REPLACEMENT_STATES
+        and _is_iso_timestamp(entry.get("at"))
+    ):
+        return False
+    if "deploy_rc" in entry:
+        rc = entry["deploy_rc"]
+        if isinstance(rc, bool) or not isinstance(rc, int) or not -255 <= rc <= 255:
+            return False
+    if "reason" in entry and not (
+        isinstance(entry["reason"], str) and entry["reason"] in REPLACEMENT_REASONS
+    ):
+        return False
+    return True
+
+
 def _require_request_schema(record: Any, stem: str) -> None:
-    """A replacement record is trusted only if every field it carries is well formed."""
-    if not isinstance(record, dict):
-        raise OperationsError("not an object")
+    """A replacement record is trusted only if it carries exactly the known fields and every
+    one is well formed, so a corrupted or foreign file can neither leak values through the
+    listing nor confuse the state machine. Failing records are treated as unreadable."""
+    if not isinstance(record, dict) or not set(record) <= _REQUEST_KEYS:
+        raise OperationsError("replacement record failed schema validation")
+    status = record.get("status")
+    running = record.get("running_image_revision")
+    history = record.get("history")
     checks = (
         record.get("receipt_id") == stem and bool(_RECEIPT_ID_RE.match(stem)),
-        record.get("status") in REPLACEMENT_STATES,
-        isinstance(record.get("package_id"), str) and _IDENT_RE.match(record["package_id"]),
-        isinstance(record.get("manifest_digest"), str)
-        and _IDENT_RE.match(record["manifest_digest"]),
-        isinstance(record.get("expected_image_reference"), str)
-        and _IMAGE_REF_RE.match(record["expected_image_reference"]),
-        isinstance(record.get("expected_image_revision"), str)
-        and _SHA_RE.match(record["expected_image_revision"]),
-        isinstance(record.get("history"), list),
+        isinstance(status, str) and status in REPLACEMENT_STATES,
+        _is_iso_timestamp(record.get("created_at")),
+        _is_iso_timestamp(record.get("updated_at")),
+        _is_ident(record.get("package_id"), _IDENT_RE),
+        _is_ident(record.get("manifest_digest"), _IDENT_RE),
+        _is_ident(record.get("source_commit"), _COMMIT_RE),
+        _is_ident(record.get("expected_image_reference"), _IMAGE_REF_RE),
+        _is_ident(record.get("expected_image_revision"), _SHA_RE),
+        running is None or _is_ident(running, _SHA_RE),
+        isinstance(history, list)
+        and len(history) <= 32
+        and all(_valid_history_entry(entry) for entry in history),
     )
     if not all(checks):
         raise OperationsError("replacement record failed schema validation")
@@ -816,7 +880,7 @@ class OpsReceiptLedger:
     def transition_replacement(
         self, receipt_id: str, new_status: str, *, detail: Mapping[str, Any] | None = None
     ) -> dict[str, Any]:
-        if new_status not in REPLACEMENT_STATES:
+        if not isinstance(new_status, str) or new_status not in REPLACEMENT_STATES:
             raise OperationsError("Unknown replacement status.")
         with self._lock:
             path = self._request_path(receipt_id)
@@ -1082,7 +1146,9 @@ class ReconcileService:
         receipt_id = new_receipt_id()
         base = self._base_receipt("harness_ops_replacements", receipt_id, peer)
         try:
-            if status is not None and status not in REPLACEMENT_STATES:
+            if status is not None and not (
+                isinstance(status, str) and status in REPLACEMENT_STATES
+            ):
                 raise OperationsError("Unknown replacement status.")
             items = self.ledger.replacements(status)
         except Exception as exc:
@@ -1108,7 +1174,9 @@ class ReconcileService:
                 if isinstance(request_id, str) and _RECEIPT_ID_RE.match(request_id)
                 else "invalid"
             ),
-            "status": status if status in REPLACEMENT_STATES else "invalid",
+            "status": (
+                status if isinstance(status, str) and status in REPLACEMENT_STATES else "invalid"
+            ),
         }
         try:
             if not isinstance(request_id, str) or not isinstance(status, str):
