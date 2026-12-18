@@ -170,11 +170,18 @@ class OpsMcpClient:
         )
         if method == "initialize":
             self._session = headers.get("mcp-session-id")
-        if "error" in resp:
-            raise RunnerError(
-                f"MCP {method} failed: {_safe_text(resp['error'].get('message', 'error'))}"
-            )
-        return resp.get("result", {})
+        if not isinstance(resp, dict):
+            raise RunnerError(f"MCP {method} returned an unexpected response.")
+        if resp.get("error") is not None:
+            error = resp["error"]
+            message = error.get("message", "error") if isinstance(error, dict) else "error"
+            raise RunnerError(f"MCP {method} failed: {_safe_text(message)}")
+        result = resp.get("result")
+        if result is None:
+            return {}
+        if not isinstance(result, dict):
+            raise RunnerError(f"MCP {method} returned an unexpected result.")
+        return result
 
     def connect(self) -> None:
         self._session = None
@@ -194,7 +201,12 @@ class OpsMcpClient:
         if not self._initialized:
             self.connect()
         result = self._request("tools/call", {"name": tool, "arguments": arguments})
-        texts = [c.get("text", "") for c in result.get("content", []) if c.get("type") == "text"]
+        content = result.get("content")
+        texts = [
+            c.get("text", "")
+            for c in (content if isinstance(content, list) else [])
+            if isinstance(c, dict) and c.get("type") == "text" and isinstance(c.get("text"), str)
+        ]
         if not texts:
             raise RunnerError(f"{tool} returned no text content.")
         try:
@@ -292,9 +304,29 @@ class ReconcileRunner:
             return None
         return proc.stdout.strip() or None
 
-    def _running_image_id(self, target: ModelTarget) -> str | None:
-        return self._inspect(
-            ["docker", "container", "inspect", "--format", "{{.Image}}", target.container_name]
+    def _running_container(self, target: ModelTarget) -> tuple[str | None, str | None]:
+        """Immutable image id and the image reference the container was created from, read in
+        one inspect."""
+        raw = self._inspect(
+            [
+                "docker",
+                "container",
+                "inspect",
+                "--format",
+                "{{json .Image}} {{json .Config.Image}}",
+                target.container_name,
+            ]
+        )
+        if not raw or " " not in raw:
+            return None, None
+        id_part, ref_part = raw.split(" ", 1)
+        try:
+            image_id, reference = json.loads(id_part), json.loads(ref_part)
+        except ValueError:
+            return None, None
+        return (
+            image_id if isinstance(image_id, str) and image_id else None,
+            reference if isinstance(reference, str) and reference else None,
         )
 
     def _image_facts(self, ref: str) -> tuple[str | None, str | None]:
@@ -329,11 +361,15 @@ class ReconcileRunner:
             return image_id
         return None
 
-    def _running_requested_build(self, target: ModelTarget, req: dict[str, Any]) -> bool:
-        """The container runs the requested build: its own immutable image id is inspected
-        directly, so no tag lookup sits between the id and the revision."""
-        running_id = self._running_image_id(target)
-        if not running_id:
+    def _runs_exactly(self, target: ModelTarget, req: dict[str, Any], build_id: str) -> bool:
+        """The container runs exactly the verified build: its own immutable image id equals
+        build_id, it was created from the requested image reference (so a reference-only
+        change is still deployed, even onto the same image bytes), and the revision is read
+        from that id directly, with no tag lookup in between."""
+        running_id, running_ref = self._running_container(target)
+        if not running_id or running_id != build_id:
+            return False
+        if running_ref != req.get("expected_image_reference"):
             return False
         _, revision = self._image_facts(running_id)
         return revision == req.get("expected_image_revision")
@@ -394,6 +430,8 @@ class ReconcileRunner:
         claimed = self.client.call("harness_ops_replacements", {"status": "claimed"})
         failed: list[str] = []
         for req in claimed.get("replacements") or []:
+            if not isinstance(req, dict):
+                continue
             request_id = req.get("receipt_id")
             if not isinstance(request_id, str) or not _RECEIPT_ID_RE.match(request_id):
                 continue
@@ -449,7 +487,9 @@ class ReconcileRunner:
         requests = [
             r
             for r in pending.get("replacements") or []
-            if isinstance(r.get("receipt_id"), str) and _RECEIPT_ID_RE.match(r["receipt_id"])
+            if isinstance(r, dict)
+            and isinstance(r.get("receipt_id"), str)
+            and _RECEIPT_ID_RE.match(r["receipt_id"])
         ]
         if not requests:
             self.log("No pending replacement requests.")
@@ -467,7 +507,7 @@ class ReconcileRunner:
             decision["action"] = "superseded"
         elif build_id is None:
             decision["action"] = "image_revision_unavailable"
-        elif self._running_image_id(target) == build_id:
+        elif self._runs_exactly(target, req, build_id):
             decision["action"] = "already_current"
         else:
             decision["action"] = "deploy"
@@ -525,9 +565,7 @@ class ReconcileRunner:
             after = self.model_target()
             if not self._matches_request(after, req):
                 status, reason = "superseded", "model_moved"
-            elif self._running_image_id(after) == final_build_id and (
-                self._running_requested_build(after, req)
-            ):
+            elif self._runs_exactly(after, req, final_build_id):
                 # Exactly the image verified just before the deploy, not merely another
                 # image that carries the same revision.
                 status, reason = "completed", None

@@ -687,7 +687,7 @@ def _fake_run(
 ):
     """Fake subprocess: deploy dry-run, docker inspect by immutable id, and the real deploy."""
     log: list[list[str]] = []
-    state = {"deployed": False, "running": running_image_id}
+    state = {"deployed": False, "running": running_image_id, "running_ref": None}
     ids = image_ids or {
         "img:new": "sha256:new",
         "img:newer": "sha256:newer",
@@ -698,7 +698,13 @@ def _fake_run(
     def run(cmd, **kwargs):
         log.append(list(cmd))
         if cmd[:3] == ["docker", "container", "inspect"]:
-            return subprocess.CompletedProcess(cmd, 0, stdout=state["running"] + "\n", stderr="")
+            # The container was created from the tag that resolved to its image id.
+            ref = state["running_ref"] or next(
+                (tag for tag, image_id in ids.items() if image_id == state["running"]),
+                "img:unknown",
+            )
+            out = f"{json.dumps(state['running'])} {json.dumps(ref)}\n"
+            return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
         if cmd[:3] == ["docker", "image", "inspect"]:
             ref = cmd[-1]
             # A tag resolves to its id; an id resolves to itself. Revisions belong to tags.
@@ -722,6 +728,7 @@ def _fake_run(
         if deploy_rc == 0:
             image = model_after or model_image
             state["running"] = ids.get(image, "sha256:unknown")
+            state["running_ref"] = image
         return subprocess.CompletedProcess(cmd, deploy_rc, stdout="op://x/y/z leaked?", stderr="")
 
     return run, log
@@ -1336,7 +1343,7 @@ def test_running_build_is_checked_by_immutable_id_not_by_tag(tmp_path: Path):
     target = runner.model_target()
     req = _request()
     assert runner._requested_build_id(target, req) == "sha256:new"
-    assert runner._running_requested_build(target, req) is False
+    assert runner._runs_exactly(target, req, "sha256:new") is False
 
 
 def test_reference_drift_with_the_same_revision_requests_replacement(tmp_path: Path):
@@ -1380,10 +1387,39 @@ def test_completion_requires_the_exact_image_verified_before_the_deploy(tmp_path
     )
     runner._wait_healthy = lambda: True  # type: ignore[method-assign]
     # Force the container to run the rebuilt image after the deploy.
-    original = runner._running_image_id
-    runner._running_image_id = lambda t: (  # type: ignore[method-assign]
-        "sha256:rebuilt" if client.updates() else original(t)
+    original = runner._running_container
+    runner._running_container = lambda t: (  # type: ignore[method-assign]
+        ("sha256:rebuilt", "img:new") if client.updates() else original(t)
     )
     result = runner.run_once()
     assert result["status"] == "failed"
     assert client.updates()[-1]["reason"] == "post_deploy_mismatch"
+
+
+def test_reference_only_change_on_the_same_image_bytes_is_deployed_not_current(tmp_path: Path):
+    runner_mod = _load_runner()
+    # img:new and img:alias are the same image; the container was created from img:alias.
+    ids = {"img:new": "sha256:new", "img:alias": "sha256:new"}
+    run, _ = _fake_run(
+        "img:new",
+        "sha256:new",
+        image_ids=ids,
+        image_revisions={"img:new": REV_NEW, "img:alias": REV_NEW},
+    )
+    runner = runner_mod.ReconcileRunner(
+        client=_FakeOpsClient([_request()]),
+        eudorus_root=tmp_path,
+        lock_file=tmp_path / "runner.lock",
+        environment="production",
+        base_url="http://127.0.0.1:1",
+        execute=False,
+        run=run,
+        log=lambda _m: None,
+        log_dir=tmp_path / "logs",
+    )
+    target = runner.model_target()
+    req = _request()
+    runner._running_container = lambda t: ("sha256:new", "img:alias")  # type: ignore[method-assign]
+    assert runner.run_once()["action"] == "deploy"
+    runner._running_container = lambda t: ("sha256:new", "img:new")  # type: ignore[method-assign]
+    assert runner._runs_exactly(target, req, "sha256:new") is True
