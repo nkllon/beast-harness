@@ -1524,3 +1524,71 @@ def test_a_one_second_watch_still_looks_once(monkeypatch: pytest.MonkeyPatch) ->
     monkeypatch.setattr(beast_peer.time, "sleep", lambda s: now.__setitem__(0, now[0] + s))
     assert beast_peer.cmd_watch(argparse.Namespace(as_peer=pid, timeout=1.0)) == 0
     assert calls == ["peer_inbox"]
+
+
+def test_doorbells_a_hook_could_not_show_still_wake_the_watcher(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """15 waiting at session start: the hook shows 10; the watcher wakes for the other 5."""
+    pid = "codex-overflow-00000000"
+    bells = [
+        {"doorbell_id": f"db-{n:016x}", "from_peer": "claude-x-00000000", "url": COMMENT}
+        for n in range(beast_peer.MAX_HOOK_BELLS + 5)
+    ]
+    state = {"peer_id": pid, "family": "codex", "label": "x", "lease_id": "L", "cwd": "/"}
+    state["unread"] = bells
+    beast_peer.save_state(pid, state)
+    beast_peer._record_shown(pid, [b["doorbell_id"] for b in bells[: beast_peer.MAX_HOOK_BELLS]])
+    shown = [b["doorbell_id"] for b in bells[: beast_peer.MAX_HOOK_BELLS]]
+    assert beast_peer._watch_ignore(pid) == shown
+
+    seen_ignores: list[object] = []
+
+    class Mcp:
+        def __init__(self, *_a: object, **_k: object) -> None:
+            pass
+
+        def extend(self, _s: float) -> None:
+            pass
+
+        def call(self, tool: str, args: dict[str, object]) -> dict[str, object]:
+            seen_ignores.append(args["ignore_doorbell_ids"])
+            return {"ok": True, "wait_supported": True, "doorbells": bells}
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(beast_peer, "StdioMcp", Mcp)
+    assert beast_peer.cmd_watch(argparse.Namespace(as_peer=pid, timeout=60.0)) == 0
+    out = capsys.readouterr().out
+    hidden = [b["doorbell_id"] for b in bells[beast_peer.MAX_HOOK_BELLS :]]
+    assert all(i in out for i in hidden) and not any(i in out for i in shown)
+    # Now every one has been shown: a restarted watcher waits for something new.
+    assert set(beast_peer._watch_ignore(pid)) == {b["doorbell_id"] for b in bells}
+
+
+def test_the_hook_records_only_the_doorbells_it_shows(env: dict[str, str], tmp_path: Path) -> None:
+    coord_dir, codex_dir = tmp_path / "coord", tmp_path / "codex"
+    coord_dir.mkdir()
+    codex_dir.mkdir()
+    codex_id = _peer_id("codex", codex_dir)
+    _hook(env, "claude-code", "session-start", coord_dir)
+    _hook(env, "codex", "session-start", codex_dir)
+    for n in range(beast_peer.MAX_HOOK_BELLS + 2):
+        url = COMMENT.replace("987654321", str(987654000 + n))
+        _run(env, ["ring", "--to", codex_id, "--url", url], cwd=coord_dir)
+    ctx = json.loads(_hook(env, "codex", "prompt", codex_dir))["hookSpecificOutput"][
+        "additionalContext"
+    ]
+    st = json.loads((Path(env["BEAST_PEER_STATE_DIR"]) / f"{codex_id}.json").read_text())
+    assert len(st["unread"]) == beast_peer.MAX_HOOK_BELLS + 2
+    assert len(st["shown_ids"]) == beast_peer.MAX_HOOK_BELLS
+    assert all(i in ctx for i in st["shown_ids"])
+
+
+def test_shown_ids_stay_unique_across_repeated_prompts() -> None:
+    st: dict[str, object] = {}
+    for _ in range(100):
+        beast_peer._shown(st, [f"db-{n:016x}" for n in range(10)])
+    beast_peer._shown(st, ["db-00000000000000ff"])
+    assert len(st["shown_ids"]) == 11 and st["shown_ids"][-1] == "db-00000000000000ff"

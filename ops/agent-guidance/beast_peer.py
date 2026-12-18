@@ -819,6 +819,8 @@ def _hook(args: argparse.Namespace) -> None:
 
     bells = [b for b in bells if b["doorbell_id"] not in acked]
     parts = [render_doorbells(peer_id, bells)] if bells else []
+    if bells:
+        _record_shown(peer_id, [b["doorbell_id"] for b in bells[:MAX_HOOK_BELLS]])
     if args.event == "session-start":
         if not bells:
             parts.append(
@@ -1152,13 +1154,34 @@ def cmd_inbox(args: argparse.Namespace) -> int:
     return 0
 
 
+def _shown(state: dict[str, Any], ids: list[str]) -> None:
+    """Remember doorbells whose pointer was actually put in the agent's context."""
+    merged = _valid_ids(state.get("shown_ids")) + ids
+    # Unique, most recent last: prompt hooks re-show the same ones every turn.
+    state["shown_ids"] = list(dict.fromkeys(reversed(merged)))[:500][::-1]
+
+
+def _record_shown(peer_id: str, ids: list[str]) -> None:
+    """Best effort: a lost record costs a duplicate wake-up, never a missed doorbell."""
+    with contextlib.suppress(Exception), _locked(peer_id, timeout=0.5):
+        latest = load_state(peer_id)
+        if latest:
+            _shown(latest, ids)
+            save_state(peer_id, latest)
+
+
 def _watch_ignore(peer_id: str) -> list[str]:
-    """Doorbells already put in this peer's context (by a hook or an earlier watcher)."""
+    """Unread doorbells already shown to this peer (by a hook or an earlier watcher).
+
+    Only ones actually shown: a hook lists at most MAX_HOOK_BELLS per turn, so cached but
+    unshown doorbells must still wake the watcher.
+    """
     with contextlib.suppress(PeerCliError, OSError):
         st = load_state(peer_id)
         acked = set(_valid_ids(st.get("acked_ids")))
+        shown = set(_valid_ids(st.get("shown_ids")))
         ids = [b["doorbell_id"] for b in _valid_bells(st.get("unread"))]
-        return [i for i in ids if i not in acked][-INBOX_LIMIT:]
+        return [i for i in ids if i in shown and i not in acked][-INBOX_LIMIT:]
     return []
 
 
@@ -1269,6 +1292,8 @@ def cmd_watch(args: argparse.Namespace) -> int:
                 latest = load_state(pid) or dict(state)
                 _merge_lease(latest, state, loaded_lease)
                 _store_poll(latest, bells, sent_at, read_at)
+                if new:
+                    _shown(latest, [b["doorbell_id"] for b in new])
                 save_state(pid, latest)
             if new:
                 return 0
