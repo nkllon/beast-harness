@@ -1195,7 +1195,9 @@ def _watch_ignore(peer_id: str) -> list[str]:
     """Unread doorbells already shown to this peer (by a hook or an earlier watcher).
 
     Only ones actually shown: a hook lists at most MAX_HOOK_BELLS per turn, so cached but
-    unshown doorbells must still wake the watcher.
+    unshown doorbells must still wake the watcher. shown_ids is peer-wide: a doorbell a
+    sibling session sharing this peer was shown can skip this watcher's mid-turn wake;
+    this session's next prompt hook still shows it, as it does every unacked one.
     """
     with contextlib.suppress(PeerCliError, OSError):
         st = load_state(peer_id)
