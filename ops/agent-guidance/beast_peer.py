@@ -1352,7 +1352,10 @@ def cmd_watch(args: argparse.Namespace) -> int:
             }
             seen = set(ignore)
             with contextlib.suppress(PeerCliError, OSError):
-                seen |= set(_valid_ids(load_state(pid).get("acked_ids")))
+                # Acked, or shown meanwhile by a prompt hook: the agent already has it.
+                now_state = load_state(pid)
+                seen |= set(_valid_ids(now_state.get("acked_ids")))
+                seen |= set(_valid_ids(now_state.get("shown_ids")))
             new = [b for b in bells if b["doorbell_id"] not in seen]
             if new:
                 # Print before caching: once cached, a restarted watcher treats the bell

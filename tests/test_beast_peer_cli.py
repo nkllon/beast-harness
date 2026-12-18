@@ -1480,9 +1480,10 @@ def test_watch_stops_waking_for_a_doorbell_it_cannot_show(monkeypatch: pytest.Mo
         def call(self, tool: str, args: dict[str, object]) -> dict[str, object]:
             ignores.append(list(args["ignore_doorbell_ids"]))  # type: ignore[call-overload]
             if bad["doorbell_id"] in args["ignore_doorbell_ids"]:  # type: ignore[operator]
+                # The server leaves an ignored bell out and waits the full time.
                 now[0] += float(args["wait_seconds"])  # type: ignore[arg-type]
-                return {"ok": True, "wait_supported": True, "doorbells": [bad]}
-            return {"ok": True, "wait_supported": True, "doorbells": [bad]}
+                return {"ok": True, "wait_supported": True, "doorbells": []}
+            return {"ok": True, "wait_supported": True, "doorbells": [bad]}  # at once
 
         def close(self) -> None:
             pass
@@ -1952,3 +1953,39 @@ def test_watch_hard_timeout_holds_under_lock_contention(
         t.join()
     assert "db-0000000000000007" in capsys.readouterr().out  # printed, just not cached
     assert elapsed < 1.0 + beast_peer.WATCH_REPLY_GRACE_SECONDS + 0.5
+
+
+def test_watch_does_not_repeat_a_doorbell_the_hook_showed_during_the_wait(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    pid = "codex-hookshown-00000000"
+    beast_peer.save_state(
+        pid, {"peer_id": pid, "family": "codex", "label": "x", "lease_id": "L", "cwd": "/"}
+    )
+    bell = _bell(9)
+    now = [0.0]
+
+    class Mcp:
+        def __init__(self, *_a: object, **_k: object) -> None:
+            pass
+
+        def extend(self, _s: float) -> None:
+            pass
+
+        def call(self, tool: str, args: dict[str, object]) -> dict[str, object]:
+            now[0] += float(args["wait_seconds"])  # type: ignore[arg-type]
+            if bell["doorbell_id"] in args["ignore_doorbell_ids"]:  # type: ignore[operator]
+                return {"ok": True, "wait_supported": True, "doorbells": []}
+            # A prompt hook shows the ring while the long-poll is answering.
+            beast_peer._record_shown(pid, [bell["doorbell_id"]])
+            return {"ok": True, "wait_supported": True, "doorbells": [bell]}
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(beast_peer, "StdioMcp", Mcp)
+    monkeypatch.setattr(beast_peer.time, "sleep", lambda s: now.__setitem__(0, now[0] + s))
+    monkeypatch.setattr(beast_peer.time, "monotonic", lambda: now[0])
+    assert beast_peer.cmd_watch(argparse.Namespace(as_peer=pid, timeout=300.0)) == 0
+    out = capsys.readouterr().out
+    assert bell["doorbell_id"] not in out and "no new doorbell" in out
