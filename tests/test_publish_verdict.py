@@ -7,6 +7,7 @@ import hashlib
 import hmac
 import json
 import re
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -154,6 +155,12 @@ class World:
         assert line in METRICS.render_prometheus_text()
         return err.value
 
+    def forbid_credentials(self) -> None:
+        def fail(name: str) -> str:
+            pytest.fail(f"secret {name} was fetched")
+
+        self.secrets = ChainedSecretProvider([CallbackSecretProvider(fail)])
+
     def receipts(self) -> list[dict[str, Any]]:
         return VerdictPublisher(self.ledger, self.gate, self.poster()).receipts.for_pr(PR)
 
@@ -199,15 +206,28 @@ def test_pr_name_is_normalized(world: World):
     assert world.publish(review_pr="NKLLON/Beast-Harness.git#18")["review_pr"] == PR
 
 
+def _claims(call: httpx.Request) -> dict[str, Any]:
+    payload = call.headers["authorization"].split(".")[1]
+    return json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+
+
 def test_caller_token_and_session_stamp_name_the_receipt(world: World):
     """The stamp must be an exact line carrying the token's session, or Ring 1 refuses."""
+    before = int(time.time())
     receipt = world.publish()
-    (call,) = world.calls
-    version, payload, sig = call.headers["authorization"].removeprefix("Bearer ").split(".")
+    after = int(time.time())
+    world.publish(verdict="COMMENT")
+    call, second = world.calls
+    scheme, _, token = call.headers["authorization"].partition(" ")
+    assert scheme == "Bearer"
+    version, payload, sig = token.split(".")
     assert version == "v1"
     expected = hmac.new(CALLER_KEY.encode(), payload.encode(), hashlib.sha256).digest()
     assert base64.urlsafe_b64encode(expected).rstrip(b"=").decode() == sig
-    claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+    claims, second_claims = _claims(call), _claims(second)
+    assert before <= claims["iat"] <= after
+    assert claims["jti"] and second_claims["jti"]
+    assert claims["jti"] != second_claims["jti"]
     assert claims["kid"] == "beast-harness-v1"
     assert claims["aud"] == "beast-harness-verdicts"
     assert claims["exp"] - claims["iat"] == 60
@@ -249,6 +269,7 @@ def test_caller_token_and_session_stamp_name_the_receipt(world: World):
     ],
 )
 def test_bad_arguments_are_refused(world: World, args: dict[str, Any], reason: str):
+    world.forbid_credentials()
     assert world.refused(**args).reason == reason
     assert not world.calls and not world.receipts()
 
@@ -279,6 +300,7 @@ BAD = "bh-00000000bad0"
 def test_one_bad_session_refuses_the_verdict(world: World, session: dict[str, Any], reason: str):
     """Two good families are present too: a bad extra session is never just ignored."""
     world.review(BAD, "claude-sdk", **session)
+    world.forbid_credentials()
     assert world.refused(session_ids=[KIRO, GOOGLE, BAD]).reason == reason
     assert not world.calls and not world.receipts()
 
@@ -323,11 +345,13 @@ def test_model_family_is_the_vendor(driver: str, model: str | None, family: str 
 
 def test_unprovable_family_is_refused(world: World):
     world.review(BAD, "kiro-cli", model="auto")
+    world.forbid_credentials()
     assert world.refused(session_ids=[GOOGLE, BAD]).reason == "unknown_family"
 
 
 def test_two_endpoints_on_one_vendor_are_one_family(world: World):
     world.review(BAD, "codex-app-server")
+    world.forbid_credentials()
     err = world.refused(session_ids=[KIRO, BAD])
     assert err.reason == "too_few_families"
     assert "openai" in str(err)
@@ -344,6 +368,15 @@ def test_two_endpoints_on_one_vendor_are_one_family(world: World):
         ("URL", "http://ring1.example"),
         ("URL", "https://user:pw@ring1.example"),
         ("URL", "https://ring1.example:notaport"),
+        ("URL", "https://ring1.example/a b"),
+        ("URL", "https://ring1.exa\tmple"),
+        ("URL", "https://ring1.exa\nmple"),
+        ("URL", "https://ring1.example/\x7f"),
+        ("URL", "https://ring1.example/\x00"),
+        ("URL", "https://@ring1.example"),
+        ("URL", "https://ring1.example/a@b"),
+        ("URL", "https://ring1.ex\u00e4mple"),
+        ("URL", "https://ring1.example?x=1"),
         ("KEY_ID", ""),
         ("AUDIENCE", ""),
     ],
@@ -358,7 +391,7 @@ def test_incomplete_settings_disable_publishing(world: World, name: str, value: 
 
 
 def _broken_provider(_name: str) -> str:
-    raise SecretResolutionError("op failed")
+    raise SecretResolutionError("op failed: SECRET detail")
 
 
 @pytest.mark.parametrize(
@@ -374,7 +407,7 @@ def test_unusable_caller_key_fails_closed(world: World, provider: Any):
     world.secrets = ChainedSecretProvider([provider])
     err = world.refused()
     assert err.reason == "credential_unavailable"
-    assert "too-short" not in str(err)
+    assert "too-short" not in str(err) and "SECRET" not in str(err)
     assert not world.calls and not world.receipts()
 
 
@@ -439,7 +472,17 @@ def test_certain_refusal_leaves_a_failed_receipt_and_can_be_retried(
     assert world.publish()["state"] == "published"
 
 
+def _unexpected(_request: httpx.Request) -> httpx.Response:
+    raise RuntimeError("SECRET detail")
+
+
+def _invalid_url(_request: httpx.Request) -> httpx.Response:
+    raise httpx.InvalidURL("SECRET detail")  # not an httpx.HTTPError
+
+
 UNCONFIRMED = [
+    _unexpected,
+    _invalid_url,
     _raises(httpx.ReadTimeout),
     _raises(httpx.WriteTimeout),
     _raises(httpx.RemoteProtocolError),
@@ -465,6 +508,8 @@ def test_unconfirmed_post_is_never_sent_twice(world: World, answer: Any):
     (receipt,) = world.receipts()
     assert receipt["state"] == "unknown"
     assert receipt["receipt_id"] in str(err)
+    assert "SECRET" not in str(err)
+    assert ("failed unexpectedly" in str(err)) == (answer in (_unexpected, _invalid_url))
 
     world.answer = None
     again = world.refused()
@@ -493,15 +538,58 @@ def test_unexpected_result_is_never_receipted_as_published(world: World, overrid
     assert [r["state"] for r in world.receipts()] == ["unknown"]
 
 
+@pytest.mark.parametrize(
+    ("status", "template"),
+    [
+        (401, "{}"),
+        (403, "{}"),
+        (403, "non-author {}"),
+        (409, "{}"),
+        (400, "{}"),
+        (502, "GitHub App {}"),
+        (502, "GitHub review REST API returned HTTP 422. {}"),
+        (502, "{}"),
+        (500, "{}"),
+        (200, "{}"),
+    ],
+)
+def test_an_echoed_caller_token_is_never_passed_on(world: World, status: int, template: str):
+    tokens: list[str] = []
+
+    def echo(request: httpx.Request) -> httpx.Response:
+        tokens.append(request.headers["authorization"].removeprefix("Bearer "))
+        text = template.format(request.headers["authorization"])
+        return httpx.Response(status, json={"error": text, "state": text, "commit_id": text})
+
+    world.answer = echo
+    err = world.refused()
+    (token,) = tokens
+    for part in (token, *token.split(".")[1:]):
+        assert part not in str(err)
+        assert part not in json.dumps(world.receipts())
+
+
+def test_review_link_is_kept_only_if_it_is_one(world: World):
+    world.overrides = {"html_url": "https://evil.example/?Bearer v1.x.y"}
+    receipt = world.publish()
+    assert (receipt["state"], receipt["review_url"]) == ("published", "")
+
+
 # -- receipts and duplicates --------------------------------------------------------------
 
 
 def test_same_verdict_is_published_once_per_head(world: World):
     url = world.publish()["review_url"]
+    assert url
+    world.forbid_credentials()
     err = world.refused()
     assert err.reason == "already_published"
     assert url in str(err)
     assert len(world.calls) == 1
+
+
+def test_the_other_verdict_can_follow_on_the_same_head(world: World):
+    world.publish()
     assert world.publish(verdict="COMMENT")["state"] == "published"
 
 
@@ -516,10 +604,29 @@ def test_receipt_is_written_before_the_post(world: World):
     with pytest.raises(KeyboardInterrupt):
         world.publish()
     assert seen == ["publishing"]
-    assert [r["state"] for r in world.receipts()] == ["publishing"]
-    world.answer = None
-    assert world.refused().reason == "publish_in_progress"
+    assert [r["state"] for r in world.receipts()] == ["unknown"]
+
+
+def test_receipt_left_by_a_killed_server_blocks_a_second_post(world: World):
+    """No handler runs when the process dies, so the row stays `publishing`."""
+    seen: list[VerdictPublishError] = []
+
+    def during(_request: httpx.Request) -> httpx.Response:
+        answer, world.answer = world.answer, None
+        seen.append(world.refused())
+        world.answer = answer
+        return httpx.Response(502)
+
+    world.answer = during
+    world.refused()
+    assert [e.reason for e in seen] == ["publish_in_progress"]
     assert len(world.calls) == 1
+
+
+def test_result_that_cannot_be_stored_is_unknown_not_stuck(world: World):
+    world.overrides = {"review_id": 2**70}
+    assert world.refused().reason == "post_unconfirmed"
+    assert [r["state"] for r in world.receipts()] == ["unknown"]
 
 
 def test_concurrent_publish_loses_the_slot_and_does_not_post(world: World):
@@ -539,10 +646,9 @@ def test_concurrent_publish_loses_the_slot_and_does_not_post(world: World):
 
 
 def test_every_failure_reason_is_documented_and_tested():
-    source = Path(verdict_module.__file__).read_text() + Path(ring1_module.__file__).read_text()
-    reasons = set(
-        re.findall(r'(?:_refuse\(\s*|ReviewNotPosted\(\s*|return )"([a-z0-9_]+)"', source)
-    )
+    source = Path(verdict_module.__file__).read_text()
+    reasons = set(re.findall(r'_refuse\(\s*"([a-z0-9_]+)"', source))
+    reasons |= set(ring1_module.NOT_POSTED_MESSAGES)
     assert len(reasons) == 29
     readme = (Path(__file__).parents[1] / "README.md").read_text()
     tests = Path(__file__).read_text()

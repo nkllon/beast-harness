@@ -7,6 +7,9 @@ owner allowlist, PR author and exact head again before it writes.
 Every outcome is one of three: posted, certainly not posted (``ReviewNotPosted``), or
 unconfirmed (``ReviewUnconfirmed``). Anything not recognised is unconfirmed. There is no
 other way to post.
+
+Text from the broker or the secret provider is never passed on, because it could echo a
+credential: callers get a fixed message for each reason.
 """
 
 from __future__ import annotations
@@ -33,6 +36,7 @@ TOKEN_TTL_SECONDS = 60
 READ_TIMEOUT_SECONDS = 150.0
 
 _ENV = "BEAST_HARNESS_GITHUB_BROKER_"
+_URL_TEXT_RE = re.compile(r"[!-?A-~]+")  # printable ASCII without spaces or "@"
 # 502 messages the broker raises only before its write. Any other 502 may follow the write.
 _PRE_WRITE_502 = (
     "Failed to resolve policy from ModelOps service",
@@ -43,11 +47,30 @@ _PRE_WRITE_502 = (
 _REJECTED_502_RE = re.compile(r"GitHub review REST API returned HTTP 4\d\d\.")
 
 
-class ReviewNotPosted(Exception):
-    """Certain: nothing was written to GitHub."""
+NOT_POSTED_MESSAGES = {
+    "not_configured": "Verdict publishing is not configured on this server.",
+    "credential_unavailable": (
+        f"The Ring 1 caller key (BEAST_HARNESS_OP_REF_{SIGNING_KEY_SECRET_NAME}) could not be "
+        "resolved, or is not valid."
+    ),
+    "ring1_unreachable": "Ring 1 is unreachable.",
+    "ring1_auth": "Ring 1 did not accept the harness's caller token.",
+    "ring1_denied": "Ring 1 refused this by policy.",
+    "ring1_rejected": "Ring 1 rejected the request as invalid.",
+    "ring1_upstream": "Ring 1 could not reach ModelOps or GitHub before posting.",
+    "self_authored": "The bot wrote this pull request, so it can't review it.",
+    "app_not_installed": "The GitHub App is not installed on this repository.",
+    "app_permission": "The GitHub App could not get a 'pull_requests: write' token here.",
+    "head_moved": "The pull request has a different head now. The new head needs its own review.",
+    "github_refused": "GitHub rejected the review.",
+}
 
-    def __init__(self, reason: str, message: str) -> None:
-        super().__init__(message)
+
+class ReviewNotPosted(Exception):
+    """Certain: nothing was written to GitHub. ``detail`` must be our own text."""
+
+    def __init__(self, reason: str, detail: str = "") -> None:
+        super().__init__(NOT_POSTED_MESSAGES[reason] + (f" ({detail})" if detail else ""))
         self.reason = reason
 
 
@@ -73,14 +96,18 @@ class Ring1Config:
         if missing:
             raise ValueError("missing " + ", ".join(missing))
         try:
+            # urlsplit silently drops tabs and newlines, so the raw text is checked first;
+            # httpx.URL then proves the client will accept it when a verdict is posted.
             parsed = urlsplit(required["URL"])
+            httpx.URL(required["URL"])
             valid = (
-                parsed.scheme == "https"
+                bool(_URL_TEXT_RE.fullmatch(required["URL"]))
+                and parsed.scheme == "https"
                 and bool(parsed.hostname)
-                and not (parsed.username or parsed.password or parsed.query or parsed.fragment)
+                and not (parsed.query or parsed.fragment)
                 and (parsed.port is None or parsed.port > 0)
             )
-        except ValueError:
+        except (ValueError, httpx.InvalidURL):
             valid = False
         if not valid:
             raise ValueError(f"{_ENV}URL must be an https URL without credentials")
@@ -126,14 +153,11 @@ class Ring1ReviewPoster:
     def authorize(self, receipt_id: str) -> str:
         """A single-use caller token naming this receipt, which the broker's audit records."""
         if self._config is None:
-            raise ReviewNotPosted(
-                "not_configured",
-                f"Verdict publishing is not configured on this server: {self._config_error}.",
-            )
+            raise ReviewNotPosted("not_configured", self._config_error)
         try:
             key = self._secrets.get_secret(SIGNING_KEY_SECRET_NAME) if self._secrets else None
             if not key:
-                raise HarnessError("it is not resolvable")
+                raise ReviewNotPosted("credential_unavailable")
             return mint_modelops_service_token(
                 key_id=self._config.key_id,
                 signing_key=key.encode("utf-8"),
@@ -143,12 +167,8 @@ class Ring1ReviewPoster:
                 audience=self._config.audience,
                 ttl_seconds=TOKEN_TTL_SECONDS,
             )
-        except HarnessError as exc:
-            raise ReviewNotPosted(
-                "credential_unavailable",
-                f"The Ring 1 caller key (BEAST_HARNESS_OP_REF_{SIGNING_KEY_SECRET_NAME}) is not "
-                f"usable: {exc}",
-            ) from None
+        except HarnessError:
+            raise ReviewNotPosted("credential_unavailable") from None
 
     def post(
         self, token: str, *, repo: str, number: int, head_sha: str, event: str, body: str
@@ -175,9 +195,7 @@ class Ring1ReviewPoster:
                     headers={"Authorization": f"Bearer {token}"},
                 )
         except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
-            raise ReviewNotPosted(
-                "ring1_unreachable", f"Ring 1 is unreachable ({type(exc).__name__})."
-            ) from None
+            raise ReviewNotPosted("ring1_unreachable", type(exc).__name__) from None
         except httpx.HTTPError as exc:
             raise ReviewUnconfirmed(f"Ring 1's answer was lost ({type(exc).__name__})") from None
         try:
@@ -190,11 +208,10 @@ class Ring1ReviewPoster:
         if not isinstance(raw_error, str):
             # Not the broker's own answer (a proxy in front of it, for example).
             raise ReviewUnconfirmed(f"Ring 1 answered HTTP {resp.status_code} without a reason")
-        error = " ".join(raw_error.split())[:300]
-        reason = _not_posted_reason(resp.status_code, error)
+        reason = _not_posted_reason(resp.status_code, raw_error)
         if reason is None:
-            raise ReviewUnconfirmed(f"Ring 1 answered HTTP {resp.status_code}: {error}")
-        raise ReviewNotPosted(reason, f"Ring 1 refused (HTTP {resp.status_code}): {error}")
+            raise ReviewUnconfirmed(f"Ring 1 answered HTTP {resp.status_code}")
+        raise ReviewNotPosted(reason, f"HTTP {resp.status_code}")
 
 
 def _not_posted_reason(status: int, error: str) -> str | None:

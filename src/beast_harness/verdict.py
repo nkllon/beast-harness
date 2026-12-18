@@ -451,18 +451,32 @@ class VerdictPublisher:
                 body=body,
             )
             self._verify(result, request, body_sha256)
+            return self.receipts.finish(
+                receipt_id,
+                "published",
+                review_id=result["review_id"],
+                review_url=_review_url(result.get("html_url"), request),
+            )
         except ReviewNotPosted as exc:
             self.receipts.finish(receipt_id, "failed", error_reason=exc.reason)
-            raise _refuse(exc.reason, f"{exc} Nothing was posted.") from None
+            raise _refuse(
+                exc.reason,
+                f"{exc} Nothing was posted. Ring 1's audit log may say more, under session "
+                f"{receipt_id}.",
+            ) from None
         except ReviewUnconfirmed as exc:
             self.receipts.finish(receipt_id, "unknown", error_reason="post_unconfirmed")
             raise _refuse("post_unconfirmed", f"{exc}. {_unknown_advice(receipt_id)}") from None
-        return self.receipts.finish(
-            receipt_id,
-            "published",
-            review_id=result["review_id"],
-            review_url=str(result.get("html_url") or ""),
-        )
+        except BaseException as exc:
+            # Whatever went wrong, the post may have been sent: never leave `publishing`.
+            self.receipts.finish(receipt_id, "unknown", error_reason="post_unconfirmed")
+            if not isinstance(exc, Exception):
+                raise
+            raise _refuse(
+                "post_unconfirmed",
+                f"The post failed unexpectedly ({type(exc).__name__}). "
+                f"{_unknown_advice(receipt_id)}",
+            ) from None
 
     def _refuse_if_held(self, request: _Request) -> None:
         held = self.receipts.holder(request.review_pr, request.head_sha, request.verdict)
@@ -472,8 +486,8 @@ class VerdictPublisher:
         if held["state"] == "published":
             raise _refuse(
                 "already_published",
-                f"{what} is already published: {held['review_url']} "
-                f"(receipt {held['receipt_id']}).",
+                f"{what} is already published: review {held['review_id']} "
+                f"{held['review_url']} (receipt {held['receipt_id']}).",
             )
         if held["state"] == "publishing":
             raise _refuse(
@@ -502,6 +516,16 @@ class VerdictPublisher:
             wrong.append("review_id")
         if wrong:
             raise ReviewUnconfirmed(f"Ring 1 reported an unexpected {', '.join(wrong)}")
+
+
+def _review_url(value: Any, request: _Request) -> str:
+    """Ring 1's link to the review, kept only if it is exactly that."""
+    pattern = (
+        rf"https://github\.com/{re.escape(request.repo)}/pull/{request.number}"
+        r"#pullrequestreview-[0-9]+"
+    )
+    ok = isinstance(value, str) and re.fullmatch(pattern, value, re.IGNORECASE)
+    return value if ok else ""
 
 
 def _unknown_advice(receipt_id: str) -> str:

@@ -89,7 +89,7 @@ Refused while posting. Nothing was posted, and the same call can be tried again 
 - `github_refused`: GitHub rejected the review.
 
 Not known:
-- `post_unconfirmed`: the answer was lost or unexpected, so the review may or may not be on the PR.
+- `post_unconfirmed`: the answer was lost or unexpected, or the post failed in an unexpected way, so the review may or may not be on the PR.
 
 **Model family** is the model's vendor, read from the ledger. Kiro serves several vendors' models, so a Kiro review counts only if it was started with an explicit `facets.model`.
 
@@ -97,8 +97,8 @@ Not known:
 
 **Unconfirmed posts are never retried.** Ring 1 has no route for looking a review up, so the harness can't tell whether an unconfirmed post landed. It refuses that verdict on that head from then on. Look for the receipt id on the PR.
 
-**Ring 1.** Posts go through the eudorus GitHub broker (`POST /v1/github/reviews`), so the App's private key never reaches this host. There is no other posting path. Ring 1 does not check whether the PR is still open. Publishing stays off until these are set:
-- `BEAST_HARNESS_GITHUB_BROKER_URL` (https), `BEAST_HARNESS_GITHUB_BROKER_KEY_ID` and `BEAST_HARNESS_GITHUB_BROKER_AUDIENCE`; optionally `_RUNTIME` (default `beast-harness-mcp`) and `_SUBJECT` (default `beast-harness-verdict`);
+**Ring 1.** Posts go through the eudorus GitHub broker (`POST /v1/github/reviews`), so the App's private key never reaches this host. There is no other posting path. Ring 1's error text is never passed on, because it could echo a credential: a refusal has a fixed message for its reason, plus the HTTP status. Ring 1's audit log, under the receipt id, may say more. Ring 1 does not check whether the PR is still open. Publishing stays off until these are set:
+- `BEAST_HARNESS_GITHUB_BROKER_URL` (https, with no spaces, control characters, `@`, query or fragment), `BEAST_HARNESS_GITHUB_BROKER_KEY_ID` and `BEAST_HARNESS_GITHUB_BROKER_AUDIENCE`; optionally `_RUNTIME` (default `beast-harness-mcp`) and `_SUBJECT` (default `beast-harness-verdict`);
 - `BEAST_HARNESS_OP_REF_GITHUB_BROKER_SIGNING_KEY`: the `op://` reference of the harness's Ring 1 caller key.
 
 `/metrics` exposes `beast_harness_verdicts_published_total{verdict}` and `beast_harness_verdict_refusals_total{reason}`.
