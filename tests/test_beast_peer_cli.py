@@ -826,6 +826,21 @@ def test_unsafe_configuration_never_touches_the_working_directory(
         env, ["ring", "--to", "kiro-x", "--url", COMMENT, "--as", "../x"], cwd=work, ok=False
     )
     assert proc.returncode == 2 and "bad peer id" in proc.stderr
+    # A rejected id is never echoed back, from any source and any command.
+    secret = "Bearer-SENTINEL-" + "z" * 9000
+    for argv, envvar in (
+        (["watch", "--as", secret], None),
+        (["inbox", "--as", secret], None),
+        (["ring", "--to", secret, "--url", COMMENT], None),
+        (["watch"], secret),
+        (["ack", "--as", "codex-x-00000000", secret], None),
+    ):
+        if envvar:
+            env["BEAST_PEER_ID"] = envvar
+        proc = _run(env, argv, cwd=work, ok=False)
+        env.pop("BEAST_PEER_ID", None)
+        assert proc.returncode == 2, argv
+        assert "SENTINEL" not in proc.stdout + proc.stderr and len(proc.stderr) < 300, argv
 
 
 def test_installer_idempotent_with_spaces_in_home(tmp_path: Path) -> None:

@@ -131,6 +131,10 @@ _HOOK_CONTEXT: dict[str, Any] = {}  # what cmd_hook needs if the budget runs out
 DESCRIPTION = "beast-peer: automatic Beast Network peer membership and one-call doorbells."
 
 
+# A rejected id is never echoed: it may be anything (a pasted secret, a long string).
+PEER_ID_RULE = "bad peer id: it must match [a-z0-9][a-z0-9._-]{1,62}"
+
+
 class PeerCliError(RuntimeError):
     pass
 
@@ -370,7 +374,7 @@ def _state_dir() -> Path:
 
 def _state_path(peer_id: str) -> Path:
     if not PEER_ID_RE.fullmatch(peer_id):
-        raise PeerCliError(f"bad peer id {peer_id!r}")
+        raise PeerCliError(PEER_ID_RULE)
     return _state_dir() / f"{peer_id}.json"
 
 
@@ -944,7 +948,7 @@ def _resolve_sender(args: argparse.Namespace) -> dict[str, Any]:
     explicit = getattr(args, "as_peer", None) or os.environ.get("BEAST_PEER_ID", "").strip()
     if explicit:
         if not PEER_ID_RE.fullmatch(explicit):
-            raise PeerCliError(f"bad peer id {explicit!r}")
+            raise PeerCliError(PEER_ID_RULE)
         st = load_state(explicit)
         if not st:
             raise PeerCliError(f"no local state for peer {explicit!r} (has its hook run?)")
@@ -1066,7 +1070,7 @@ def post_comment(issue: str, body: str, peer_id: str) -> str:
 def cmd_ring(args: argparse.Namespace) -> int:
     for to in args.to:
         if not PEER_ID_RE.fullmatch(to):
-            raise PeerCliError(f"bad peer id {to!r}")
+            raise PeerCliError(PEER_ID_RULE)
     note = (args.note or "").strip()
     if len(note) > MAX_NOTE_CHARS:
         raise PeerCliError("--note is at most 200 characters; put the substance in the comment")
@@ -1131,7 +1135,7 @@ def cmd_ring(args: argparse.Namespace) -> int:
 def cmd_ack(args: argparse.Namespace) -> int:
     for did in args.doorbell_ids:
         if not DOORBELL_ID_RE.fullmatch(did):
-            raise PeerCliError(f"bad doorbell id {did!r}")
+            raise PeerCliError("bad doorbell id: it must look like db-<16 hex>")
     state = _resolve_sender(args)
     with _mcp() as mcp:
         reply = _with_lease(
