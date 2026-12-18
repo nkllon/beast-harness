@@ -78,7 +78,8 @@ DEFAULT_LOCK_FILE = Path(
     if sys.platform == "darwin"
     else "/run/lock/beast-harness-reconcile.lock"
 )
-# Exit code of the eudorus deploy when a precondition fails before anything changed.
+# Exit code of the eudorus deploy when a precondition fails before anything changed (its
+# DeployRefused; every other failure exits 1 or 2). Nothing to wait for or reconnect to.
 DEPLOY_REFUSED_RC = 3
 _BEARER_RE = re.compile(r"^[\x21-\x7e]{1,4096}$")
 
@@ -512,7 +513,9 @@ class ReconcileRunner:
         try:
             # The shared lock directory (on zane under the sticky /Users/Shared) is created
             # once, readable by every account; the lock file itself is private.
-            self.lock_file.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+            if not self.lock_file.parent.is_dir():
+                self.lock_file.parent.mkdir(parents=True, exist_ok=True)
+                os.chmod(self.lock_file.parent, 0o755)  # not left to the umask
             fd = os.open(self.lock_file, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
         except OSError as exc:
             raise RunnerError(
