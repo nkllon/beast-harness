@@ -561,17 +561,22 @@ async def test_inbox_long_poll_validates_and_bounds_waiters(tmp_path: Path) -> N
     )
     assert body["ok"] is False and "superseded" in body["message"]
 
-    # Per-peer cap: the ninth concurrent waiter is refused, the eight are released cleanly.
-    tasks = [
-        asyncio.ensure_future(mcp.call_tool("peer_inbox", {**base, "wait_seconds": 60}))
-        for _ in range(server.MAX_INBOX_WAITERS_PER_PEER)
-    ]
+    # Per-peer cap: a ninth waiter evicts the oldest (say a killed watcher's ghost),
+    # which returns at once with an ordinary reply; the newcomer keeps waiting.
+    tasks = []
+    for _ in range(server.MAX_INBOX_WAITERS_PER_PEER):
+        tasks.append(
+            asyncio.ensure_future(mcp.call_tool("peer_inbox", {**base, "wait_seconds": 60}))
+        )
+        await asyncio.sleep(0.05)  # keep their order
     await asyncio.sleep(0.5)
-    body = _json(await mcp.call_tool("peer_inbox", {**base, "wait_seconds": 60}))
-    assert body["ok"] is False and "Too many" in body["message"]
-    for t in tasks:
+    ninth = asyncio.ensure_future(mcp.call_tool("peer_inbox", {**base, "wait_seconds": 60}))
+    first = _json(await asyncio.wait_for(tasks[0], 5))
+    assert first["ok"] is True and first["doorbells"] == []
+    assert not ninth.done() and not any(t.done() for t in tasks[1:])
+    for t in [*tasks[1:], ninth]:
         t.cancel()
-    await asyncio.gather(*tasks, return_exceptions=True)
+    await asyncio.gather(*tasks[1:], ninth, return_exceptions=True)
     body = _json(await mcp.call_tool("peer_inbox", {**base, "wait_seconds": 0.2}))
     assert body["ok"] is True  # cancelled waiters were removed
 
@@ -613,3 +618,64 @@ async def test_long_poll_is_not_hidden_by_ignored_doorbells_beyond_limit(tmp_pat
 
     bad = _json(await mcp.call_tool("peer_inbox", {**args, "include_acked": True}))
     assert bad["ok"] is False and "include_acked" in bad["message"]
+
+
+async def test_a_ring_landing_during_the_inbox_read_is_not_lost(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The ring commits after event.clear() but before the waiter sleeps: still a prompt wake."""
+    import time as _time
+
+    from beast_harness import mcp_server as server
+
+    monkeypatch.setattr(server, "INBOX_RECHECK_SECONDS", 60.0)
+    registry = PeerRegistry(tmp_path / "peers.sqlite3")
+    mcp = build_mcp_server(_substrate(tmp_path, registry))
+    a, b = _pair(registry)
+    real_inbox = registry.inbox
+    rung: list[str] = []
+
+    def inbox_then_ring(**kwargs: Any) -> dict[str, Any]:
+        body = real_inbox(**kwargs)  # read sees nothing new...
+        if not rung:  # ...and the ring lands before the waiter starts waiting
+            rung.append(
+                registry.notify(
+                    from_peer=a["peer_id"],
+                    from_lease_id=a["lease_id"],
+                    to_peer="codex-eudorus",
+                    url=COMMENT,
+                )["doorbell_id"]
+            )
+        return body
+
+    monkeypatch.setattr(registry, "inbox", inbox_then_ring)
+    started = _time.monotonic()
+    body = _json(
+        await mcp.call_tool(
+            "peer_inbox",
+            {"peer_id": "codex-eudorus", "lease_id": b["lease_id"], "wait_seconds": 60},
+        )
+    )
+    assert _time.monotonic() - started < 5  # not the 60 s recheck
+    assert [d["doorbell_id"] for d in body["doorbells"]] == rung
+
+
+async def test_waiting_watchers_are_visible_in_metrics(tmp_path: Path) -> None:
+    import asyncio
+
+    registry = PeerRegistry(tmp_path / "peers.sqlite3")
+    mcp = build_mcp_server(_substrate(tmp_path, registry))
+    _a, b = _pair(registry)
+    task = asyncio.ensure_future(
+        mcp.call_tool(
+            "peer_inbox",
+            {"peer_id": "codex-eudorus", "lease_id": b["lease_id"], "wait_seconds": 60},
+        )
+    )
+    await asyncio.sleep(0.5)
+    assert 'beast_harness_peer_inbox_waiters{peer="codex-eudorus"} 1' in render_prometheus_metrics()
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
+    assert 'beast_harness_peer_inbox_waiters{peer="codex-eudorus"}' not in (
+        render_prometheus_metrics()
+    )

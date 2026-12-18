@@ -93,6 +93,7 @@ WATCH_TIMEOUT_SECONDS = 8 * 3600.0
 WATCH_MAX_TIMEOUT_SECONDS = 24 * 3600.0
 WATCH_FALLBACK_POLL_SECONDS = 60.0  # only against a server without the long-poll
 WATCH_BACKOFF_SECONDS = (5.0, 300.0)
+WATCH_EARLY_SECONDS = 2.0  # a long-poll that answers sooner with nothing new is throttled
 FAMILIES = ("claude-code", "codex", "antigravity", "kiro", "other")
 FAMILY_PREFIX = {
     "claude-code": "claude",
@@ -652,8 +653,8 @@ def render_doorbells(
 def watch_instruction(family: str, peer_id: str) -> str:
     """How this family keeps a doorbell watcher running, so a ring reaches it mid-turn.
 
-    Only families whose background-task behaviour we know get one (Antigravity from its
-    own answer on nkllon/beast-harness#8); Kiro keeps the prompt hooks until it answers.
+    Only families whose background-task behaviour we know get one. Kiro keeps the prompt
+    hooks until it answers on nkllon/beast-harness#8.
     """
     cmd = f"beast-peer watch --as {peer_id}"
     if family == "claude-code":
@@ -666,15 +667,10 @@ def watch_instruction(family: str, peer_id: str) -> str:
             "start it now in a background terminal and keep working; look at that terminal "
             "between steps. When it has exited it has printed a doorbell"
         )
-    elif family == "antigravity":
-        # From Antigravity's own answer on nkllon/beast-harness#8: a backgrounded
-        # run_command wakes the agent with its output when it exits, mid-turn or idle.
-        how = (
-            "in the Antigravity IDE start it now with run_command and WaitMsBeforeAsync 500 "
-            "(not as a daemon). You are woken with its output when it exits, even mid-turn; "
-            "after an IDE restart start it again (manage_task list shows whether it runs)"
-        )
     else:
+        # Not "antigravity": that family's hooks are Gemini CLI's, which has none of the
+        # Antigravity IDE tools; a watcher run in the foreground there would block its
+        # turn. The Antigravity IDE (no hooks) gets its watcher from the guidance block.
         return ""
     return (
         f"Doorbell watcher: so a ring reaches you while you are busy, {how}: {cmd}  "
@@ -1224,7 +1220,8 @@ def cmd_watch(args: argparse.Namespace) -> int:
     backoff, last_error = WATCH_BACKOFF_SECONDS[0], ""
     cmd = shlex.split(os.environ.get("BEAST_PEER_MCP_CMD", "")) or [DEFAULT_MCP_CMD]
     mcp: StdioMcp | None = None
-    signal.signal(signal.SIGTERM, _sigterm)  # so the proxy is closed, not orphaned
+    previous = signal.signal(signal.SIGTERM, _sigterm)  # so the proxy is closed, not orphaned
+    early = 0
     try:
         while True:
             remaining = deadline - time.monotonic()
@@ -1274,9 +1271,21 @@ def cmd_watch(args: argparse.Namespace) -> int:
                 save_state(pid, latest)
             if new:
                 return 0
+            left = deadline - time.monotonic()
             if not reply.get("wait_supported"):  # an older server answers at once
-                time.sleep(max(0.0, min(WATCH_FALLBACK_POLL_SECONDS, deadline - time.monotonic())))
+                time.sleep(max(0.0, min(WATCH_FALLBACK_POLL_SECONDS, left)))
+            elif wait > WATCH_EARLY_SECONDS and read_at - sent_at < WATCH_EARLY_SECONDS:
+                # It answered at once with nothing new to us (say a doorbell this client
+                # cannot parse): back off rather than spin on it.
+                early += 1
+                pause = min(
+                    WATCH_BACKOFF_SECONDS[0] * 2 ** min(early - 1, 6), WATCH_BACKOFF_SECONDS[1]
+                )
+                time.sleep(max(0.0, min(pause, left)))
+            else:
+                early = 0
     finally:
+        signal.signal(signal.SIGTERM, previous)
         if mcp is not None:
             mcp.close()
     why = f" (last error: {last_error})" if last_error else ""

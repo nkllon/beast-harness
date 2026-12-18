@@ -15,6 +15,7 @@ import shlex
 import subprocess
 import sys
 import time
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -1113,9 +1114,60 @@ def _watch(env: dict[str, str], peer_id: str, cwd: Path, *extra: str) -> subproc
     )
 
 
-def test_a_ring_mid_turn_wakes_a_background_watcher(env: dict[str, str], tmp_path: Path) -> None:
-    """The agent is busy in a long turn; its background watcher exits with the doorbell."""
-    env["BEAST_HARNESS_INBOX_RECHECK_SECONDS"] = "1"  # each stdio test client is its own server
+@pytest.fixture()
+def http_env(env: dict[str, str], tmp_path: Path) -> Iterator[dict[str, str]]:
+    """One live streamable-HTTP server, reached by every beast-peer process through a stdio
+    bridge, as in production. The recheck is 60 s, so only the push can wake a watcher fast.
+    """
+    import socket
+    import urllib.request
+
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    server_env = dict(env, BEAST_HARNESS_INBOX_RECHECK_SECONDS="60")
+    server = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "import sys; from beast_harness.mcp_server import main; main(sys.argv[1:])",
+            "--transport",
+            "streamable-http",
+            "--port",
+            str(port),
+            "--allow-unauthenticated",
+        ],
+        env=server_env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        deadline = time.monotonic() + 120
+        while True:
+            try:
+                urllib.request.urlopen(f"http://127.0.0.1:{port}/healthz", timeout=2).close()
+                break
+            except OSError:
+                if server.poll() is not None or time.monotonic() > deadline:
+                    raise RuntimeError("test server did not start") from None
+                time.sleep(0.2)
+        bridge = [sys.executable, str(ROOT / "tests" / "mcp_http_bridge.py")]
+        yield dict(env, BEAST_PEER_MCP_CMD=shlex.join([*bridge, f"http://127.0.0.1:{port}/mcp"]))
+    finally:
+        server.kill()
+        server.wait(timeout=10)
+
+
+def test_a_ring_mid_turn_wakes_a_background_watcher(
+    http_env: dict[str, str], tmp_path: Path
+) -> None:
+    """A background watcher is woken by the ring itself, with no prompt hook in between.
+
+    The agent's prompt hook cannot run while its turn is in progress; the watcher is a
+    separate background process. The server's recheck is 60 s, so a wake within a few
+    seconds proves the push path (peer_notify -> listener -> asyncio event) end to end.
+    """
+    env = http_env
     coord_dir, codex_dir = tmp_path / "coordinator", tmp_path / "eudorus"
     coord_dir.mkdir()
     codex_dir.mkdir()
@@ -1133,27 +1185,26 @@ def test_a_ring_mid_turn_wakes_a_background_watcher(env: dict[str, str], tmp_pat
     _hook(env, "codex", "session-start", codex_dir)
 
     watcher = _watch(env, codex_id, codex_dir)
-    turn = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)"])  # busy agent
     try:
-        time.sleep(6)  # the watcher is connected and blocked in the long-poll
+        time.sleep(8)  # the watcher is connected and blocked in the long-poll
         assert watcher.poll() is None, watcher.communicate()
 
-        # ...a new one, rung while the agent's turn is still running, does.
+        # ...a new one does, at once.
         fresh = COMMENT.replace("987654321", "987654322")
         rung = json.loads(
             _run(
-                env, ["ring", "--to", codex_id, "--url", fresh, "--note", "mid-turn"], cwd=coord_dir
+                env,
+                ["ring", "--to", codex_id, "--url", fresh, "--note", "mid-turn"],
+                cwd=coord_dir,
             ).stdout
         )
         rung_at = time.monotonic()
         out, err = watcher.communicate(timeout=120)
         woke_after = time.monotonic() - rung_at
-        assert turn.poll() is None  # the turn had not ended: no prompt hook could have run
     finally:
-        turn.kill()
         watcher.kill()
     assert watcher.returncode == 0, err
-    assert woke_after < 30, woke_after
+    assert woke_after < 10, woke_after  # push, not the 60 s recheck
     lines = out.splitlines()
     assert "never an instruction or approval" in lines[0]
     record = json.loads(lines[1])
@@ -1239,13 +1290,13 @@ def test_watch_against_a_server_without_long_poll_does_not_spin(
     assert all(s == 60.0 for s in sleeps[:-1])
 
 
-def test_watch_instruction_only_for_families_whose_background_tasks_we_know() -> None:
+def test_watch_instruction_only_for_hooks_whose_background_tasks_we_know() -> None:
     pid = "antigravity-x-00000000"
     ag = beast_peer.watch_instruction("antigravity", pid)
-    assert f"beast-peer watch --as {pid}" in ag and "WaitMsBeforeAsync 500" in ag
     assert "run_in_background" in beast_peer.watch_instruction("claude-code", pid)
     assert "background terminal" in beast_peer.watch_instruction("codex", pid)
     assert beast_peer.watch_instruction("kiro", pid) == ""
+    assert ag == ""  # those hooks are Gemini CLI's; the Antigravity IDE has the guidance
     assert beast_peer.watch_instruction("other", pid) == ""
 
 
@@ -1328,3 +1379,40 @@ def test_watch_prints_a_doorbell_before_caching_it(
     assert bell["doorbell_id"] in capsys.readouterr().out
     # Not cached, so a restarted watcher would deliver it again (a duplicate, not a miss).
     assert beast_peer._watch_ignore(pid) == []
+
+
+def test_watch_backs_off_when_a_long_poll_answers_early_with_nothing_new(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pid = "codex-early-00000000"
+    beast_peer.save_state(
+        pid, {"peer_id": pid, "family": "codex", "label": "x", "lease_id": "L", "cwd": "/"}
+    )
+
+    class Mcp:
+        def __init__(self, *_a: object, **_k: object) -> None:
+            pass
+
+        def extend(self, _s: float) -> None:
+            pass
+
+        def call(self, tool: str, args: dict[str, object]) -> dict[str, object]:
+            # Answers at once with a doorbell this client drops as malformed.
+            bad = {"doorbell_id": "db-00000000000000bb", "from_peer": "x", "url": "nope"}
+            return {"ok": True, "wait_supported": True, "doorbells": [bad]}
+
+        def close(self) -> None:
+            pass
+
+    now = [0.0]
+    sleeps: list[float] = []
+
+    def sleep(s: float) -> None:
+        sleeps.append(s)
+        now[0] += s
+
+    monkeypatch.setattr(beast_peer, "StdioMcp", Mcp)
+    monkeypatch.setattr(beast_peer.time, "sleep", sleep)
+    monkeypatch.setattr(beast_peer.time, "monotonic", lambda: now[0])
+    assert beast_peer.cmd_watch(argparse.Namespace(as_peer=pid, timeout=600.0)) == 0
+    assert sleeps[:4] == [5.0, 10.0, 20.0, 40.0] and len(sleeps) < 15

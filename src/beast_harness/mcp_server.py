@@ -31,6 +31,7 @@ from beast_harness.peers import (
 from beast_harness.secrets import OnePasswordSecretProvider
 from beast_harness.substrate import HarnessSubstrate, create_default_substrate
 from beast_harness.telemetry import (
+    METRICS,
     bind_trace_context,
     get_current_trace_id,
     render_prometheus_metrics,
@@ -97,11 +98,17 @@ class _InboxWaiters:
 
     ``peer_notify`` runs in a worker thread, so the wake-up is handed to the event loop
     with ``call_soon_threadsafe``. Waiting costs no thread and no database polling.
+
+    A client that disconnects mid-wait (a killed watcher) is not cancelled by the MCP
+    transport, so its waiter lingers until its wait_seconds end. So that such ghosts can
+    never lock a peer out, a new waiter on a full peer evicts that peer's oldest one,
+    which returns at once with an ordinary reply.
     """
 
     def __init__(self) -> None:
         self._loop: asyncio.AbstractEventLoop | None = None
-        self._by_peer: dict[str, set[asyncio.Event]] = {}
+        self._by_peer: dict[str, dict[asyncio.Event, None]] = {}  # insertion-ordered
+        self._evicted: set[asyncio.Event] = set()
         self._hooked: set[int] = set()
 
     def _wake(self, peer_id: str) -> None:
@@ -116,27 +123,47 @@ class _InboxWaiters:
     def total(self) -> int:
         return sum(len(v) for v in self._by_peer.values())
 
+    def prometheus_lines(self) -> list[str]:
+        """Waiting long-polls per peer (read at scrape time from another thread)."""
+        from beast_harness.telemetry import _format_labels
+
+        counts = {peer: len(events) for peer, events in list(self._by_peer.items())}
+        lines = [
+            "# HELP beast_harness_peer_inbox_waiters Long-polling peer_inbox calls now waiting.",
+            "# TYPE beast_harness_peer_inbox_waiters gauge",
+        ]
+        for peer, n in sorted(counts.items()):
+            lines.append(f"beast_harness_peer_inbox_waiters{_format_labels((('peer', peer),))} {n}")
+        return lines
+
     def add(self, registry: PeerRegistry, peer_id: str) -> asyncio.Event:
         self._loop = asyncio.get_running_loop()
         if id(registry) not in self._hooked:
             registry.add_doorbell_listener(self._on_doorbell)
             self._hooked.add(id(registry))
-        waiting = self._by_peer.setdefault(peer_id, set())
-        if len(waiting) >= MAX_INBOX_WAITERS_PER_PEER or self.total() >= MAX_INBOX_WAITERS:
-            if not waiting:
-                self._by_peer.pop(peer_id, None)
+        waiting = self._by_peer.get(peer_id, {})
+        if len(waiting) >= MAX_INBOX_WAITERS_PER_PEER:
+            oldest = next(iter(waiting))
+            del waiting[oldest]
+            self._evicted.add(oldest)
+            oldest.set()
+        elif self.total() >= MAX_INBOX_WAITERS:
             raise PeerError(
-                f"Too many callers are already waiting on peer {peer_id!r} or on this server; "
-                "retry later or call peer_inbox without wait_seconds."
+                "Too many callers are already waiting on this server; retry later or call "
+                "peer_inbox without wait_seconds."
             )
         event = asyncio.Event()
-        waiting.add(event)
+        self._by_peer.setdefault(peer_id, {})[event] = None
         return event
 
+    def evicted(self, event: asyncio.Event) -> bool:
+        return event in self._evicted
+
     def remove(self, peer_id: str, event: asyncio.Event) -> None:
+        self._evicted.discard(event)
         waiting = self._by_peer.get(peer_id)
         if waiting is not None:
-            waiting.discard(event)
+            waiting.pop(event, None)
             if not waiting:
                 del self._by_peer[peer_id]
 
@@ -219,6 +246,7 @@ def build_mcp_server(substrate: HarnessSubstrate | None = None):
         return registry
 
     waiters = _InboxWaiters()
+    METRICS.register_collector("peer_inbox_waiters", waiters.prometheus_lines)
 
     @mcp.tool()
     async def peer_register(
@@ -328,6 +356,7 @@ def build_mcp_server(substrate: HarnessSubstrate | None = None):
                 body = await read()
             else:
                 pid = peer_id.strip()
+                await read()  # a bad id or lease fails here, before it can take a slot
                 event = waiters.add(registry, pid)
                 try:
                     while True:
@@ -339,7 +368,7 @@ def build_mcp_server(substrate: HarnessSubstrate | None = None):
                             if d["acked_at"] is None and d["doorbell_id"] not in ignore
                         ]
                         remaining = deadline - loop.time()
-                        if new or remaining <= 0:
+                        if new or remaining <= 0 or waiters.evicted(event):
                             break
                         with contextlib.suppress(TimeoutError):
                             await asyncio.wait_for(
