@@ -18,15 +18,17 @@ runner, run on zane by the operator (or a timer the operator installs), then:
    only if the deploy produced exactly what the request asked for (``superseded`` if the model
    moved during the deploy, ``failed`` otherwise).
 
-Only one runner works on a host at a time: each run holds an exclusive lock on
-``<log_dir>/runner.lock`` from stale-claim recovery through the final status update, so a
-claim can only go stale when the runner that made it has exited.
+Only one runner works on a host at a time: each run holds an exclusive lock on one fixed
+host path (``/run/lock/beast-harness-reconcile.lock``, or ``--lock-file``) from stale-claim
+recovery through the final status update, and the deploy it starts inherits that lock. A claim
+can therefore only go stale once the runner and its deploy have both exited. A dry run takes
+the same lock and creates the lock file and the private log directory, nothing else.
 
-Without ``--execute`` it only prints what it would do and changes nothing. It never prints the
-operator bearer; deploy output goes to a private 0600 log file, not to stdout. The bearer never
-follows a redirect and is sent over plain http only to a loopback or tailnet address. Standard
-library only, so it runs with the host's python3. Exit status: 0 done or nothing to do, 1 runner
-error, 2 the deploy failed.
+Without ``--execute`` it only prints what it would do and changes no request or container.
+It never prints the operator bearer; deploy output goes to a private 0600 log file, not to
+stdout. The bearer never follows a redirect and is sent over plain http only to a loopback or
+tailnet address. Standard library only, so it runs with the host's python3. Exit status: 0 done
+or nothing to do, 1 runner error, 2 the deploy failed.
 """
 
 from __future__ import annotations
@@ -63,6 +65,8 @@ _SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 _CONTAINER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 _PRINTABLE_RE = re.compile(r"[^ -~]")
 DEFAULT_CLAIM_TIMEOUT_SECONDS = 1800.0
+# One path for every account on the host (/run/lock is the shared, sticky lock directory).
+DEFAULT_LOCK_FILE = Path("/run/lock/beast-harness-reconcile.lock")
 
 
 def _safe_text(value: Any, limit: int = 200) -> str:
@@ -249,6 +253,8 @@ class ReconcileRunner:
     )
     claim_timeout: float = DEFAULT_CLAIM_TIMEOUT_SECONDS
     now: Callable[[], float] = time.time
+    lock_file: Path = DEFAULT_LOCK_FILE
+    _lock_fd: int | None = field(default=None, init=False, repr=False)
 
     def _deploy_cmd(self, *, dry_run: bool) -> list[str]:
         cmd = [str(self.eudorus_root / DEPLOY_SCRIPT), "--environment", self.environment]
@@ -386,19 +392,29 @@ class ReconcileRunner:
 
     @contextlib.contextmanager
     def _host_lock(self):
-        """Exclusive, non-blocking host lock held for a whole run. The kernel drops it when the
-        process exits, so a claim left behind by a crashed runner can be recovered, while a
-        runner that is still deploying can never have its claim failed under it."""
-        self.log_dir.mkdir(parents=True, exist_ok=True)
-        os.chmod(self.log_dir, 0o700)
-        fd = os.open(self.log_dir / "runner.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        """Exclusive, non-blocking host lock held for a whole run, at one fixed path for every
+        account on the host. The deploy child inherits the lock descriptor, so the lock is held
+        until both the runner and any deploy it started have exited: a claim can only go stale
+        once nothing is working on it. A lock file owned by another account cannot be opened,
+        which fails closed rather than running a second, unsynchronised runner."""
+        try:
+            fd = os.open(self.lock_file, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        except OSError as exc:
+            raise RunnerError(
+                f"Cannot open the runner lock {self.lock_file} ({exc.strerror}); run every "
+                "reconcile runner on this host as the same account, or pass --lock-file."
+            ) from None
         try:
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
-                raise RunnerError("Another reconcile runner is active on this host.") from None
+                raise RunnerError(
+                    "Another reconcile runner, or a deploy it started, is active on this host."
+                ) from None
+            self._lock_fd = fd
             yield
         finally:
+            self._lock_fd = None
             os.close(fd)
 
     def run_once(self) -> dict[str, Any]:
@@ -468,6 +484,8 @@ class ReconcileRunner:
             cwd=self.eudorus_root,
             capture_output=True,
             text=True,
+            # The deploy keeps the host lock for as long as it runs, even if this runner dies.
+            pass_fds=(self._lock_fd,) if self._lock_fd is not None else (),
         )
         log_path = self._write_deploy_log(request_id, proc)
         if not self._wait_healthy():
@@ -526,6 +544,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument(
         "--claim-timeout-seconds", type=float, default=DEFAULT_CLAIM_TIMEOUT_SECONDS
     )
+    parser.add_argument("--lock-file", type=Path, default=DEFAULT_LOCK_FILE)
     args = parser.parse_args(list(argv) if argv is not None else None)
 
     root = args.eudorus_root.resolve()
@@ -539,6 +558,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             base_url=args.base_url,
             execute=args.execute,
             claim_timeout=args.claim_timeout_seconds,
+            lock_file=args.lock_file,
         )
         result = runner.run_once()
     except RunnerError as exc:

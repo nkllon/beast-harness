@@ -759,6 +759,7 @@ def test_runner_dry_run_decides_without_changing_anything(
     runner = runner_mod.ReconcileRunner(
         client=client,
         eudorus_root=tmp_path,
+        lock_file=tmp_path / "runner.lock",
         environment="production",
         base_url="http://127.0.0.1:1",
         execute=False,
@@ -779,6 +780,7 @@ def test_runner_reused_tag_is_not_current(tmp_path: Path):
     runner = runner_mod.ReconcileRunner(
         client=_FakeOpsClient([_request()]),
         eudorus_root=tmp_path,
+        lock_file=tmp_path / "runner.lock",
         environment="production",
         base_url="http://127.0.0.1:1",
         execute=False,
@@ -795,6 +797,7 @@ def test_runner_execute_claims_deploys_through_eudorus_path_and_records_outcome(
     runner = runner_mod.ReconcileRunner(
         client=client,
         eudorus_root=tmp_path,
+        lock_file=tmp_path / "runner.lock",
         environment="production",
         base_url="http://127.0.0.1:1",
         execute=True,
@@ -826,6 +829,7 @@ def test_runner_execute_claims_deploys_through_eudorus_path_and_records_outcome(
     runner_fail = runner_mod.ReconcileRunner(
         client=failing,
         eudorus_root=tmp_path,
+        lock_file=tmp_path / "runner.lock",
         environment="production",
         base_url="http://127.0.0.1:1",
         execute=True,
@@ -842,6 +846,7 @@ def test_runner_execute_claims_deploys_through_eudorus_path_and_records_outcome(
     runner_moved = runner_mod.ReconcileRunner(
         client=moved,
         eudorus_root=tmp_path,
+        lock_file=tmp_path / "runner.lock",
         environment="production",
         base_url="http://127.0.0.1:1",
         execute=True,
@@ -953,6 +958,7 @@ def test_runner_stale_local_tag_is_neither_current_nor_deployed(tmp_path: Path):
     runner = runner_mod.ReconcileRunner(
         client=client,
         eudorus_root=tmp_path,
+        lock_file=tmp_path / "runner.lock",
         environment="production",
         base_url="http://127.0.0.1:1",
         execute=True,
@@ -978,6 +984,7 @@ def test_runner_fails_stale_claims_only_after_the_timeout(tmp_path: Path):
     runner = runner_mod.ReconcileRunner(
         client=client,
         eudorus_root=tmp_path,
+        lock_file=tmp_path / "runner.lock",
         environment="production",
         base_url="http://127.0.0.1:1",
         execute=True,
@@ -999,6 +1006,7 @@ def test_runner_deploy_log_is_a_summary_without_output(tmp_path: Path):
     runner = runner_mod.ReconcileRunner(
         client=client,
         eudorus_root=tmp_path,
+        lock_file=tmp_path / "runner.lock",
         environment="production",
         base_url="http://127.0.0.1:1",
         execute=True,
@@ -1215,6 +1223,7 @@ def test_runner_holds_a_host_lock_so_a_live_claim_is_never_failed(tmp_path: Path
     runner = runner_mod.ReconcileRunner(
         client=client,
         eudorus_root=tmp_path,
+        lock_file=tmp_path / "runner.lock",
         environment="production",
         base_url="http://127.0.0.1:1",
         execute=True,
@@ -1222,8 +1231,7 @@ def test_runner_holds_a_host_lock_so_a_live_claim_is_never_failed(tmp_path: Path
         log=lambda _m: None,
         log_dir=logs,
     )
-    logs.mkdir()
-    fd = _os.open(logs / "runner.lock", _os.O_RDWR | _os.O_CREAT, 0o600)
+    fd = _os.open(tmp_path / "runner.lock", _os.O_RDWR | _os.O_CREAT, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         with pytest.raises(runner_mod.RunnerError, match="Another reconcile runner"):
@@ -1233,3 +1241,53 @@ def test_runner_holds_a_host_lock_so_a_live_claim_is_never_failed(tmp_path: Path
         _os.close(fd)
     # Once the other runner has exited, its stale claim can be recovered.
     assert runner.run_once()["stale_claims"] == ["ops-" + "a" * 20]
+
+
+def test_deploy_inherits_the_host_lock_and_runtime_reference_is_validated(tmp_path: Path):
+    runner_mod = _load_runner()
+    client = _FakeOpsClient([_request()])
+    run, log = _fake_run("img:new", "sha256:old")
+    seen: list[Any] = []
+
+    def recording_run(cmd, **kwargs):
+        if str(cmd[0]).endswith("deploy.sh") and "--dry-run" not in cmd:
+            seen.append(kwargs.get("pass_fds"))
+        return run(cmd, **kwargs)
+
+    runner = runner_mod.ReconcileRunner(
+        client=client,
+        eudorus_root=tmp_path,
+        lock_file=tmp_path / "runner.lock",
+        environment="production",
+        base_url="http://127.0.0.1:1",
+        execute=True,
+        run=recording_run,
+        log=lambda _m: None,
+        log_dir=tmp_path / "logs",
+    )
+    runner._wait_healthy = lambda: True  # type: ignore[method-assign]
+    runner.run_once()
+    assert seen and seen[0] and isinstance(seen[0][0], int)
+
+    with pytest.raises(runner_mod.RunnerError, match="Cannot open the runner lock"):
+        runner_mod.ReconcileRunner(
+            client=client,
+            eudorus_root=tmp_path,
+            lock_file=tmp_path / "missing" / "runner.lock",
+            environment="production",
+            base_url="http://127.0.0.1:1",
+            execute=False,
+            run=run,
+            log=lambda _m: None,
+            log_dir=tmp_path / "logs",
+        ).run_once()
+
+    svc, _, _ = _service(
+        tmp_path,
+        env={
+            "BEAST_HARNESS_IMAGE_REVISION": RUNNING_SHA,
+            "BEAST_HARNESS_IMAGE_REFERENCE": "op://vault/item/field",
+        },
+    )
+    report = svc.reconcile(mode="report")
+    assert "op://" not in json.dumps(report)

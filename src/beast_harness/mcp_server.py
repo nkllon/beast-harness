@@ -814,7 +814,8 @@ class _BearerAuthAndHealthASGI:
             _OPS_PEER.reset(token)
             # A recognised tool call the transport refused (bad envelope, Accept header, ...)
             # never reached a handler: receipt it here so every tools/call leaves a record.
-            missing = expected_calls - handled[0]
+            with _OPS_HANDLED_LOCK:
+                missing = expected_calls - handled[0]
             if missing > 0 and self._ops_service is not None:
                 # Shielded so a cancelled request still leaves its receipts; a ledger failure
                 # is logged rather than replacing the response the client already has.

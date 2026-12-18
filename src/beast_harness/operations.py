@@ -453,7 +453,9 @@ def observe_runtime(substrate: Any, env: Mapping[str, str] | None = None) -> Run
     allow = substrate.enabled_driver_allowlist
     return RuntimeObservation(
         image_revision=revision if revision and _SHA_RE.match(revision) else None,
-        image_reference=reference,
+        # Reported back to the operator, so anything that is not a plain image reference
+        # (an op:// reference or a pasted credential in the env) is reported as unavailable.
+        image_reference=reference if reference and _IMAGE_REF_RE.match(reference) else None,
         local_driver_ids=tuple(substrate.local_driver_ids()),
         enabled_driver_allowlist=tuple(sorted(allow)) if allow is not None else None,
     )
@@ -772,7 +774,7 @@ def _tail_records(path: Path, limit: int) -> list[dict[str, Any]]:
     for raw in reversed(tail.decode("utf-8", errors="replace").splitlines()):
         try:
             record = json.loads(raw)
-        except ValueError:
+        except (ValueError, RecursionError):
             continue
         if isinstance(record, dict):
             out.append(record)
