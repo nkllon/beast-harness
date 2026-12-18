@@ -303,7 +303,7 @@ class _CodexJsonRpcConnection:
                 self.audit_events[:] = [
                     ev for ev in self.audit_events if ev.get("type") != "token_usage"
                 ]
-                self.audit_events.append({"type": "token_usage", **usage})
+                self.audit_events.append({"type": "token_usage", "cumulative": True, **usage})
         elif method == "turn/completed":
             turn = params.get("turn")
             if isinstance(turn, dict):

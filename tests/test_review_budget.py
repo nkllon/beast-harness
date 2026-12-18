@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+import threading
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -20,6 +21,8 @@ from beast_harness.review_budget import (
     ReviewBudgetGate,
     ReviewBudgetPolicy,
     normalize_review_pr,
+    repo_slug,
+    review_key,
 )
 from beast_harness.secrets import EnvSecretProvider
 from beast_harness.substrate import HarnessSubstrate
@@ -34,12 +37,14 @@ from beast_harness.types import (
     SessionRecord,
     VerifiedRepoRef,
 )
-from beast_harness.usage import billable_tokens, usage_from_audit
+from beast_harness.usage import billable_tokens, nonneg_number, usage_from_audit
 
 SHA_A = "a" * 40
 SHA_B = "b" * 40
 SHA_C = "c" * 40
 PR = "nkllon/beast-harness#14"
+REPO = "https://github.com/nkllon/beast-harness.git"
+CREDIT_ONLY = {"kiro-cli": {"credits": 60}}
 
 
 @pytest.fixture(autouse=True)
@@ -59,15 +64,20 @@ def _reserve(gate: ReviewBudgetGate, sid: str, head: str, base: str | None = Non
     return gate.reserve(
         session_id=sid,
         review_pr=kw.get("review_pr", PR),
-        repo_url="https://github.com/nkllon/beast-harness.git",
+        repo_url=kw.get("repo_url", REPO),
         head_sha=head,
         base_sha=base,
         endpoint_id=kw.get("endpoint_id", "kiro-cli"),
+        now=kw.get("now"),
     )
 
 
 def _record_session(
-    ledger: SessionLedger, sid: str, endpoint_id: str, audit: list[dict[str, Any]]
+    ledger: SessionLedger,
+    sid: str,
+    endpoint_id: str,
+    audit: list[dict[str, Any]],
+    state: RunState = RunState.FINISHED,
 ) -> SessionRecord:
     return ledger.create_session(
         session_id=sid,
@@ -78,9 +88,13 @@ def _record_session(
         independent_review=True,
         facets={},
         initial_run=DriverRunResult(
-            native_agent_id="n", run_id="r", state=RunState.FINISHED, audit_events=audit
+            native_agent_id="n", run_id="r", state=state, audit_events=audit
         ),
     )
+
+
+def _credits(value: float) -> list[dict[str, Any]]:
+    return [{"type": "metadata", "metering_usage": [{"value": value, "unit": "credit"}]}]
 
 
 # -- measuring ----------------------------------------------------------------------------
@@ -90,7 +104,7 @@ def test_usage_from_audit_normalizes_every_driver_shape():
     audit = [
         {"type": "tool_call", "tool_call_id": "t1"},
         {"type": "tool_call_update", "tool_call_id": "t1", "status": "completed"},
-        {"type": "metadata", "metering_usage": [{"value": 0.05, "unit": "credit"}]},
+        *_credits(0.05),
         {"type": "metadata", "metering_usage": [{"value": 0.25, "unit": "credits"}]},
         {"type": "metadata", "metering_usage": [{"value": 9, "unit": "seconds"}]},
         {"type": "commandExecution", "id": "c1"},
@@ -119,6 +133,43 @@ def test_usage_from_audit_normalizes_every_driver_shape():
 
 def test_usage_absent_fields_are_not_zero_filled():
     assert usage_from_audit([{"type": "agentMessage"}]) == {"tool_calls": 0}
+
+
+def test_nan_and_infinity_are_not_usage():
+    nan, inf = float("nan"), float("inf")
+    for bad in (nan, inf, -inf, -1, True, "3", None):
+        assert nonneg_number(bad) is None
+    assert nonneg_number(0) == 0.0
+    usage = usage_from_audit(
+        [
+            {"type": "token_usage", "input_tokens": inf, "output_tokens": nan, "cost_usd": inf},
+            {"type": "metadata", "metering_usage": [{"value": inf, "unit": "credit"}]},
+            {"type": "metadata", "metering_usage": [{"value": nan, "unit": "credit"}]},
+        ]
+    )
+    assert usage == {"tool_calls": 0}
+
+
+def test_cumulative_snapshots_count_once_even_when_the_ledger_keeps_several(tmp_path: Path):
+    """Finding 5: the ledger merge can keep an earlier Codex snapshot next to a later one."""
+    snap1 = {"type": "token_usage", "cumulative": True, "input_tokens": 100, "output_tokens": 5}
+    snap2 = {"type": "token_usage", "cumulative": True, "input_tokens": 300, "output_tokens": 40}
+    ledger = SessionLedger(tmp_path / "s.sqlite3")
+    _record_session(ledger, "bh-1", "codex-app-server", [snap1], state=RunState.RUNNING)
+    merged = ledger.update_from_driver_result(
+        "bh-1",
+        DriverRunResult(
+            native_agent_id="n",
+            run_id="r",
+            state=RunState.FINISHED,
+            audit_events=[{"type": "commandExecution", "id": "c"}, snap2],
+        ),
+    )
+    assert snap1 in merged.audit_events and snap2 in merged.audit_events
+    assert merged.usage == {"input_tokens": 300, "output_tokens": 40, "tool_calls": 1}
+    # Per-query (non-cumulative) events still add up.
+    per_query = {"type": "token_usage", "input_tokens": 10, "output_tokens": 1}
+    assert usage_from_audit([per_query, per_query, snap1])["input_tokens"] == 120
 
 
 def test_codex_token_usage_reads_v2_and_legacy_shapes():
@@ -177,30 +228,63 @@ def test_ledger_records_carry_usage(tmp_path: Path):
     rec = _record_session(
         ledger, "bh-1", "kiro-cli", [{"type": "metadata", "metering_usage": [{"value": 1.5}]}]
     )
-    # unit missing: not a credit, not counted
-    assert rec.usage == {"tool_calls": 0}
-    rec2 = _record_session(
-        ledger,
-        "bh-2",
-        "kiro-cli",
-        [{"type": "metadata", "metering_usage": [{"value": 1.5, "unit": "credit"}]}],
-    )
+    assert rec.usage == {"tool_calls": 0}  # no unit: not a credit
+    rec2 = _record_session(ledger, "bh-2", "kiro-cli", _credits(1.5))
     assert ledger.get_session("bh-2").usage == rec2.usage == {"credits": 1.5, "tool_calls": 0}
 
 
-# -- round cap ----------------------------------------------------------------------------
+# -- PR identity --------------------------------------------------------------------------
 
 
 def test_pr_key_is_required_and_normalized():
-    assert normalize_review_pr(" NKLLON/Beast-Harness#14 ") == "nkllon/beast-harness#14"
+    assert normalize_review_pr(" NKLLON/Beast-Harness#14 ") == PR
+    assert normalize_review_pr("nkllon/beast-harness.git#14") == PR
     for bad in (None, "", "14", "nkllon/beast-harness", "a/b#0", "a/b#014", "a/b#1 ; x", "a#1"):
         with pytest.raises(ReviewBudgetError) as exc:
             normalize_review_pr(bad)
         assert exc.value.reason == "missing_pr"
 
 
+def test_repo_slug_reads_every_url_form():
+    for url in (
+        "https://github.com/nkllon/beast-harness",
+        "https://github.com/NKLLON/beast-harness.git",
+        "https://user:secret@github.com/nkllon/beast-harness.git/",
+        "ssh://git@github.com/nkllon/beast-harness.git",
+        "git@github.com:nkllon/beast-harness.git",
+        "file:///tmp/x/nkllon/beast-harness.git",
+    ):
+        assert repo_slug(url) == "nkllon/beast-harness", url
+    with pytest.raises(ReviewBudgetError):
+        repo_slug("https://github.com/only-one")
+
+
+def test_review_pr_must_name_the_reviewed_repo(tmp_path: Path):
+    """Finding 4: a different owner/repo string can't buy fresh rounds."""
+    assert review_key("nkllon/beast-harness.git#14", REPO) == PR
+    with pytest.raises(ReviewBudgetError) as exc:
+        review_key("nkllon/other#14", REPO)
+    assert exc.value.reason == "pr_mismatch"
+
+    _, gate = _gate(tmp_path, max_rounds=1, daily_budgets=CREDIT_ONLY)
+    _reserve(gate, "s1", SHA_A)
+    for alias in ("NKLLON/Beast-Harness#14", "nkllon/beast-harness.git#14"):
+        with pytest.raises(ReviewBudgetError) as exc:
+            _reserve(gate, f"s-{alias}", SHA_B, base=SHA_A, review_pr=alias)
+        assert exc.value.reason == "round_cap"
+    with pytest.raises(ReviewBudgetError) as exc:
+        _reserve(gate, "s9", SHA_B, review_pr="nkllon/beast-harness-fork#14")
+    assert exc.value.reason == "pr_mismatch"
+    assert 'beast_harness_review_refusals_total{reason="pr_mismatch"} 1' in (
+        METRICS.render_prometheus_text()
+    )
+
+
+# -- round cap ----------------------------------------------------------------------------
+
+
 def test_round_cap_delta_rule_and_head_session_cap(tmp_path: Path):
-    _, gate = _gate(tmp_path, max_rounds=2, max_sessions_per_head=3)
+    _, gate = _gate(tmp_path, max_rounds=2, max_sessions_per_head=3, daily_budgets={})
 
     with pytest.raises(ReviewBudgetError) as exc:
         _reserve(gate, "s0", SHA_A, review_pr=None)
@@ -223,7 +307,6 @@ def test_round_cap_delta_rule_and_head_session_cap(tmp_path: Path):
         _reserve(gate, "s5", SHA_B, base=None)
     assert exc.value.reason == "not_delta"
     assert _reserve(gate, "s5", SHA_B, base=SHA_A).round_number == 2
-    # A second family on the round-2 head is still round 2.
     assert _reserve(gate, "s6", SHA_B, base=SHA_A).round_number == 2
 
     # No third round, whatever the base.
@@ -232,7 +315,7 @@ def test_round_cap_delta_rule_and_head_session_cap(tmp_path: Path):
     assert exc.value.reason == "round_cap"
     assert "coordinator" in str(exc.value)
 
-    # Other PRs are counted apart.
+    # Other PRs of the same repo are counted apart.
     assert _reserve(gate, "s8", SHA_C, review_pr="nkllon/beast-harness#15").round_number == 1
 
     metrics = METRICS.render_prometheus_text()
@@ -241,8 +324,11 @@ def test_round_cap_delta_rule_and_head_session_cap(tmp_path: Path):
     assert 'beast_harness_review_refusals_total{reason="not_delta"} 2' in metrics
     assert 'beast_harness_review_refusals_total{reason="round_cap"} 1' in metrics
     assert 'beast_harness_review_refusals_total{reason="daily_budget"} 0' in metrics
-    assert 'beast_harness_review_rounds_started_total{round="1"} 4' in metrics
-    assert 'beast_harness_review_rounds_started_total{round="2"} 2' in metrics
+    # Finding 9: sessions admitted and rounds opened are separate series.
+    assert 'beast_harness_review_sessions_admitted_total{round="1"} 4' in metrics
+    assert 'beast_harness_review_sessions_admitted_total{round="2"} 2' in metrics
+    assert 'beast_harness_review_rounds_opened_total{round="1"} 2' in metrics
+    assert 'beast_harness_review_rounds_opened_total{round="2"} 1' in metrics
 
 
 def test_release_returns_the_round_slot(tmp_path: Path):
@@ -254,11 +340,10 @@ def test_release_returns_the_round_slot(tmp_path: Path):
 
 def test_pr_summary_sums_spend_per_round(tmp_path: Path):
     ledger, gate = _gate(tmp_path)
-    credit = [{"type": "metadata", "metering_usage": [{"value": 2, "unit": "credit"}]}]
     _reserve(gate, "bh-1", SHA_A)
-    _record_session(ledger, "bh-1", "kiro-cli", [*credit, {"type": "tool_call"}])
+    _record_session(ledger, "bh-1", "kiro-cli", [*_credits(2), {"type": "tool_call"}])
     _reserve(gate, "bh-2", SHA_B, base=SHA_A)
-    _record_session(ledger, "bh-2", "kiro-cli", credit)
+    _record_session(ledger, "bh-2", "kiro-cli", _credits(2))
 
     summary = gate.pr_summary("nkllon/Beast-Harness#14")
     assert summary["review_pr"] == PR
@@ -271,52 +356,137 @@ def test_pr_summary_sums_spend_per_round(tmp_path: Path):
 # -- rolling budget -----------------------------------------------------------------------
 
 
-def test_daily_budget_refuses_once_spent_and_exports_ratio(tmp_path: Path):
-    ledger, gate = _gate(tmp_path, daily_budgets={"kiro-cli": {"credits": 3}})
-    _record_session(
-        ledger,
-        "bh-1",
-        "kiro-cli",
-        [{"type": "metadata", "metering_usage": [{"value": 2.4, "unit": "credit"}]}],
+def test_daily_budget_counts_reserved_and_running_reviews_at_their_estimate(tmp_path: Path):
+    """Finding 1: a review still running counts before it reports anything."""
+    ledger, gate = _gate(
+        tmp_path,
+        daily_budgets={"kiro-cli": {"credits": 10}},
+        review_estimates={"kiro-cli": {"credits": 3}},
     )
+    _reserve(gate, "s1", SHA_A)  # reserved, no ledger row yet
+    assert gate.window_usage("kiro-cli") == {"credits": 3.0}
+    _record_session(ledger, "s1", "kiro-cli", _credits(1), state=RunState.RUNNING)
+    assert gate.window_usage("kiro-cli") == {"credits": 3.0}  # max(actual, estimate)
+    ledger.update_from_driver_result(
+        "s1",
+        DriverRunResult(
+            native_agent_id="n", run_id="r", state=RunState.FINISHED, audit_events=_credits(3)
+        ),
+    )
+    assert gate.window_usage("kiro-cli") == {"credits": 4.0}  # 1 + 3 reported, now actual
+
+
+def test_finished_review_without_usage_counts_its_estimate(tmp_path: Path):
+    """Finding 6: unknown usage on a budgeted endpoint is not free."""
+    ledger, gate = _gate(
+        tmp_path,
+        daily_budgets={"kiro-cli": {"credits": 10}},
+        review_estimates={"kiro-cli": {"credits": 2}},
+    )
+    _reserve(gate, "s1", SHA_A)
+    _record_session(ledger, "s1", "kiro-cli", [], state=RunState.ERROR)
+    assert gate.window_usage("kiro-cli") == {"credits": 2.0}
+    # A budgeted unit with no configured estimate reserves 10% of its cap.
+    policy = ReviewBudgetPolicy(daily_budgets={"x": {"tokens": 1000}}, review_estimates={})
+    assert policy.estimate("x", "tokens") == 100.0
+
+
+def test_daily_budget_refuses_and_exports_ratio(tmp_path: Path):
+    ledger, gate = _gate(
+        tmp_path,
+        daily_budgets={"kiro-cli": {"credits": 3}},
+        review_estimates={"kiro-cli": {"credits": 0.5}},
+    )
+    _reserve(gate, "s1", SHA_A)
+    _record_session(ledger, "s1", "kiro-cli", _credits(2.4))
     assert 'beast_harness_review_budget_used_ratio{endpoint="kiro-cli",unit="credits"} 0.8' in (
         METRICS.render_prometheus_text()
     )
-    _reserve(gate, "s1", SHA_A)  # 2.4 < 3: allowed
-
-    _record_session(
-        ledger,
-        "bh-2",
-        "kiro-cli",
-        [{"type": "metadata", "metering_usage": [{"value": 0.6, "unit": "credit"}]}],
-    )
+    _reserve(gate, "s2", SHA_A)  # 2.4 + 0.5 <= 3: admitted, now reserved at 0.5
     with pytest.raises(ReviewBudgetError) as exc:
-        _reserve(gate, "s2", SHA_A)
+        _reserve(gate, "s3", SHA_A)  # 2.9 + 0.5 > 3
     assert exc.value.reason == "daily_budget"
     assert "3 credits" in str(exc.value)
     # Endpoints without a budget are only round-capped.
-    _reserve(gate, "s3", SHA_A, endpoint_id="claude-sdk")
+    _reserve(gate, "s4", SHA_B, base=SHA_A, endpoint_id="claude-sdk")
 
 
-def test_daily_budget_counts_billable_tokens_in_window_only(tmp_path: Path):
-    ledger, gate = _gate(tmp_path, daily_budgets={"codex-app-server": {"tokens": 1000}})
-    _record_session(
-        ledger,
-        "bh-1",
-        "codex-app-server",
-        [
-            {
-                "type": "token_usage",
-                "input_tokens": 5000,
-                "cached_input_tokens": 4500,
-                "output_tokens": 400,
-            }
-        ],
+def test_daily_budget_admission_is_atomic_under_concurrency(tmp_path: Path):
+    """Finding 1: concurrent reviews cannot all pass the check before any reserves."""
+    _, gate = _gate(
+        tmp_path,
+        daily_budgets={"kiro-cli": {"credits": 10}},
+        review_estimates={"kiro-cli": {"credits": 3}},
+    )
+    barrier = threading.Barrier(8)
+    outcomes: list[str] = []
+    lock = threading.Lock()
+
+    def worker(i: int) -> None:
+        barrier.wait()
+        try:
+            _reserve(gate, f"s{i}", SHA_A, review_pr=f"nkllon/beast-harness#{i + 1}")
+            result = "ok"
+        except ReviewBudgetError as exc:
+            result = exc.reason
+        with lock:
+            outcomes.append(result)
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert sorted(outcomes) == ["daily_budget"] * 5 + ["ok"] * 3  # 3 x 3 <= 10 < 4 x 3
+
+
+def test_window_drops_old_finished_reviews_but_not_running_or_recent_ones(tmp_path: Path):
+    """Finding 7: keyed on review reservations and last update; naive times are UTC."""
+    ledger, gate = _gate(
+        tmp_path,
+        daily_budgets={"codex-app-server": {"tokens": 10_000}},
+        review_estimates={"codex-app-server": {"tokens": 50}},
+    )
+    usage = {
+        "type": "token_usage",
+        "cumulative": True,
+        "input_tokens": 5000,
+        "cached_input_tokens": 4500,
+        "output_tokens": 400,
+    }
+    _reserve(gate, "bh-1", SHA_A, endpoint_id="codex-app-server")
+    _record_session(ledger, "bh-1", "codex-app-server", [usage])
+    # A non-review session on the same endpoint is never counted.
+    ledger.create_session(
+        session_id="bh-plain",
+        endpoint_id="codex-app-server",
+        driver_id="codex-app-server",
+        repo_ref=None,
+        posture=ExecutionPosture.OBSERVE_ONLY,
+        independent_review=False,
+        facets={},
+        initial_run=DriverRunResult(
+            native_agent_id="n", run_id="r", state=RunState.FINISHED, audit_events=[usage]
+        ),
     )
     assert gate.window_usage("codex-app-server") == {"tokens": 900.0}
-    gate.check_daily_budget("codex-app-server")
+
     later = datetime.now(UTC) + timedelta(hours=25)
     assert gate.window_usage("codex-app-server", now=later) == {}
+    naive_later = later.replace(tzinfo=None)
+    assert gate.window_usage("codex-app-server", now=naive_later) == {}
+
+    # A review reserved long ago but still running keeps counting.
+    _reserve(
+        gate,
+        "bh-2",
+        SHA_B,
+        base=SHA_A,
+        endpoint_id="codex-app-server",
+        now=datetime.now(UTC) - timedelta(hours=30),
+    )
+    _record_session(ledger, "bh-2", "codex-app-server", [], state=RunState.RUNNING)
+    assert gate.window_usage("codex-app-server") == {"tokens": 950.0}
 
 
 def test_policy_from_env_overrides_and_fails_closed():
@@ -325,12 +495,16 @@ def test_policy_from_env_overrides_and_fails_closed():
             "BEAST_HARNESS_REVIEW_MAX_ROUNDS": "1",
             "BEAST_HARNESS_REVIEW_MAX_SESSIONS_PER_HEAD": "2",
             "BEAST_HARNESS_REVIEW_BUDGETS": json.dumps({"kiro-cli": {"credits": 10}}),
+            "BEAST_HARNESS_REVIEW_ESTIMATES": json.dumps({"kiro-cli": {"credits": 1}}),
+            "BEAST_HARNESS_REVIEW_MODEL_LABELS": "my-model-1, Other-Model",
         }
     )
     assert policy.max_rounds == 1
     assert policy.max_sessions_per_head == 2
     assert policy.daily_budgets["kiro-cli"] == {"credits": 10}
     assert policy.daily_budgets["codex-app-server"] == {"tokens": 3_000_000}
+    assert policy.estimate("kiro-cli", "credits") == 1.0
+    assert {"my-model-1", "other-model", "gpt-5.6-luna"} <= policy.model_labels
 
     defaults = ReviewBudgetPolicy.from_env({})
     assert defaults.max_rounds == 2 and defaults.max_sessions_per_head == 3
@@ -342,9 +516,21 @@ def test_policy_from_env_overrides_and_fails_closed():
         {"BEAST_HARNESS_REVIEW_BUDGETS": "[]"},
         {"BEAST_HARNESS_REVIEW_BUDGETS": json.dumps({"kiro-cli": {"dollars": 1}})},
         {"BEAST_HARNESS_REVIEW_BUDGETS": json.dumps({"kiro-cli": {"credits": -1}})},
+        {"BEAST_HARNESS_REVIEW_BUDGETS": '{"kiro-cli": {"credits": Infinity}}'},
+        {"BEAST_HARNESS_REVIEW_ESTIMATES": '{"kiro-cli": {"credits": NaN}}'},
+        {"BEAST_HARNESS_REVIEW_MODEL_LABELS": "bad label"},
     ):
         with pytest.raises(ValueError):
             ReviewBudgetPolicy.from_env(env)
+
+
+def test_model_label_is_bounded(tmp_path: Path):
+    """Finding 8: request facets never become arbitrary label values."""
+    _, gate = _gate(tmp_path)
+    assert gate.model_label(None) == "default"
+    assert gate.model_label("GPT-5.6-Luna") == "gpt-5.6-luna"
+    assert gate.model_label("nkllon/beast-harness#14") == "other"
+    assert gate.model_label("sk-live-0123456789") == "other"
 
 
 # -- through the substrate ----------------------------------------------------------------
@@ -356,8 +542,9 @@ def _git(work: Path, *args: str) -> str:
     ).stdout.strip()
 
 
-def _published_repo(tmp_path: Path, commits: int) -> tuple[str, list[str]]:
-    bare = tmp_path / "repo.git"
+def _published_repo(tmp_path: Path, commits: int) -> tuple[str, list[str], str]:
+    bare = tmp_path / "nkllon" / "beast-harness.git"
+    bare.parent.mkdir(parents=True, exist_ok=True)
     work = tmp_path / "work"
     subprocess.run(["git", "init", "--bare", str(bare)], check=True, capture_output=True)
     subprocess.run(["git", "init", str(work)], check=True, capture_output=True)
@@ -371,7 +558,9 @@ def _published_repo(tmp_path: Path, commits: int) -> tuple[str, list[str]]:
         shas.append(_git(work, "rev-parse", "HEAD"))
     _git(work, "remote", "add", "origin", str(bare))
     _git(work, "push", "origin", "HEAD:refs/heads/main")
-    return bare.as_uri(), shas
+    repo_url = bare.as_uri()
+    assert repo_slug(repo_url) == "nkllon/beast-harness"
+    return repo_url, shas, PR
 
 
 class _MeteredDriver:
@@ -400,7 +589,8 @@ class _MeteredDriver:
     bh:trustTier bh:RuntimeSelfAnnounced ;
     bh:defaultPosture bh:ObserveOnly ;
     bh:supportsPosture bh:ObserveOnly ;
-    bh:hasCapability bh:LocalDetachedWorktree .
+    bh:hasCapability bh:LocalDetachedWorktree ;
+    bh:hasCapability bh:RepoFreePrompt .
 """
         ]
 
@@ -414,19 +604,15 @@ class _MeteredDriver:
         facets: dict[str, Any],
         independent_review: bool,
     ) -> DriverRunResult:
-        assert repo_ref is not None
         if self.fail:
-            raise HarnessError("driver could not start")
-        self.started.append(repo_ref.commit_sha)
+            raise HarnessError("driver failed after the provider call")
+        self.started.append(repo_ref.commit_sha if repo_ref else "repo-free")
         return DriverRunResult(
             native_agent_id="n",
             run_id=f"r-{len(self.started)}",
             state=RunState.FINISHED,
             answer="APPROVE",
-            audit_events=[
-                {"type": "tool_call", "tool_call_id": "t"},
-                {"type": "metadata", "metering_usage": [{"value": 1, "unit": "credit"}]},
-            ],
+            audit_events=[{"type": "tool_call", "tool_call_id": "t"}, *_credits(1)],
         )
 
     async def send_followup(self, **_: Any) -> DriverRunResult:
@@ -454,22 +640,31 @@ def _substrate(tmp_path: Path, driver: Any, **policy: Any) -> HarnessSubstrate:
 
 @pytest.mark.asyncio
 async def test_substrate_enforces_caps_before_the_driver_runs(tmp_path: Path):
-    repo_url, (c0, c1, c2) = _published_repo(tmp_path, 3)
+    repo_url, (c0, c1, c2), pr = _published_repo(tmp_path, 3)
     driver = _MeteredDriver()
-    substrate = _substrate(tmp_path, driver, daily_budgets={"metered": {"credits": 10}})
+    substrate = _substrate(
+        tmp_path,
+        driver,
+        daily_budgets={"metered": {"credits": 10}},
+        review_estimates={"metered": {"credits": 1}},
+    )
 
-    async def review(ref: str, base: str | None = None, pr: str | None = PR) -> SessionRecord:
+    async def review(ref: str, base: str | None = None, review_pr: str | None = pr, **kw: Any):
         return await substrate.review(
             prompt="review",
             repo_url=repo_url,
             ref=ref,
             base_ref=base,
             target_endpoint_id="metered",
-            review_pr=pr,
+            review_pr=review_pr,
+            **kw,
         )
 
     with pytest.raises(ReviewBudgetError, match="review_pr"):
-        await review(c1, c0, pr=None)
+        await review(c1, c0, review_pr=None)
+    with pytest.raises(ReviewBudgetError) as exc:
+        await review(c1, c0, review_pr="nkllon/other#14")
+    assert exc.value.reason == "pr_mismatch"
     assert driver.started == []
 
     first = await review(c1, c0)
@@ -487,40 +682,111 @@ async def test_substrate_enforces_caps_before_the_driver_runs(tmp_path: Path):
         await review(c0)
     assert exc.value.reason == "round_cap"
     assert driver.started == [c1, c2]
-    # Refused reviews left no worktree behind.
     sessions_dir = tmp_path / "wt" / "sessions"
     assert not sessions_dir.exists() or list(sessions_dir.iterdir()) == []
 
     metrics = METRICS.render_prometheus_text()
     assert 'beast_harness_review_credits_total{endpoint="metered",model="default"} 2.0' in metrics
-    assert 'beast_harness_review_tool_calls_total{endpoint="metered",model="default"} 2' in metrics
     assert 'beast_harness_review_budget_used_ratio{endpoint="metered",unit="credits"} 0.2' in (
         metrics
     )
-    summary = substrate.review_budget.pr_summary(PR)
-    assert summary["usage"] == {"credits": 2.0, "tool_calls": 2}
+    assert substrate.review_budget.pr_summary(pr)["usage"] == {"credits": 2.0, "tool_calls": 2}
 
 
 @pytest.mark.asyncio
-async def test_substrate_releases_reservation_when_driver_fails_to_start(tmp_path: Path):
-    repo_url, (c0, c1) = _published_repo(tmp_path, 2)
-    failing = _MeteredDriver(fail=True)
-    substrate = _substrate(tmp_path, failing, max_rounds=1, max_sessions_per_head=1)
-    with pytest.raises(HarnessError, match="could not start"):
-        await substrate.review(
-            prompt="r", repo_url=repo_url, ref=c1, target_endpoint_id="metered", review_pr=PR
+async def test_substrate_without_explicit_gate_still_fails_closed(tmp_path: Path):
+    """Finding 3: a substrate built without a gate gets the default policy, not none."""
+    repo_url, (c0, c1), _ = _published_repo(tmp_path, 2)
+    driver = _MeteredDriver()
+    substrate = HarnessSubstrate(
+        ledger=SessionLedger(tmp_path / "sessions.sqlite3"),
+        ref_verifier=PublishedRefVerifier(tmp_path / "wt"),
+        drivers=[driver],
+    )
+    with pytest.raises(ReviewBudgetError) as exc:
+        await substrate.review(prompt="r", repo_url=repo_url, ref=c1, target_endpoint_id="metered")
+    assert exc.value.reason == "missing_pr"
+    assert driver.started == []
+
+
+@pytest.mark.asyncio
+async def test_repo_free_independent_review_is_refused(tmp_path: Path):
+    """Finding 3: no repo means no head to count rounds on, so no review."""
+    driver = _MeteredDriver()
+    substrate = _substrate(tmp_path, driver)
+    with pytest.raises(ReviewBudgetError) as exc:
+        await substrate.start(
+            prompt="r",
+            target_endpoint_id="metered",
+            independent_review=True,
+            review_pr=PR,
         )
-    assert substrate.review_budget.pr_summary(PR)["rounds_used"] == 0
-    failing.fail = False
+    assert exc.value.reason == "no_repo"
+    assert driver.started == []
+    # A repo-free run that is not an independent review is unaffected.
+    plain = await substrate.start(prompt="r", target_endpoint_id="metered")
+    assert plain.status == RunState.FINISHED
+
+
+@pytest.mark.asyncio
+async def test_failure_before_dispatch_releases_the_slot(tmp_path: Path, monkeypatch):
+    repo_url, (c0, c1), pr = _published_repo(tmp_path, 2)
+    driver = _MeteredDriver()
+    substrate = _substrate(tmp_path, driver, max_rounds=1, max_sessions_per_head=1)
+
+    def broken_worktree(*_: Any, **__: Any) -> VerifiedRepoRef:
+        raise HarnessError("worktree failed")
+
+    with monkeypatch.context() as m:
+        m.setattr(substrate._ref_verifier, "materialize_worktree", broken_worktree)
+        with pytest.raises(HarnessError, match="worktree failed"):
+            await substrate.review(
+                prompt="r", repo_url=repo_url, ref=c1, target_endpoint_id="metered", review_pr=pr
+            )
+    assert substrate.review_budget.pr_summary(pr)["rounds_used"] == 0
     done = await substrate.review(
-        prompt="r", repo_url=repo_url, ref=c1, target_endpoint_id="metered", review_pr=PR
+        prompt="r", repo_url=repo_url, ref=c1, target_endpoint_id="metered", review_pr=pr
     )
     assert done.status == RunState.FINISHED
 
 
 @pytest.mark.asyncio
+async def test_failure_after_dispatch_keeps_the_slot_and_records_an_error(tmp_path: Path):
+    """Finding 2: the provider may have billed a run the driver then failed on."""
+    repo_url, (c0, c1), pr = _published_repo(tmp_path, 2)
+    failing = _MeteredDriver(fail=True)
+    substrate = _substrate(
+        tmp_path,
+        failing,
+        max_rounds=1,
+        max_sessions_per_head=1,
+        daily_budgets={"metered": {"credits": 10}},
+        review_estimates={"metered": {"credits": 4}},
+    )
+    with pytest.raises(HarnessError, match="after the provider call"):
+        await substrate.review(
+            prompt="r", repo_url=repo_url, ref=c1, target_endpoint_id="metered", review_pr=pr
+        )
+    summary = substrate.review_budget.pr_summary(pr)
+    assert summary["rounds_used"] == 1
+    session = summary["rounds"][0]["sessions"][0]
+    assert session["status"] == "error"
+    assert substrate.review_budget.window_usage("metered") == {"credits": 4.0}
+    assert 'beast_harness_review_usage_missing_total{endpoint="metered"} 1' in (
+        METRICS.render_prometheus_text()
+    )
+
+    failing.fail = False
+    with pytest.raises(ReviewBudgetError) as exc:
+        await substrate.review(
+            prompt="r", repo_url=repo_url, ref=c1, target_endpoint_id="metered", review_pr=pr
+        )
+    assert exc.value.reason == "head_session_cap"
+
+
+@pytest.mark.asyncio
 async def test_codex_token_usage_reaches_session_usage_and_metrics(tmp_path: Path):
-    repo_url, (c0, c1) = _published_repo(tmp_path, 2)
+    repo_url, (c0, c1), pr = _published_repo(tmp_path, 2)
     script = tmp_path / "fake_codex.py"
     script.write_text(
         """\
@@ -567,8 +833,8 @@ for raw in sys.stdin:
         ref=c1,
         base_ref=c0,
         target_endpoint_id="codex-app-server",
-        review_pr=PR,
-        facets={"background": False},
+        review_pr=pr,
+        facets={"background": False, "model": "gpt-5.6-luna"},
     )
     assert done.status == RunState.FINISHED, done.error_detail
     # Cumulative snapshots: only the latest counts, never the sum of snapshots.
@@ -584,5 +850,5 @@ for raw in sys.stdin:
     for kind, value in (("input", 300), ("cached_input", 200), ("output", 40), ("reasoning", 20)):
         assert (
             "beast_harness_review_tokens_total"
-            f'{{endpoint="codex-app-server",model="default",kind="{kind}"}} {value}'
+            f'{{endpoint="codex-app-server",model="gpt-5.6-luna",kind="{kind}"}} {value}'
         ) in metrics

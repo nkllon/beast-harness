@@ -22,6 +22,7 @@ from beast_harness.drivers.cursor_driver import CursorCloudDriver
 from beast_harness.ledger import SessionLedger
 from beast_harness.mcp_server import build_mcp_server
 from beast_harness.ref_verifier import PublishedRefVerifier
+from beast_harness.review_budget import repo_slug
 from beast_harness.secrets import (
     CallbackSecretProvider,
     ChainedSecretProvider,
@@ -198,6 +199,7 @@ async def test_cursor_cloud_driver_and_mcp_server_e2e(tmp_path: Path):
             exclude_model_families=["google"],
             facets={"model": "composer-2.5"},
             timeout_seconds=10.0,
+            review_pr=f"{repo_slug(repo_url)}#1",
         )
         assert review_rec.status == RunState.FINISHED
         assert review_rec.commit_sha == sha

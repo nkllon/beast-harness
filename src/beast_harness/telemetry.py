@@ -453,6 +453,8 @@ class _HistogramSeries:
 
 _REVIEW_REFUSAL_REASONS = (
     "missing_pr",
+    "pr_mismatch",
+    "no_repo",
     "round_cap",
     "not_delta",
     "head_session_cap",
@@ -474,7 +476,8 @@ class MetricsRegistry:
         self._review_credits: dict[tuple[str, str], float] = {}
         self._review_tool_calls: dict[tuple[str, str], int] = {}
         self._review_usage_missing: dict[str, int] = {}
-        self._review_rounds: dict[str, int] = {}
+        self._review_admitted: dict[str, int] = {}
+        self._review_rounds_opened: dict[str, int] = {}
         self._review_refusals: dict[str, int] = {}
         self._collectors: dict[str, Callable[[], list[str]]] = {}
 
@@ -502,7 +505,8 @@ class MetricsRegistry:
             self._review_credits.clear()
             self._review_tool_calls.clear()
             self._review_usage_missing.clear()
-            self._review_rounds.clear()
+            self._review_admitted.clear()
+            self._review_rounds_opened.clear()
             self._review_refusals.clear()
 
     def register_endpoint(self, endpoint: str) -> None:
@@ -586,10 +590,12 @@ class MetricsRegistry:
             if not reported:
                 self._review_usage_missing[ep] = self._review_usage_missing.get(ep, 0) + 1
 
-    def inc_review_round_started(self, round_number: int) -> None:
+    def inc_review_admitted(self, round_number: int, *, new_round: bool) -> None:
         key = str(int(round_number))
         with self._lock:
-            self._review_rounds[key] = self._review_rounds.get(key, 0) + 1
+            self._review_admitted[key] = self._review_admitted.get(key, 0) + 1
+            if new_round:
+                self._review_rounds_opened[key] = self._review_rounds_opened.get(key, 0) + 1
 
     def inc_review_refusal(self, reason: str) -> None:
         rsn = (reason or "unknown").strip()
@@ -622,9 +628,13 @@ class MetricsRegistry:
         _header(name, "Finished review sessions whose driver reported no token or credit usage.")
         for ep, count in sorted(self._review_usage_missing.items()):
             lines.append(f"{name}{_format_labels((('endpoint', ep),))} {count}")
-        name = "beast_harness_review_rounds_started_total"
-        _header(name, "Review sessions admitted by the per-PR round cap, by round number.")
-        for rnd, count in sorted(self._review_rounds.items()):
+        name = "beast_harness_review_sessions_admitted_total"
+        _header(name, "Review sessions admitted by the per-PR caps, by round number.")
+        for rnd, count in sorted(self._review_admitted.items()):
+            lines.append(f"{name}{_format_labels((('round', rnd),))} {count}")
+        name = "beast_harness_review_rounds_opened_total"
+        _header(name, "Review rounds opened (a PR's first session on a new head), by round.")
+        for rnd, count in sorted(self._review_rounds_opened.items()):
             lines.append(f"{name}{_format_labels((('round', rnd),))} {count}")
         name = "beast_harness_review_refusals_total"
         _header(name, "Reviews refused by a spend or round cap, by reason (fail closed).")

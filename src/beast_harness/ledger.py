@@ -321,16 +321,3 @@ class SessionLedger:
                 (max(1, int(limit)),),
             ).fetchall()
         return [self._row_to_record(r) for r in rows]
-
-    def list_sessions_since(
-        self, since: datetime, *, endpoint_id: str | None = None
-    ) -> list[SessionRecord]:
-        """Sessions created at or after ``since`` (optionally on one endpoint), oldest first."""
-        query = "SELECT * FROM harness_sessions WHERE created_at >= ?"
-        params: list[Any] = [since.astimezone(UTC).isoformat()]
-        if endpoint_id is not None:
-            query += " AND endpoint_id = ?"
-            params.append(endpoint_id)
-        with contextlib.closing(self._connect()) as conn:
-            rows = conn.execute(query + " ORDER BY created_at", params).fetchall()
-        return [self._row_to_record(r) for r in rows]

@@ -559,7 +559,8 @@ def build_mcp_server(substrate: HarnessSubstrate | None = None):
     ) -> str:
         """Run a fresh ObserveOnly independent review against a verified published git ref.
 
-        review_pr='owner/repo#N' is required: the harness caps reviews per PR (#14). Round 1
+        review_pr='owner/repo#N' is required and must name the repo under review: the harness
+        caps reviews per PR (#14). Round 1
         reviews the ready head; round 2, the last one, must pass base_ref = the round-1 head
         (a delta review). Several families on one head count as one round. A refused review
         returns error_type ReviewBudgetError naming the cap; escalate to the coordinator then.

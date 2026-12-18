@@ -32,25 +32,34 @@ Every session's model spend is in `session.usage`, worked out from its audit eve
 - `cost_usd`, from Claude;
 - `tool_calls`.
 
-`harness_review_spend(review_pr)` adds them up across a whole PR, round by round.
+Codex snapshots are cumulative, so only the latest one counts. NaN, infinite and negative values are ignored. `harness_review_spend(review_pr)` adds them up across a whole PR, round by round.
 
-Independent reviews of a repository are capped before any worktree is built or any model is called. A refused review fails with `ReviewBudgetError`, which names the cap.
-- **`review_pr`.** Pass `review_pr="owner/repo#N"`. Without it the review is refused.
-- **Rounds.** A PR gets at most `BEAST_HARNESS_REVIEW_MAX_ROUNDS` (default 2) review rounds. A round is one distinct reviewed head; several families reviewing the same head count as one round.
-- **Delta rule.** Every round after the first must pass `base_ref` set to the previous round's head.
+An independent review must name a published `repo_url` and `review_pr="owner/repo#N"`. The PR's owner/repo must be the repository under review: the comparison ignores case and `.git`, and a mismatch is refused. Repo-free independent reviews are refused. These checks always apply: a substrate built without a gate gets the default policy.
+
+The checks run before any worktree is built or any model is called, inside one SQLite write transaction:
+- **Rounds.** A PR gets at most `BEAST_HARNESS_REVIEW_MAX_ROUNDS` (default 2) rounds. A round is one distinct reviewed head; several families on the same head count as one round.
+- **Delta rule.** Every later round must pass `base_ref` set to the previous round's head.
 - **Sessions per head.** One head gets at most `BEAST_HARNESS_REVIEW_MAX_SESSIONS_PER_HEAD` (default 3) sessions.
-- **Rolling budget.** Each endpoint has a rolling 24-hour budget, kept in the unit that endpoint reports. Set it with `BEAST_HARNESS_REVIEW_BUDGETS`, a JSON object such as `{"codex-app-server": {"tokens": 3000000}, "kiro-cli": {"credits": 60}}` (those are also the defaults). Tokens are counted as non-cached input plus output. Once the budget is spent, new reviews on that endpoint are refused.
+- **Rolling budget.** Each endpoint has a rolling 24-hour budget, kept in the unit that endpoint reports. Set it with `BEAST_HARNESS_REVIEW_BUDGETS`; the defaults are `{"codex-app-server": {"tokens": 3000000}, "kiro-cli": {"credits": 60}}`. Tokens are counted as non-cached input plus output.
+  - The budget counts the endpoint's independent reviews only. A review counts while it was reserved or last updated in the window, or while it is still running.
+  - A running review counts for at least its per-review estimate. So does a finished review that reported nothing. The estimates are set with `BEAST_HARNESS_REVIEW_ESTIMATES`; the defaults are 500,000 tokens for Codex and 5 credits for Kiro. Without an estimate, a review counts for 10% of the cap.
+  - A new review is refused if it would take the endpoint past its cap at its estimate.
 
-A malformed setting stops the server at startup.
+**When a driver fails.** If it fails before it is called, the round slot is given back. If it fails after it was called, the provider may already have billed, so the slot is kept and an ERROR session is recorded.
+
+A refusal fails with `ReviewBudgetError`, whose reason is one of `missing_pr`, `pr_mismatch`, `no_repo`, `round_cap`, `not_delta`, `head_session_cap` or `daily_budget`. A malformed setting stops the server at startup.
 
 `/metrics` exposes:
 - `beast_harness_review_tokens_total{endpoint,model,kind}`
 - `beast_harness_review_credits_total`
 - `beast_harness_review_tool_calls_total`
 - `beast_harness_review_usage_missing_total`
-- `beast_harness_review_rounds_started_total{round}`
+- `beast_harness_review_sessions_admitted_total{round}`
+- `beast_harness_review_rounds_opened_total{round}`
 - `beast_harness_review_refusals_total{reason}`
 - `beast_harness_review_budget_used_ratio{endpoint,unit}`. Alert on this one at 0.8 or above.
+
+The `model` label is always a known model id, `default` or `other`. To add ids, set `BEAST_HARNESS_REVIEW_MODEL_LABELS`.
 
 ## Interactive peers and doorbells
 

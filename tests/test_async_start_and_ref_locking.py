@@ -20,6 +20,7 @@ from beast_harness.drivers.codex_driver import CodexAppServerDriver
 from beast_harness.ledger import SessionLedger
 from beast_harness.mcp_server import build_mcp_server
 from beast_harness.ref_verifier import PublishedRefVerifier
+from beast_harness.review_budget import repo_slug
 from beast_harness.secrets import EnvSecretProvider
 from beast_harness.substrate import HarnessSubstrate
 from beast_harness.types import (
@@ -431,6 +432,7 @@ for raw in sys.stdin:
                 "ref": "HEAD",
                 "target_endpoint_id": "claude-sdk",
                 "independent_review": True,
+                "review_pr": f"{repo_slug(repo_url)}#1",
             },
         ),
         mcp.call_tool(
@@ -441,6 +443,7 @@ for raw in sys.stdin:
                 "ref": "HEAD",
                 "target_endpoint_id": "codex-app-server",
                 "independent_review": True,
+                "review_pr": f"{repo_slug(repo_url)}#1",
             },
         ),
     )

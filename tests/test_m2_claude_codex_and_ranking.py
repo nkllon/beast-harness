@@ -28,6 +28,7 @@ from beast_harness.drivers.cursor_driver import CursorCloudDriver, CursorLocalDr
 from beast_harness.ledger import SessionLedger
 from beast_harness.mcp_server import build_mcp_server
 from beast_harness.ref_verifier import PublishedRefVerifier
+from beast_harness.review_budget import repo_slug
 from beast_harness.secrets import ChainedSecretProvider, EnvSecretProvider
 from beast_harness.substrate import HarnessSubstrate
 from beast_harness.types import (
@@ -314,6 +315,7 @@ async def test_claude_managed_driver_asgi_lifecycle_sse_and_posture(tmp_path: Pa
                 repo_url=primary_repo,
                 ref="HEAD",
                 facets={"vault_ids": ["vlt_123"]},
+                review_pr=f"{repo_slug(primary_repo)}#1",
             )
 
         # Independent review mounts both primary & extra_repos at verified 40-char commit SHAs
@@ -327,6 +329,7 @@ async def test_claude_managed_driver_asgi_lifecycle_sse_and_posture(tmp_path: Pa
                 ],
                 "max_budget_usd": 2.5,
             },
+            review_pr=f"{repo_slug(primary_repo)}#1",
         )
         assert rev.status == RunState.FINISHED
         assert rev.answer == "Claude Managed Review: LGTM (0 blockers)."
@@ -633,6 +636,7 @@ for raw in sys.stdin:
             "ref": "HEAD",
             "exclude_model_families": ["anthropic", "google"],
             "ranking_profile": "low_latency",
+            "review_pr": f"{repo_slug(repo_url)}#1",
             "facets": {
                 "reasoning_effort": "high",
                 "structured_output_schema": schema,

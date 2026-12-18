@@ -1,13 +1,15 @@
 """Review spend metering and caps (nkllon/beast-harness#14).
 
-Measure: every session's usage is derived from its audit events (token_usage events from
-codex-app-server and claude-sdk, Kiro metering credits, tool-call events), so the ledger
-already holds it and nothing extra has to be kept in step.
+Measure: every session's usage is derived from its audit events (beast_harness.usage), so
+the ledger already holds it and nothing extra has to be kept in step.
 
-Cap: an independent review must name its PR. Per PR at most ``max_rounds`` distinct heads
-are reviewed; a later round must be a delta whose base is the previous reviewed head; one
-head gets at most ``max_sessions_per_head`` sessions; and each endpoint has a rolling 24 h
-budget in the unit it reports. Every refusal raises ReviewBudgetError with a reason.
+Cap: an independent review must name its PR, and the PR's owner/repo must be the reviewed
+repository. Per PR at most ``max_rounds`` distinct heads are reviewed; a later round must be
+a delta whose base is the previous reviewed head; one head gets at most
+``max_sessions_per_head`` sessions; and each endpoint has a rolling 24 h budget in the unit
+it reports. Admission and the reservation happen in one SQLite write transaction, and a
+review that is still running (or reported nothing) counts at a conservative estimate.
+Every refusal raises ReviewBudgetError with a reason.
 """
 
 from __future__ import annotations
@@ -21,11 +23,19 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
+from urllib.parse import urlsplit
 
 from beast_harness.ledger import SessionLedger
 from beast_harness.telemetry import _REVIEW_REFUSAL_REASONS, METRICS, _format_labels
-from beast_harness.types import HarnessError
-from beast_harness.usage import BUDGET_UNITS, _nonneg_number, usage_from_audit, usage_in_unit
+from beast_harness.types import HarnessError, RunState
+from beast_harness.usage import (
+    BUDGET_UNITS,
+    DEFAULT_MODEL_LABELS,
+    MODEL_LABEL_RE,
+    nonneg_number,
+    usage_from_audit,
+    usage_in_unit,
+)
 
 REFUSAL_REASONS = _REVIEW_REFUSAL_REASONS
 
@@ -35,9 +45,17 @@ DEFAULT_DAILY_BUDGETS: dict[str, dict[str, float]] = {
     "codex-app-server": {"tokens": 3_000_000},
     "kiro-cli": {"credits": 60},
 }
+# What one review counts for while it runs, or when it finished without reporting usage.
+DEFAULT_REVIEW_ESTIMATES: dict[str, dict[str, float]] = {
+    "codex-app-server": {"tokens": 500_000},
+    "kiro-cli": {"credits": 5},
+}
+# A budgeted unit with no configured estimate reserves this share of its cap per review.
+FALLBACK_ESTIMATE_SHARE = 0.1
 BUDGET_WINDOW = timedelta(hours=24)
 
-_PR_KEY_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#[1-9][0-9]{0,9}$")
+_TERMINAL_STATES = tuple(sorted(s.value for s in RunState if s.is_terminal))
+_PR_RE = re.compile(r"^([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#([1-9][0-9]{0,9})$")
 
 
 class ReviewBudgetError(HarnessError):
@@ -48,7 +66,35 @@ class ReviewBudgetError(HarnessError):
         self.reason = reason
 
 
+def _strip_git(name: str) -> str:
+    return name[:-4] if name.lower().endswith(".git") else name
+
+
+def repo_slug(repo_url: str) -> str:
+    """owner/repo of a repository URL, lower-cased, without .git or credentials.
+
+    Works for https/ssh/file URLs and scp-like ``git@host:owner/repo.git``.
+    """
+    raw = (repo_url or "").strip()
+    if "://" not in raw and ":" in raw and not raw.startswith("/"):
+        path = raw.split(":", 1)[1]  # scp-like: [user@]host:owner/repo.git
+    else:
+        path = urlsplit(raw).path
+    parts = [p for p in path.split("/") if p]
+    if len(parts) < 2:
+        raise ReviewBudgetError(
+            f"Cannot tell owner/repo from repository URL path {path!r}.", reason="pr_mismatch"
+        )
+    owner, repo = parts[-2], _strip_git(parts[-1])
+    if not owner or not repo:
+        raise ReviewBudgetError(
+            f"Cannot tell owner/repo from repository URL path {path!r}.", reason="pr_mismatch"
+        )
+    return f"{owner}/{repo}".lower()
+
+
 def normalize_review_pr(value: str | None) -> str:
+    """Canonical ``owner/repo#N`` key (lower case, no .git), or ReviewBudgetError."""
     pr = (value or "").strip()
     if not pr:
         raise ReviewBudgetError(
@@ -56,12 +102,37 @@ def normalize_review_pr(value: str | None) -> str:
             "so the per-PR round cap can count rounds (#14).",
             reason="missing_pr",
         )
-    if not _PR_KEY_RE.fullmatch(pr):
+    match = _PR_RE.fullmatch(pr)
+    if not match:
         raise ReviewBudgetError(
             f"review_pr {pr!r} is not of the form 'owner/repo#N'.", reason="missing_pr"
         )
-    owner_repo, number = pr.split("#", 1)
-    return f"{owner_repo.lower()}#{int(number)}"
+    owner, repo = match.group(1).split("/", 1)
+    return f"{owner.lower()}/{_strip_git(repo).lower()}#{int(match.group(2))}"
+
+
+def review_key(review_pr: str | None, repo_url: str) -> str:
+    """The round-cap key for a review: review_pr, which must name the reviewed repo."""
+    key = normalize_review_pr(review_pr)
+    slug = repo_slug(repo_url)
+    if key.split("#", 1)[0] != slug:
+        raise ReviewBudgetError(
+            f"review_pr {review_pr!r} names {key.split('#', 1)[0]!r}, but the reviewed "
+            f"repository is {slug!r}. Name the pull request of the repository under review.",
+            reason="pr_mismatch",
+        )
+    return key
+
+
+def _validate_unit_map(name: str, mapping: Mapping[str, Mapping[str, Any]]) -> None:
+    for endpoint, caps in mapping.items():
+        if not isinstance(caps, Mapping):
+            raise ValueError(f"{name} for {endpoint!r} must be a {{unit: number}} object")
+        for unit, cap in caps.items():
+            if unit not in BUDGET_UNITS:
+                raise ValueError(f"{name} unit for {endpoint!r} must be one of {BUDGET_UNITS}")
+            if nonneg_number(cap) is None:
+                raise ValueError(f"{name} for {endpoint!r}/{unit} must be a finite number >= 0")
 
 
 @dataclass(frozen=True)
@@ -71,25 +142,37 @@ class ReviewBudgetPolicy:
     daily_budgets: Mapping[str, Mapping[str, float]] = field(
         default_factory=lambda: {k: dict(v) for k, v in DEFAULT_DAILY_BUDGETS.items()}
     )
+    review_estimates: Mapping[str, Mapping[str, float]] = field(
+        default_factory=lambda: {k: dict(v) for k, v in DEFAULT_REVIEW_ESTIMATES.items()}
+    )
+    model_labels: frozenset[str] = DEFAULT_MODEL_LABELS
 
     def __post_init__(self) -> None:
         if self.max_rounds < 1:
             raise ValueError("max_rounds must be at least 1")
         if self.max_sessions_per_head < 1:
             raise ValueError("max_sessions_per_head must be at least 1")
-        for endpoint, caps in self.daily_budgets.items():
-            for unit, cap in caps.items():
-                if unit not in BUDGET_UNITS:
-                    raise ValueError(f"budget unit for {endpoint!r} must be one of {BUDGET_UNITS}")
-                if _nonneg_number(cap) is None:
-                    raise ValueError(f"budget for {endpoint!r}/{unit} must be a number >= 0")
+        _validate_unit_map("budget", self.daily_budgets)
+        _validate_unit_map("review estimate", self.review_estimates)
+        for label in self.model_labels:
+            if not MODEL_LABEL_RE.fullmatch(label):
+                raise ValueError(f"model label {label!r} must match {MODEL_LABEL_RE.pattern}")
+
+    def estimate(self, endpoint_id: str, unit: str) -> float:
+        """What one review on this endpoint counts for while running or unreported."""
+        configured = (self.review_estimates.get(endpoint_id) or {}).get(unit)
+        if configured is not None:
+            return float(configured)
+        cap = (self.daily_budgets.get(endpoint_id) or {}).get(unit)
+        return float(cap) * FALLBACK_ESTIMATE_SHARE if cap is not None else 0.0
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> ReviewBudgetPolicy:
         """Read the policy from the environment; a malformed value fails startup (fail closed).
 
-        BEAST_HARNESS_REVIEW_BUDGETS is a JSON object of endpoint -> {unit: cap}; it replaces
-        the defaults for the endpoints it names and keeps the rest.
+        BEAST_HARNESS_REVIEW_BUDGETS and BEAST_HARNESS_REVIEW_ESTIMATES are JSON objects of
+        endpoint -> {unit: number}; each replaces the defaults for the endpoints it names.
+        BEAST_HARNESS_REVIEW_MODEL_LABELS adds comma-separated model ids to the label list.
         """
         source = os.environ if env is None else env
 
@@ -102,26 +185,35 @@ class ReviewBudgetPolicy:
             except ValueError as exc:
                 raise ValueError(f"{name} must be an integer, got {raw!r}") from exc
 
-        budgets = {k: dict(v) for k, v in DEFAULT_DAILY_BUDGETS.items()}
-        raw_budgets = str(source.get("BEAST_HARNESS_REVIEW_BUDGETS", "")).strip()
-        if raw_budgets:
+        def _units(name: str, defaults: Mapping[str, Mapping[str, float]]) -> dict[str, Any]:
+            merged: dict[str, Any] = {k: dict(v) for k, v in defaults.items()}
+            raw = str(source.get(name, "")).strip()
+            if not raw:
+                return merged
             try:
-                parsed = json.loads(raw_budgets)
+                parsed = json.loads(raw)
             except json.JSONDecodeError as exc:
-                raise ValueError("BEAST_HARNESS_REVIEW_BUDGETS must be a JSON object") from exc
+                raise ValueError(f"{name} must be a JSON object") from exc
             if not isinstance(parsed, dict) or not all(
                 isinstance(v, dict) for v in parsed.values()
             ):
-                raise ValueError(
-                    "BEAST_HARNESS_REVIEW_BUDGETS must map endpoint ids to {unit: cap} objects"
-                )
-            budgets.update({str(k): dict(v) for k, v in parsed.items()})
+                raise ValueError(f"{name} must map endpoint ids to {{unit: number}} objects")
+            merged.update({str(k): dict(v) for k, v in parsed.items()})
+            return merged
+
+        extra_labels = {
+            label.strip().lower()
+            for label in str(source.get("BEAST_HARNESS_REVIEW_MODEL_LABELS", "")).split(",")
+            if label.strip()
+        }
         return cls(
             max_rounds=_int("BEAST_HARNESS_REVIEW_MAX_ROUNDS", DEFAULT_MAX_ROUNDS),
             max_sessions_per_head=_int(
                 "BEAST_HARNESS_REVIEW_MAX_SESSIONS_PER_HEAD", DEFAULT_MAX_SESSIONS_PER_HEAD
             ),
-            daily_budgets=budgets,
+            daily_budgets=_units("BEAST_HARNESS_REVIEW_BUDGETS", DEFAULT_DAILY_BUDGETS),
+            review_estimates=_units("BEAST_HARNESS_REVIEW_ESTIMATES", DEFAULT_REVIEW_ESTIMATES),
+            model_labels=DEFAULT_MODEL_LABELS | frozenset(extra_labels),
         )
 
 
@@ -131,6 +223,14 @@ class ReviewReservation:
     review_pr: str
     head_sha: str
     round_number: int
+    new_round: bool
+
+
+def _aware(now: datetime | None) -> datetime:
+    if now is None:
+        return datetime.now(UTC)
+    # A naive time is taken as UTC, never as the host's local time.
+    return now.replace(tzinfo=UTC) if now.tzinfo is None else now.astimezone(UTC)
 
 
 class ReviewBudgetGate:
@@ -164,26 +264,65 @@ class ReviewBudgetGate:
                 """
             )
             conn.execute("CREATE INDEX IF NOT EXISTS review_rounds_pr ON review_rounds (review_pr)")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS review_rounds_endpoint_time "
+                "ON review_rounds (endpoint_id, created_at)"
+            )
+
+    def model_label(self, model: Any) -> str:
+        text = str(model or "").strip().lower()
+        if not text:
+            return "default"
+        return text if text in self.policy.model_labels else "other"
 
     # -- measuring -----------------------------------------------------------------------
 
-    def window_usage(self, endpoint_id: str, *, now: datetime | None = None) -> dict[str, float]:
-        """Rolling-window spend of finished and running sessions on one endpoint."""
-        since = (now or datetime.now(UTC)) - BUDGET_WINDOW
+    def _window_usage(
+        self, conn: sqlite3.Connection, endpoint_id: str, now: datetime
+    ) -> dict[str, float]:
+        """Rolling-window spend of the endpoint's reviews, read through ``conn``.
+
+        A review counts while it was reserved or last updated inside the window, or is still
+        running. A running review, or a finished one that reported nothing in a unit, counts
+        at least the policy's per-review estimate for that unit.
+        """
+        caps = self.policy.daily_budgets.get(endpoint_id) or {}
+        units = tuple(caps) or BUDGET_UNITS
+        since = (now - BUDGET_WINDOW).isoformat()
+        placeholders = ",".join("?" for _ in _TERMINAL_STATES)
+        rows = conn.execute(
+            "SELECT s.status AS status, s.audit_events_json AS audit "
+            "FROM review_rounds r LEFT JOIN harness_sessions s ON s.session_id = r.session_id "
+            "WHERE r.endpoint_id = ? AND (r.created_at >= ? OR s.updated_at >= ? "
+            f"OR s.status IS NULL OR s.status NOT IN ({placeholders}))",
+            (endpoint_id, since, since, *_TERMINAL_STATES),
+        ).fetchall()
         totals: dict[str, float] = {}
-        for record in self._ledger.list_sessions_since(since, endpoint_id=endpoint_id):
-            usage = usage_from_audit(record.audit_events)
-            for unit in BUDGET_UNITS:
-                amount = usage_in_unit(usage, unit)
-                if amount is not None:
-                    totals[unit] = totals.get(unit, 0.0) + amount
-        return totals
+        for row in rows:
+            status = row["status"]
+            try:
+                usage = usage_from_audit(json.loads(row["audit"])) if row["audit"] else {}
+            except (TypeError, ValueError):
+                usage = {}
+            for unit in units:
+                actual = usage_in_unit(usage, unit)
+                estimate = self.policy.estimate(endpoint_id, unit)
+                if status in _TERMINAL_STATES:
+                    amount = actual if actual is not None else estimate
+                else:
+                    amount = max(actual or 0.0, estimate)
+                totals[unit] = totals.get(unit, 0.0) + amount
+        return {unit: amount for unit, amount in totals.items() if amount > 0}
+
+    def window_usage(self, endpoint_id: str, *, now: datetime | None = None) -> dict[str, float]:
+        with contextlib.closing(self._connect()) as conn:
+            return self._window_usage(conn, endpoint_id, _aware(now))
 
     def prometheus_lines(self) -> list[str]:
         name = "beast_harness_review_budget_used_ratio"
         lines = [
-            f"# HELP {name} Rolling 24h review spend on an endpoint divided by its configured "
-            "budget (#14). Alert at >= 0.8; new reviews are refused at >= 1.",
+            f"# HELP {name} Rolling 24h review spend on an endpoint (running reviews at their "
+            "estimate) divided by its configured budget (#14). Alert at >= 0.8.",
             f"# TYPE {name} gauge",
         ]
         for endpoint_id in sorted(self.policy.daily_budgets):
@@ -205,19 +344,23 @@ class ReviewBudgetGate:
         METRICS.inc_review_refusal(reason)
         return ReviewBudgetError(message, reason=reason)
 
-    def check_daily_budget(self, endpoint_id: str) -> None:
+    def _check_daily_budget(
+        self, conn: sqlite3.Connection, endpoint_id: str, now: datetime
+    ) -> None:
         caps = self.policy.daily_budgets.get(endpoint_id) or {}
         if not caps:
             return
-        used = self.window_usage(endpoint_id)
+        used = self._window_usage(conn, endpoint_id, now)
         for unit, cap in sorted(caps.items()):
             spent = used.get(unit, 0.0)
-            if spent >= float(cap):
+            needed = self.policy.estimate(endpoint_id, unit)
+            if spent + needed > float(cap):
                 raise self._refuse(
                     "daily_budget",
-                    f"Endpoint {endpoint_id!r} has used {spent:g} {unit} of its {float(cap):g} "
-                    f"{unit} 24-hour review budget; the review was not started. Ask the "
-                    "coordinator before spending more (#14).",
+                    f"Endpoint {endpoint_id!r} has {spent:g} {unit} of its {float(cap):g} "
+                    f"{unit} 24-hour review budget used or reserved, and a review reserves "
+                    f"{needed:g} more; the review was not started. Ask the coordinator before "
+                    "spending more (#14).",
                 )
 
     def reserve(
@@ -229,18 +372,19 @@ class ReviewBudgetGate:
         head_sha: str,
         base_sha: str | None,
         endpoint_id: str,
+        now: datetime | None = None,
     ) -> ReviewReservation:
-        """Check every cap and record the session's round atomically, or raise."""
+        """Check every cap and record the session's round in one transaction, or raise."""
         try:
-            pr = normalize_review_pr(review_pr)
+            pr = review_key(review_pr, repo_url)
         except ReviewBudgetError as exc:
             METRICS.inc_review_refusal(exc.reason)
             raise
-        self.check_daily_budget(endpoint_id)
-        now = datetime.now(UTC).isoformat()
+        at = _aware(now)
         with contextlib.closing(self._connect()) as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
+                self._check_daily_budget(conn, endpoint_id, at)
                 rows = conn.execute(
                     "SELECT head_sha, round_number FROM review_rounds "
                     "WHERE review_pr = ? ORDER BY round_number, created_at",
@@ -249,7 +393,8 @@ class ReviewBudgetGate:
                 heads: dict[str, int] = {}
                 for row in rows:
                     heads.setdefault(str(row["head_sha"]), int(row["round_number"]))
-                if head_sha in heads:
+                new_round = head_sha not in heads
+                if not new_round:
                     round_number = heads[head_sha]
                     same_head = sum(1 for r in rows if r["head_sha"] == head_sha)
                     if same_head >= self.policy.max_sessions_per_head:
@@ -282,20 +427,33 @@ class ReviewBudgetGate:
                     "INSERT INTO review_rounds (session_id, review_pr, repo_url, head_sha, "
                     "base_sha, round_number, endpoint_id, created_at) "
                     "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                    (session_id, pr, repo_url, head_sha, base_sha, round_number, endpoint_id, now),
+                    (
+                        session_id,
+                        pr,
+                        repo_url,
+                        head_sha,
+                        base_sha,
+                        round_number,
+                        endpoint_id,
+                        at.isoformat(),
+                    ),
                 )
                 conn.execute("COMMIT")
             except BaseException:
                 with contextlib.suppress(sqlite3.Error):
                     conn.execute("ROLLBACK")
                 raise
-        METRICS.inc_review_round_started(round_number)
+        METRICS.inc_review_admitted(round_number, new_round=new_round)
         return ReviewReservation(
-            session_id=session_id, review_pr=pr, head_sha=head_sha, round_number=round_number
+            session_id=session_id,
+            review_pr=pr,
+            head_sha=head_sha,
+            round_number=round_number,
+            new_round=new_round,
         )
 
     def release(self, session_id: str) -> None:
-        """Drop a reservation whose driver never started (no model was called)."""
+        """Drop a reservation whose driver was never dispatched (no model was called)."""
         with contextlib.closing(self._connect()) as conn:
             conn.execute("DELETE FROM review_rounds WHERE session_id = ?", (session_id,))
 
