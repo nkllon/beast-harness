@@ -693,14 +693,29 @@ def _valid_history_entry(entry: Any) -> bool:
     return True
 
 
+def _history_reaches(history: list[Any], status: str) -> bool:
+    """History must be a legal path through the state machine from pending to status."""
+    state = "pending"
+    for entry in history:
+        if entry["from"] != state or entry["to"] not in _REPLACEMENT_TRANSITIONS.get(
+            state, frozenset()
+        ):
+            return False
+        state = entry["to"]
+    return state == status
+
+
 def _require_request_schema(record: Any, stem: str) -> None:
-    """A replacement record is trusted only if it carries exactly the known fields and every
-    one is well formed, so a corrupted or foreign file can neither leak values through the
-    listing nor confuse the state machine. Failing records are treated as unreadable."""
-    if not isinstance(record, dict) or not set(record) <= _REQUEST_KEYS:
+    """A replacement record is trusted only if it carries exactly the known fields, every one
+    well formed, and a history that is a legal path to its status. A corrupted or foreign file
+    can then neither leak values through the listing nor confuse the state machine (a
+    completed request edited back to pending stays unreadable). Failing records are treated
+    as unreadable, and unreadable counts as open."""
+    if not isinstance(record, dict) or set(record) != _REQUEST_KEYS:
         raise OperationsError("replacement record failed schema validation")
     status = record.get("status")
     running = record.get("running_image_revision")
+    commit = record.get("source_commit")
     history = record.get("history")
     checks = (
         record.get("receipt_id") == stem and bool(_RECEIPT_ID_RE.match(stem)),
@@ -709,15 +724,16 @@ def _require_request_schema(record: Any, stem: str) -> None:
         _is_iso_timestamp(record.get("updated_at")),
         _is_ident(record.get("package_id"), _IDENT_RE),
         _is_ident(record.get("manifest_digest"), _IDENT_RE),
-        _is_ident(record.get("source_commit"), _COMMIT_RE),
+        # A model without a source commit is accepted upstream, so it is accepted here too.
+        commit == "" or _is_ident(commit, _COMMIT_RE),
         _is_ident(record.get("expected_image_reference"), _IMAGE_REF_RE),
         _is_ident(record.get("expected_image_revision"), _SHA_RE),
         running is None or _is_ident(running, _SHA_RE),
         isinstance(history, list)
-        and len(history) <= 32
+        and len(history) <= 2
         and all(_valid_history_entry(entry) for entry in history),
     )
-    if not all(checks):
+    if not all(checks) or not _history_reaches(history, status):
         raise OperationsError("replacement record failed schema validation")
 
 
@@ -860,7 +876,7 @@ class OpsReceiptLedger:
             try:
                 record = json.loads(path.read_text(encoding="utf-8"))
                 _require_request_schema(record, path.stem)
-            except (OSError, ValueError, OperationsError):
+            except (OSError, ValueError, RecursionError, OperationsError):
                 # Unreadable requests count as open, so the single-open guard fails closed.
                 record = {"receipt_id": path.stem, "status": "unreadable"}
             out.append(record)
@@ -889,7 +905,7 @@ class OpsReceiptLedger:
             try:
                 record = json.loads(path.read_text(encoding="utf-8"))
                 _require_request_schema(record, receipt_id)
-            except (OSError, ValueError, OperationsError):
+            except (OSError, ValueError, RecursionError, OperationsError):
                 raise OperationsError("Replacement request is unreadable.") from None
             current = str(record.get("status"))
             if new_status not in _REPLACEMENT_TRANSITIONS.get(current, frozenset()):

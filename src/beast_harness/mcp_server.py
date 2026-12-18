@@ -9,10 +9,14 @@ import contextvars
 import functools
 import hmac
 import json
+import logging
 import os
+import threading
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
+
+import anyio
 
 try:
     from mcp.server.fastmcp import FastMCP  # type: ignore[import-not-found]
@@ -410,11 +414,13 @@ def build_mcp_server(substrate: HarnessSubstrate | None = None):
     return mcp
 
 
+logger = logging.getLogger(__name__)
 OPS_MCP_PATH = "/ops/mcp"
 _OPS_PEER: contextvars.ContextVar[str | None] = contextvars.ContextVar(
     "beast_harness_ops_peer", default=None
 )
 # Per-request counter of tool calls that reached a handler (and so wrote their own receipt).
+_OPS_HANDLED_LOCK = threading.Lock()
 _OPS_HANDLED: contextvars.ContextVar[list[int] | None] = contextvars.ContextVar(
     "beast_harness_ops_handled", default=None
 )
@@ -427,7 +433,8 @@ def build_ops_mcp_server(service: ReconcileService):
     def _run(fn, peer: str | None, **kwargs) -> str:
         handled = _OPS_HANDLED.get()
         if handled is not None:
-            handled[0] += 1
+            with _OPS_HANDLED_LOCK:
+                handled[0] += 1
         with bind_trace_context() as trace_id:
             try:
                 return _ok(fn(peer=peer, **kwargs), trace_id=trace_id)
@@ -809,12 +816,18 @@ class _BearerAuthAndHealthASGI:
             # never reached a handler: receipt it here so every tools/call leaves a record.
             missing = expected_calls - handled[0]
             if missing > 0 and self._ops_service is not None:
-                for _ in range(missing):
-                    await asyncio.to_thread(
-                        self._ops_service.record_call_rejected,
-                        peer=peer,
-                        reason="transport_rejected",
-                    )
+                # Shielded so a cancelled request still leaves its receipts; a ledger failure
+                # is logged rather than replacing the response the client already has.
+                with anyio.CancelScope(shield=True):
+                    try:
+                        for _ in range(missing):
+                            await asyncio.to_thread(
+                                self._ops_service.record_call_rejected,
+                                peer=peer,
+                                reason="transport_rejected",
+                            )
+                    except Exception:
+                        logger.exception("Could not record a transport_rejected ops receipt.")
 
 
 def build_streamable_http_app(

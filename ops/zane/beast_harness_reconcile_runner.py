@@ -18,6 +18,10 @@ runner, run on zane by the operator (or a timer the operator installs), then:
    only if the deploy produced exactly what the request asked for (``superseded`` if the model
    moved during the deploy, ``failed`` otherwise).
 
+Only one runner works on a host at a time: each run holds an exclusive lock on
+``<log_dir>/runner.lock`` from stale-claim recovery through the final status update, so a
+claim can only go stale when the runner that made it has exited.
+
 Without ``--execute`` it only prints what it would do and changes nothing. It never prints the
 operator bearer; deploy output goes to a private 0600 log file, not to stdout. The bearer never
 follows a redirect and is sent over plain http only to a loopback or tailnet address. Standard
@@ -28,6 +32,8 @@ error, 2 the deploy failed.
 from __future__ import annotations
 
 import argparse
+import contextlib
+import fcntl
 import ipaddress
 import json
 import os
@@ -370,7 +376,7 @@ class ReconcileRunner:
                 from datetime import datetime
 
                 age = self.now() - datetime.fromisoformat(str(updated)).timestamp()
-            except ValueError:
+            except (TypeError, ValueError):
                 age = self.claim_timeout + 1
             if age > self.claim_timeout:
                 if self.execute:
@@ -378,7 +384,28 @@ class ReconcileRunner:
                 failed.append(request_id)
         return failed
 
+    @contextlib.contextmanager
+    def _host_lock(self):
+        """Exclusive, non-blocking host lock held for a whole run. The kernel drops it when the
+        process exits, so a claim left behind by a crashed runner can be recovered, while a
+        runner that is still deploying can never have its claim failed under it."""
+        self.log_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(self.log_dir, 0o700)
+        fd = os.open(self.log_dir / "runner.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise RunnerError("Another reconcile runner is active on this host.") from None
+            yield
+        finally:
+            os.close(fd)
+
     def run_once(self) -> dict[str, Any]:
+        with self._host_lock():
+            return self._run_locked()
+
+    def _run_locked(self) -> dict[str, Any]:
         stale = self._fail_stale_claims()
         if stale:
             self.log(json.dumps({"stale_claims": stale, "failed": self.execute}, sort_keys=True))

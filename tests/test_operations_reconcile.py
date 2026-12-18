@@ -85,6 +85,12 @@ def _stmt(subject: str, local: str, obj: str, kind: str = "LITERAL") -> dict[str
     }
 
 
+@pytest.fixture(autouse=True)
+def _isolated_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # The runner's default log/lock directory lives under $HOME; keep tests out of it.
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+
+
 def _package(
     *,
     image_revision: str = MODEL_SHA,
@@ -1156,3 +1162,74 @@ def test_replacement_records_with_unknown_fields_or_bad_history_are_unreadable(t
     assert svc.ledger.replacements()[0]["status"] == "pending"
     svc.ledger.transition_replacement(request["receipt_id"], "claimed", detail={})
     assert svc.ledger.replacements()[0]["status"] == "claimed"
+
+
+def test_replacement_for_a_model_without_source_commit_round_trips(tmp_path: Path):
+    svc, _, _ = _service(tmp_path, _package(package_overrides={"source_commit": ""}))
+    svc.reconcile(mode="report", request_replacement=True)
+    (request,) = svc.ledger.replacements()
+    assert request["status"] == "pending"
+    assert request["source_commit"] == ""
+    svc.ledger.transition_replacement(request["receipt_id"], "claimed", detail={})
+    assert svc.ledger.replacements()[0]["status"] == "claimed"
+
+
+def test_history_must_be_a_legal_path_to_the_stored_status(tmp_path: Path):
+    svc, _, _ = _service(tmp_path)
+    svc.reconcile(mode="report", request_replacement=True)
+    (request,) = svc.ledger.replacements()
+    request_id = request["receipt_id"]
+    svc.ledger.transition_replacement(request_id, "claimed", detail={})
+    svc.ledger.transition_replacement(request_id, "completed", detail={})
+    path = tmp_path / "ops" / "replacement-requests" / f"{request_id}.json"
+    done = json.loads(path.read_text())
+
+    # A completed request edited back to pending must not become claimable again.
+    path.write_text(json.dumps({**done, "status": "pending"}))
+    assert svc.ledger.replacements()[0]["status"] == "unreadable"
+    assert svc.ledger.replacements(status="pending") == []
+    with pytest.raises(OperationsError, match="unreadable"):
+        svc.ledger.transition_replacement(request_id, "claimed", detail={})
+
+    skipped = {**done, "history": [{**done["history"][1], "from": "pending"}]}
+    path.write_text(json.dumps(skipped))
+    assert svc.ledger.replacements()[0]["status"] == "unreadable"
+
+    missing_key = {k: v for k, v in done.items() if k != "running_image_revision"}
+    path.write_text(json.dumps(missing_key))
+    assert svc.ledger.replacements()[0]["status"] == "unreadable"
+
+    path.write_text("[" * 100_000 + "]" * 100_000)
+    assert svc.ledger.replacements()[0]["status"] == "unreadable"
+
+
+def test_runner_holds_a_host_lock_so_a_live_claim_is_never_failed(tmp_path: Path):
+    import fcntl
+    import os as _os
+
+    runner_mod = _load_runner()
+    old = _request(status="claimed", updated_at="2026-01-01T00:00:00+00:00")
+    client = _FakeOpsClient([], claimed=[old])
+    run, _ = _fake_run("img:new", "sha256:old")
+    logs = tmp_path / "logs"
+    runner = runner_mod.ReconcileRunner(
+        client=client,
+        eudorus_root=tmp_path,
+        environment="production",
+        base_url="http://127.0.0.1:1",
+        execute=True,
+        run=run,
+        log=lambda _m: None,
+        log_dir=logs,
+    )
+    logs.mkdir()
+    fd = _os.open(logs / "runner.lock", _os.O_RDWR | _os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with pytest.raises(runner_mod.RunnerError, match="Another reconcile runner"):
+            runner.run_once()
+        assert client.updates() == []
+    finally:
+        _os.close(fd)
+    # Once the other runner has exited, its stale claim can be recovered.
+    assert runner.run_once()["stale_claims"] == ["ops-" + "a" * 20]
