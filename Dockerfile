@@ -4,7 +4,10 @@
 # - 1Password CLI `op` (AgileBits proprietary binary)
 # - google-antigravity and claude-agent-sdk bundled runtimes
 # Redistribution outside internal private infrastructure is prohibited by vendor terms.
-FROM python:3.13-slim-bookworm
+FROM python:3.13.18-slim-bookworm
+
+ARG CODEX_CLI_VERSION="0.178.0"
+ARG UV_VERSION="0.13.16"
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -22,7 +25,7 @@ RUN apt-get update \
     && test -x /usr/bin/bwrap \
     && curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
     && apt-get install -y --no-install-recommends nodejs \
-    && npm install -g @openai/codex \
+    && npm install -g "@openai/codex@${CODEX_CLI_VERSION}" \
     && npm cache clean --force \
     && ARCH="$(dpkg --print-architecture)" \
     && case "${ARCH}" in \
@@ -52,14 +55,14 @@ RUN apt-get update \
     && rm -rf /tmp/kirocli.zip /tmp/kirocli-extract \
     && rm -rf /var/lib/apt/lists/*
 
-RUN pip install --no-cache-dir uv
+RUN pip install --no-cache-dir "uv==${UV_VERSION}"
 
 WORKDIR /app
-COPY pyproject.toml README.md ./
+COPY pyproject.toml README.md constraints-docker.txt ./
 COPY src ./src
 
 RUN uv venv /app/.venv \
-    && uv pip install --python /app/.venv/bin/python "/app[antigravity,claude,codex,kiro,mcp]"
+    && uv pip install --python /app/.venv/bin/python -c /app/constraints-docker.txt "/app[antigravity,claude,codex,kiro,mcp]"
 
 RUN groupadd -g 10000 beast \
     && useradd -u 10000 -g 10000 -m -d /var/lib/beast-harness/home beast \
@@ -79,6 +82,10 @@ ARG BEAST_HARNESS_OTLP_SERVICE_NAME="beast-harness-mcp"
 # Left empty, the reconcile reports the image as unverifiable and the host runner decides.
 ARG BEAST_HARNESS_IMAGE_REVISION=""
 ARG BEAST_HARNESS_IMAGE_REFERENCE=""
+
+LABEL org.opencontainers.image.title="beast-harness-mcp" \
+      org.opencontainers.image.source="https://github.com/nkllon/beast-harness" \
+      org.opencontainers.image.revision="${BEAST_HARNESS_IMAGE_REVISION}"
 
 ENV HOME=/var/lib/beast-harness/home \
     XDG_DATA_HOME=/var/lib/beast-harness/home/.local/share \
