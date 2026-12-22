@@ -381,7 +381,8 @@ async def test_claude_managed_driver_asgi_lifecycle_sse_and_posture(tmp_path: Pa
 @pytest.mark.asyncio
 async def test_claude_sdk_driver_policy_hook_and_zero_shadow_warnings(tmp_path: Path):
     import claude_agent_sdk as cas
-    from claude_agent_sdk.types import _configure_can_use_tool
+
+    from beast_harness.drivers.claude_driver import _sdk_configure_can_use_tool
 
     broker = _SingleUseSecretProvider({"ANTHROPIC_API_KEY": "sk-ant-local"})
     driver = ClaudeSdkDriver(secrets=ChainedSecretProvider([broker]), allow_cli_login=False)
@@ -408,7 +409,7 @@ async def test_claude_sdk_driver_policy_hook_and_zero_shadow_warnings(tmp_path: 
             },
             api_key="sk-ant-local",
         )
-        configured = _configure_can_use_tool(opts)
+        configured = _sdk_configure_can_use_tool()(opts)
 
     assert len(caught) == 0, f"Unexpected SDK warnings: {[str(w.message) for w in caught]}"
     assert configured.permission_prompt_tool_name == "stdio"
@@ -1247,11 +1248,11 @@ async def test_claude_sdk_tool_confinement_disables_skills_and_defaults_effort(
 ) -> None:
     """Verify ClaudeSdkDriver disables skills/subagents, confines paths, and defaults effort."""
     import claude_agent_sdk as cas
-    from claude_agent_sdk.types import _configure_can_use_tool
 
     from beast_harness.drivers.claude_driver import (
         _DEFAULT_CLAUDE_TURN_TIMEOUT_SECONDS,
         ClaudeSdkDriver,
+        _sdk_configure_can_use_tool,
     )
     from beast_harness.secrets import ChainedSecretProvider, EnvSecretProvider
 
@@ -1275,7 +1276,7 @@ async def test_claude_sdk_tool_confinement_disables_skills_and_defaults_effort(
             facets={},
             api_key="sk-ant-test",
         )
-        _configure_can_use_tool(obs_opts)
+        _sdk_configure_can_use_tool()(obs_opts)
 
     assert len(caught) == 0, f"Unexpected SDK warnings: {[str(w.message) for w in caught]}"
     assert obs_opts.tools == ["Read", "Glob", "Grep"]

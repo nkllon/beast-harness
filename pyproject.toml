@@ -26,7 +26,8 @@ antigravity = [
 ]
 claude = [
   "anthropic>=2.8.0",
-  "claude-agent-sdk>=0.2.0",
+  # Exact pin: the isolated transport uses SDK internals, which move between releases (#22).
+  "claude-agent-sdk==0.2.201",
 ]
 codex = []
 kiro = []
