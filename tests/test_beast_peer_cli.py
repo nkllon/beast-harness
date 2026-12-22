@@ -2271,3 +2271,29 @@ def test_installer_refuses_unmanaged_kiro_hooks_file(tmp_path: Path) -> None:
     assert proc.returncode == 2 and "not managed" in proc.stdout
     assert json.loads(mine.read_text())["hooks"] == [{"name": "mine"}]
     assert not (home / ".local" / "bin" / "beast-peer").exists()  # nothing written
+
+
+def test_kiro_hooks_are_off_by_default_and_drop_duplicates_with_kiro(tmp_path: Path) -> None:
+    hooks = lambda h: h / ".kiro" / "hooks" / "beast-doorbells.json"  # noqa: E731
+    triggers = lambda h: [x["trigger"] for x in json.loads(hooks(h).read_text())["hooks"]]  # noqa: E731
+    # Default and --kiro alone never write the global hooks file.
+    for flags in ([], ["--kiro"]):
+        home = tmp_path / f"off{len(flags)}"
+        _install(home, "--apply", *flags)
+        assert not hooks(home).exists()
+    # --kiro-hooks alone: all three triggers, each with the managed marker and a command action.
+    solo = tmp_path / "solo"
+    assert _install(solo, "--apply", "--kiro-hooks").returncode == 0
+    assert triggers(solo) == ["SessionStart", "UserPromptSubmit", "PostToolUse"]
+    for h in json.loads(hooks(solo).read_text())["hooks"]:
+        assert "managed-by" in h["description"] and h["action"]["type"] == "command"
+    # With --kiro in the same run, start and prompt come from beast-default only.
+    both = tmp_path / "both"
+    _install(both, "--apply", "--kiro", "--kiro-hooks")  # exit 1: no kiro-cli on test PATH
+    assert triggers(both) == ["PostToolUse"]
+    assert (both / ".kiro" / "agents" / "beast-default.json").exists()
+    # beast-default installed earlier: a later --kiro-hooks run also omits the duplicates.
+    later = tmp_path / "later"
+    _install(later, "--apply", "--kiro")
+    assert _install(later, "--apply", "--kiro-hooks").returncode == 0
+    assert triggers(later) == ["PostToolUse"]

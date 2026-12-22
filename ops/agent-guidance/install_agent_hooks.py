@@ -21,16 +21,16 @@ With --kiro (opt in, because Kiro CLI hooks live in an agent config):
   ~/.kiro/agents/beast-default.json            managed agent with agentSpawn/userPromptSubmit
                                                hooks (refuses to overwrite an unmanaged file)
   kiro-cli settings chat.defaultAgent          beast-default, only if unset or kiro_default
-With --kiro-hooks (opt in; Kiro CLI V3 reads ~/.kiro/hooks, Kiro IDE 1.7 loads it as user hooks):
+With --kiro-hooks (opt in; Kiro CLI V3 reads ~/.kiro/hooks; IDE delivery unverified):
   ~/.kiro/hooks/beast-doorbells.json           SessionStart + UserPromptSubmit + PostToolUse
                                                command hooks (refuses to overwrite an unmanaged
                                                file). PostToolUse is what reaches a Kiro session
                                                mid-task: after each tool call it surfaces any
                                                unread doorbell (polling the server at most every
-                                               KIRO_POST_TOOL_POLL_SECONDS). Kiro CLI sessions on
-                                               beast-default (--kiro) then get the start and
-                                               prompt doorbells from both; drop one if that is
-                                               noisy.
+                                               KIRO_POST_TOOL_POLL_SECONDS). When --kiro is also
+                                               applied, or beast-default is already installed,
+                                               the file keeps only PostToolUse so start and
+                                               prompt doorbells are not injected twice.
 No credentials are read or written. Antigravity IDE has no hook mechanism we could
 verify; it gets the GEMINI.md block and is covered by the unacked-doorbell alert.
 
@@ -88,7 +88,7 @@ HOOK_SPECS: dict[str, tuple[str, str, tuple[str, ...]]] = {
 }
 
 
-def _kiro_hooks_change() -> tuple[Path, str | None, str]:
+def _kiro_hooks_change(*, mid_task_only: bool = False) -> tuple[Path, str | None, str]:
     path = KIRO_HOOKS_FILE
     before = _read(path)
     if before is not None:
@@ -134,6 +134,8 @@ def _kiro_hooks_change() -> tuple[Path, str | None, str]:
             },
         ],
     }
+    if mid_task_only:  # beast-default (--kiro) already injects at start and prompt
+        doc["hooks"] = [h for h in doc["hooks"] if h["trigger"] == "PostToolUse"]
     after = json.dumps(doc, indent=2) + "\n"
     return path, before, after.replace("\n", _newline(before or ""))
 
@@ -306,7 +308,10 @@ def plan(*, kiro: bool, kiro_hooks: bool = False) -> list[tuple[Path, str | None
     if kiro:
         changes.append(_kiro_change())
     if kiro_hooks:
-        changes.append(_kiro_hooks_change())
+        agent = _read(HOME / ".kiro" / "agents" / "beast-default.json")
+        changes.append(
+            _kiro_hooks_change(mid_task_only=kiro or bool(agent and KIRO_DESCRIPTION in agent))
+        )
     block = _read(HERE / "beast-peers.md") or ""
     if not block.strip():
         raise InstallError("beast-peers.md not found next to this script")
