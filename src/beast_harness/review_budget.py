@@ -405,13 +405,16 @@ class ReviewBudgetGate:
                 reaped = self._reap_orphans(conn, at)
                 self._check_daily_budget(conn, endpoint_id, at)
                 rows = conn.execute(
-                    "SELECT head_sha, round_number FROM review_rounds "
+                    "SELECT head_sha, base_sha, round_number FROM review_rounds "
                     "WHERE review_pr = ? ORDER BY round_number, created_at",
                     (pr,),
                 ).fetchall()
                 heads: dict[str, int] = {}
+                bases: dict[str, str | None] = {}  # base of the session that opened the round
                 for row in rows:
                     heads.setdefault(str(row["head_sha"]), int(row["round_number"]))
+                    bases.setdefault(str(row["head_sha"]), row["base_sha"])
+                required_base: str | None = None
                 new_round = head_sha not in heads
                 if not new_round:
                     round_number = heads[head_sha]
@@ -423,6 +426,10 @@ class ReviewBudgetGate:
                             f"sessions (cap {self.policy.max_sessions_per_head}); it will not "
                             "be reviewed again.",
                         )
+                    if round_number > 1:
+                        # Already checked when the round opened. The recorded base still
+                        # holds if the previous round's reservation was released since.
+                        required_base = bases[head_sha]
                 else:
                     if len(heads) >= self.policy.max_rounds:
                         listed = ", ".join(h[:12] for h in heads)
@@ -434,14 +441,14 @@ class ReviewBudgetGate:
                         )
                     round_number = len(heads) + 1
                     if heads:
-                        previous_head = max(heads, key=lambda h: heads[h])
-                        if base_sha != previous_head:
-                            raise self._refuse(
-                                "not_delta",
-                                f"Round {round_number} of {pr} must be a delta review: pass "
-                                f"base_ref={previous_head} (the last reviewed head), got "
-                                f"{(base_sha or 'none')!r}.",
-                            )
+                        required_base = max(heads, key=lambda h: heads[h])
+                if required_base is not None and base_sha != required_base:
+                    raise self._refuse(
+                        "not_delta",
+                        f"Round {round_number} of {pr} must be a delta review: pass "
+                        f"base_ref={required_base} (the last reviewed head), got "
+                        f"{(base_sha or 'none')!r}.",
+                    )
                 conn.execute(
                     "INSERT INTO review_rounds (session_id, review_pr, repo_url, head_sha, "
                     "base_sha, round_number, endpoint_id, created_at) "
