@@ -385,18 +385,20 @@ def _slug(text: str) -> str:
     return re.sub(r"[^a-z0-9._-]+", "-", text.lower()).strip("-._") or "session"
 
 
-def default_peer_id(family: str, cwd: str) -> str:
+def default_peer_id(family: str, cwd: str, conversation_id: str = "") -> str:
     override = os.environ.get("BEAST_PEER_ID", "").strip()
     if override:
         if not PEER_ID_RE.fullmatch(override):
             raise PeerCliError("BEAST_PEER_ID must match [a-z0-9][a-z0-9._-]{1,62}")
         return override
-    return _computed_peer_id(family, cwd)
+    return _computed_peer_id(family, cwd, conversation_id)
 
 
-def _computed_peer_id(family: str, cwd: str) -> str:
+def _computed_peer_id(family: str, cwd: str, conversation_id: str = "") -> str:
     real = os.path.realpath(cwd)
-    tag = hashlib.sha256(os.fsencode(real)).hexdigest()[:8]
+    conv = (conversation_id or "").strip()
+    seed = os.fsencode(real) + (b"\x00" + conv.encode("utf-8") if conv else b"")
+    tag = hashlib.sha256(seed).hexdigest()[:8]
     base = _slug(os.path.basename(real.rstrip("/")))[:40].rstrip("-._")
     return f"{FAMILY_PREFIX[family]}-{base}-{tag}"
 
@@ -589,10 +591,16 @@ def find_states_for_cwd(cwd: str) -> list[dict[str, Any]]:
 
 # ------------------------------------------------------------------- operations
 def ensure_registered(mcp: StdioMcp, state: dict[str, Any]) -> None:
-    reply = mcp.call(
-        "peer_register",
-        {"peer_id": state["peer_id"], "family": state["family"], "label": state["label"]},
-    )
+    reg_args: dict[str, Any] = {
+        "peer_id": state["peer_id"],
+        "family": state["family"],
+        "label": state["label"],
+    }
+    if state.get("conversation_id"):
+        reg_args["conversation_id"] = str(state["conversation_id"])
+    if state.get("successor_peer_id"):
+        reg_args["successor_peer_id"] = str(state["successor_peer_id"])
+    reply = mcp.call("peer_register", reg_args)
     if not reply.get("ok"):
         raise PeerCliError(_one_line(reply.get("message") or "peer_register failed"))
     state["lease_id"] = reply["lease_id"]
@@ -635,19 +643,27 @@ def _store_poll(
     latest["last_poll"] = time.time()
 
 
-def poll_inbox(mcp: StdioMcp, state: dict[str, Any]) -> list[dict[str, Any]]:
+def poll_inbox(
+    mcp: StdioMcp, state: dict[str, Any], *, refresh_lease: bool = True
+) -> list[dict[str, Any]]:
     def fetch() -> dict[str, Any]:
-        return mcp.call(
-            "peer_inbox",
-            {"peer_id": state["peer_id"], "lease_id": state["lease_id"], "limit": INBOX_LIMIT},
-        )
+        call_args: dict[str, Any] = {
+            "peer_id": state["peer_id"],
+            "lease_id": state["lease_id"],
+            "limit": INBOX_LIMIT,
+        }
+        if not refresh_lease:
+            call_args["refresh_lease"] = False
+        return mcp.call("peer_inbox", call_args)
 
     reply = fetch() if state.get("lease_id") else {}
-    if not state.get("lease_id") or (
-        not reply.get("ok") and _sender_lease_lost(state["peer_id"], reply.get("message"))
+    if refresh_lease and (
+        not state.get("lease_id")
+        or (not reply.get("ok") and _sender_lease_lost(state["peer_id"], reply.get("message")))
     ):
         # Only a missing, expired or superseded lease re-registers: registering bumps the
         # generation and would cut off every other session holding this peer's lease.
+        # Passive reads (refresh_lease=False) never re-register or revive an idle peer.
         ensure_registered(mcp, state)
         reply = fetch()
     if not reply.get("ok"):
@@ -782,7 +798,14 @@ def _hook(args: argparse.Namespace) -> None:
     payload = _read_hook_stdin()
     cwd = str(payload.get("cwd") or os.getcwd())
     real = os.path.realpath(cwd)
-    peer_id = default_peer_id(args.family, cwd)
+    conversation_id = str(
+        payload.get("session_id")
+        or payload.get("conversation_id")
+        or getattr(args, "conversation_id", "")
+        or os.environ.get("BEAST_CONVERSATION_ID", "")
+    ).strip()[:128]
+    successor_peer_id = str(getattr(args, "successor", "") or "").strip()
+    peer_id = default_peer_id(args.family, cwd, conversation_id)
     override = bool(os.environ.get("BEAST_PEER_ID", "").strip())  # set by the user only
 
     try:
@@ -793,9 +816,16 @@ def _hook(args: argparse.Namespace) -> None:
             detail = _one_line(exc) if isinstance(exc, PeerCliError) else type(exc).__name__
             _emit(args.format, args.event, f"Beast Network peer offline ({detail}).")
         return
-    if state.get("cwd") and state["cwd"] != real and not override:
-        # Hash collision with another directory: fall back to a longer, distinct id.
-        digest = hashlib.sha256(os.fsencode(real)).hexdigest()[:16]
+    same_owner = (
+        state.get("cwd") in (None, real)
+        and (not conversation_id or state.get("conversation_id") in (None, "", conversation_id))
+    )
+    if not same_owner and not override:
+        # Hash collision with another directory or conversation: fall back to a longer, distinct id.
+        seed = os.fsencode(real) + (
+            b"\x00" + conversation_id.encode("utf-8") if conversation_id else b""
+        )
+        digest = hashlib.sha256(seed).hexdigest()[:16]
         peer_id = f"{FAMILY_PREFIX[args.family]}-{digest}"
         try:
             with _locked(peer_id):
@@ -819,6 +849,10 @@ def _hook(args: argparse.Namespace) -> None:
         return
     loaded_lease = state.get("lease_id")
     state.update({"peer_id": peer_id, "family": args.family, "cwd": real})
+    if conversation_id:
+        state["conversation_id"] = conversation_id
+    if successor_peer_id:
+        state["successor_peer_id"] = successor_peer_id
     name = "".join(
         c for c in os.path.basename(real) if unicodedata.category(c)[0] not in "CZ" or c == " "
     )  # the server refuses control, format and separator characters in a label
@@ -860,7 +894,18 @@ def _hook(args: argparse.Namespace) -> None:
                     raise PeerCliError("peer id taken by another family meanwhile")
                 acked |= set(_valid_ids(latest.get("acked_ids")))
                 latest.update(
-                    {k: state[k] for k in ("peer_id", "family", "cwd", "label") if k in state}
+                    {
+                        k: state[k]
+                        for k in (
+                            "peer_id",
+                            "family",
+                            "cwd",
+                            "label",
+                            "conversation_id",
+                            "successor_peer_id",
+                        )
+                        if k in state
+                    }
                 )
                 _merge_lease(latest, state, loaded_lease)
                 latest["last_fail"] = 0
@@ -1207,7 +1252,8 @@ def cmd_inbox(args: argparse.Namespace) -> int:
     loaded_lease = state.get("lease_id")
     with _mcp() as mcp:
         sent_at = time.time()
-        bells = poll_inbox(mcp, state)
+        # Passive inbox inspection must never refresh liveness or revive an expired peer.
+        bells = poll_inbox(mcp, state, refresh_lease=False)
         read_at = time.time()  # when the reply arrived, before the proxy shuts down
     # Caching is best-effort: listing the doorbells is the point of this command.
     with contextlib.suppress(PeerCliError, OSError), _locked(state["peer_id"]):
@@ -1552,6 +1598,16 @@ def main(argv: list[str] | None = None) -> int:
         "--event-name",
         default="",
         help="hookEventName to emit (default SessionStart/UserPromptSubmit)",
+    )
+    hook.add_argument(
+        "--conversation-id",
+        default="",
+        help="conversation/session id for per-conversation peer addresses (or stdin session_id)",
+    )
+    hook.add_argument(
+        "--successor",
+        default="",
+        help="optional successor peer id for unread doorbell TTL expiry disposition",
     )
     hook.set_defaults(fn=cmd_hook)
 

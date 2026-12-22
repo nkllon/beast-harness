@@ -55,9 +55,12 @@ DOORBELL_URL_RE = re.compile(
 DOORBELL_ID_RE = re.compile(r"^db-[0-9a-f]{16}$")
 MAX_NOTE_CHARS = 200
 MAX_LABEL_CHARS = 120
+MAX_CONVERSATION_ID_CHARS = 128
 MIN_TTL_SECONDS = 60
 MAX_TTL_SECONDS = 86_400
 DEFAULT_TTL_SECONDS = 1_800
+DEFAULT_UNREAD_TTL_SECONDS = 900  # PT15M (wb:DefaultDoorbellPolicy)
+EXPIRY_DISPOSITIONS: tuple[str, ...] = ("DeclaredSuccessor", "ReturnToSender", "LouBoard")
 MAX_UNACKED_PER_PEER = 100
 # peer_inbox long-poll: stay well under the MCP client's 5-minute SSE read timeout.
 MAX_WAIT_SECONDS = 120
@@ -139,6 +142,7 @@ class PeerRegistry:
         self._sent_total: dict[tuple[str, str], int] = {}
         self._acked_total: dict[str, int] = {}
         self._rejected_total: dict[str, int] = {}
+        self._expired_total: dict[str, int] = {}
         self._listeners: list[Callable[[str], None]] = []
         self._init_schema()
 
@@ -178,10 +182,24 @@ class PeerRegistry:
                     ttl_seconds INTEGER NOT NULL,
                     registered_at REAL NOT NULL,
                     last_seen_at REAL NOT NULL,
-                    expires_at REAL NOT NULL
+                    expires_at REAL NOT NULL,
+                    conversation_id TEXT NOT NULL DEFAULT '',
+                    successor_peer_id TEXT NOT NULL DEFAULT ''
                 )
                 """
             )
+            peer_cols = {
+                str(r["name"]) for r in conn.execute("PRAGMA table_info(harness_peers)").fetchall()
+            }
+            if "conversation_id" not in peer_cols:
+                conn.execute(
+                    "ALTER TABLE harness_peers ADD COLUMN conversation_id TEXT NOT NULL DEFAULT ''"
+                )
+            if "successor_peer_id" not in peer_cols:
+                conn.execute(
+                    "ALTER TABLE harness_peers "
+                    "ADD COLUMN successor_peer_id TEXT NOT NULL DEFAULT ''"
+                )
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS harness_doorbells (
@@ -193,7 +211,31 @@ class PeerRegistry:
                     url TEXT NOT NULL,
                     note TEXT NOT NULL,
                     created_at REAL NOT NULL,
-                    acked_at REAL
+                    acked_at REAL,
+                    dispatched_at REAL,
+                    escalated_to_lou_board_at REAL
+                )
+                """
+            )
+            bell_cols = {
+                str(r["name"])
+                for r in conn.execute("PRAGMA table_info(harness_doorbells)").fetchall()
+            }
+            if "dispatched_at" not in bell_cols:
+                conn.execute("ALTER TABLE harness_doorbells ADD COLUMN dispatched_at REAL")
+            if "escalated_to_lou_board_at" not in bell_cols:
+                conn.execute(
+                    "ALTER TABLE harness_doorbells ADD COLUMN escalated_to_lou_board_at REAL"
+                )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS harness_doorbell_expiries (
+                    doorbell_id TEXT NOT NULL,
+                    step INTEGER NOT NULL,
+                    disposition TEXT NOT NULL,
+                    new_target TEXT,
+                    recorded_at REAL NOT NULL,
+                    PRIMARY KEY (doorbell_id, step)
                 )
                 """
             )
@@ -220,7 +262,13 @@ class PeerRegistry:
         return _cm()
 
     def _require_lease(
-        self, conn: sqlite3.Connection, peer_id: str, lease_id: str, now: float
+        self,
+        conn: sqlite3.Connection,
+        peer_id: str,
+        lease_id: str,
+        now: float,
+        *,
+        allow_expired: bool = False,
     ) -> sqlite3.Row:
         row = conn.execute("SELECT * FROM harness_peers WHERE peer_id = ?", (peer_id,)).fetchone()
         if row is None:
@@ -231,7 +279,7 @@ class PeerRegistry:
                 f"Lease for peer {peer_id!r} was superseded by a newer registration "
                 f"(generation {row['lease_generation']}); call peer_register again."
             )
-        if float(row["expires_at"]) <= now:
+        if not allow_expired and float(row["expires_at"]) <= now:
             raise PeerError(f"Lease for peer {peer_id!r} expired; call peer_register again.")
         return row
 
@@ -251,12 +299,22 @@ class PeerRegistry:
         family: str,
         label: str = "",
         ttl_seconds: int = DEFAULT_TTL_SECONDS,
+        conversation_id: str = "",
+        successor_peer_id: str = "",
     ) -> dict[str, Any]:
         pid = validate_peer_id(peer_id)
         fam = (family or "").strip().lower()
         if fam not in PEER_FAMILIES:
             raise PeerError(f"family must be one of {sorted(PEER_FAMILIES)}.")
         lbl = _clean_text(label, max_chars=MAX_LABEL_CHARS, field="label") or pid
+        conv_id = _clean_text(
+            conversation_id, max_chars=MAX_CONVERSATION_ID_CHARS, field="conversation_id"
+        )
+        succ = (successor_peer_id or "").strip()
+        if succ:
+            succ = validate_peer_id(succ)
+            if succ == pid:
+                raise PeerError("A peer cannot be its own successor.")
         try:
             ttl = int(ttl_seconds)
         except (TypeError, ValueError, OverflowError) as exc:
@@ -285,7 +343,8 @@ class PeerRegistry:
                     (gone_id,),
                 )
             prev = conn.execute(
-                "SELECT family, lease_generation, expires_at FROM harness_peers WHERE peer_id = ?",
+                "SELECT family, lease_generation, expires_at, conversation_id, successor_peer_id "
+                "FROM harness_peers WHERE peer_id = ?",
                 (pid,),
             ).fetchone()
             if prev is not None and str(prev["family"]) != fam:
@@ -303,11 +362,14 @@ class PeerRegistry:
                     self._acked_total.pop(key, None)
             generation = int(prev["lease_generation"]) + 1 if prev is not None else 1
             superseded_live = prev is not None and float(prev["expires_at"]) > now
+            effective_conv = conv_id or (str(prev["conversation_id"]) if prev is not None else "")
+            effective_succ = succ or (str(prev["successor_peer_id"]) if prev is not None else "")
             conn.execute(
                 """
                 INSERT INTO harness_peers (peer_id, family, label, lease_id, lease_generation,
-                    ttl_seconds, registered_at, last_seen_at, expires_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ttl_seconds, registered_at, last_seen_at, expires_at,
+                    conversation_id, successor_peer_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(peer_id) DO UPDATE SET
                     label = excluded.label,
                     lease_id = excluded.lease_id,
@@ -315,15 +377,31 @@ class PeerRegistry:
                     ttl_seconds = excluded.ttl_seconds,
                     registered_at = excluded.registered_at,
                     last_seen_at = excluded.last_seen_at,
-                    expires_at = excluded.expires_at
+                    expires_at = excluded.expires_at,
+                    conversation_id = excluded.conversation_id,
+                    successor_peer_id = excluded.successor_peer_id
                 """,
-                (pid, fam, lbl, lease_id, generation, ttl, now, now, now + ttl),
+                (
+                    pid,
+                    fam,
+                    lbl,
+                    lease_id,
+                    generation,
+                    ttl,
+                    now,
+                    now,
+                    now + ttl,
+                    effective_conv,
+                    effective_succ,
+                ),
             )
             unacked = self._unacked_count(conn, pid)
         return {
             "peer_id": pid,
             "family": fam,
             "label": lbl,
+            "conversation_id": effective_conv,
+            "successor_peer_id": effective_succ,
             "lease_id": lease_id,
             "lease_generation": generation,
             "superseded_live_lease": superseded_live,
@@ -431,6 +509,7 @@ class PeerRegistry:
         lease_id: str,
         include_acked: bool = False,
         limit: int = 20,
+        refresh_lease: bool = True,
     ) -> dict[str, Any]:
         pid = validate_peer_id(peer_id)
         try:
@@ -438,8 +517,10 @@ class PeerRegistry:
         except (TypeError, ValueError, OverflowError) as exc:
             raise PeerError("limit must be an integer.") from exc
         with self._txn() as (conn, now):
-            row = self._require_lease(conn, pid, lease_id, now)
-            expires = self._touch(conn, row, now)
+            row = self._require_lease(
+                conn, pid, lease_id, now, allow_expired=not refresh_lease
+            )
+            expires = self._touch(conn, row, now) if refresh_lease else float(row["expires_at"])
             where = "to_peer = ?" if include_acked else "to_peer = ? AND acked_at IS NULL"
             rows = conn.execute(
                 f"SELECT * FROM harness_doorbells WHERE {where} "  # noqa: S608 - fixed clauses
@@ -450,10 +531,132 @@ class PeerRegistry:
         return {
             "peer_id": pid,
             "expires_at": _iso(expires),
+            "lease_refreshed": bool(refresh_lease),
             "unacked_doorbells": unacked,
             "doorbells": [self._doorbell_view(r, now) for r in rows],
             "receiver_guidance": RECEIVER_GUIDANCE,
         }
+
+    def expire_unread_doorbells(
+        self, *, unread_ttl_seconds: int = DEFAULT_UNREAD_TTL_SECONDS
+    ) -> list[dict[str, Any]]:
+        """Apply wb:DefaultDoorbellPolicy TTL expiry dispositions to overdue unread doorbells.
+
+        Disposition order: DeclaredSuccessor (step 1) -> ReturnToSender (step 2) -> LouBoard (3).
+        LouBoard is terminal with new_target=None.
+        """
+        try:
+            ttl = int(unread_ttl_seconds)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise PeerError("unread_ttl_seconds must be an integer.") from exc
+        if ttl < 1:
+            raise PeerError("unread_ttl_seconds must be at least 1.")
+
+        events: list[dict[str, Any]] = []
+        wake_targets: list[str] = []
+        with self._txn() as (conn, now):
+            overdue = conn.execute(
+                """
+                SELECT * FROM harness_doorbells
+                WHERE acked_at IS NULL
+                  AND escalated_to_lou_board_at IS NULL
+                  AND (? - COALESCE(dispatched_at, created_at)) >= ?
+                ORDER BY created_at ASC
+                """,
+                (now, ttl),
+            ).fetchall()
+            for bell in overdue:
+                did = str(bell["doorbell_id"])
+                to_peer = str(bell["to_peer"])
+                from_peer = str(bell["from_peer"])
+                prior_steps = {
+                    int(r["step"]): str(r["disposition"])
+                    for r in conn.execute(
+                        "SELECT step, disposition FROM harness_doorbell_expiries "
+                        "WHERE doorbell_id = ?",
+                        (did,),
+                    ).fetchall()
+                }
+                if 3 in prior_steps:
+                    continue
+
+                # Step 1: DeclaredSuccessor
+                chosen_step: int | None = None
+                chosen_disp: str | None = None
+                new_target: str | None = None
+
+                if 1 not in prior_steps:
+                    prow = conn.execute(
+                        "SELECT successor_peer_id FROM harness_peers WHERE peer_id = ?",
+                        (to_peer,),
+                    ).fetchone()
+                    succ = str(prow["successor_peer_id"] or "").strip() if prow else ""
+                    if succ and succ != to_peer:
+                        srow = conn.execute(
+                            "SELECT peer_id, expires_at FROM harness_peers WHERE peer_id = ?",
+                            (succ,),
+                        ).fetchone()
+                        if srow is not None and float(srow["expires_at"]) > now:
+                            chosen_step = 1
+                            chosen_disp = "DeclaredSuccessor"
+                            new_target = succ
+
+                # Step 2: ReturnToSender
+                if chosen_step is None and 2 not in prior_steps and from_peer != to_peer:
+                    frow = conn.execute(
+                        "SELECT peer_id, expires_at FROM harness_peers WHERE peer_id = ?",
+                        (from_peer,),
+                    ).fetchone()
+                    if frow is not None and float(frow["expires_at"]) > now:
+                        chosen_step = 2
+                        chosen_disp = "ReturnToSender"
+                        new_target = from_peer
+
+                # Step 3: LouBoard (terminal, new_target=None)
+                if chosen_step is None:
+                    chosen_step = 3
+                    chosen_disp = "LouBoard"
+                    new_target = None
+
+                conn.execute(
+                    """
+                    INSERT INTO harness_doorbell_expiries
+                        (doorbell_id, step, disposition, new_target, recorded_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (did, chosen_step, chosen_disp, new_target, now),
+                )
+                if new_target is not None:
+                    conn.execute(
+                        "UPDATE harness_doorbells SET to_peer = ?, dispatched_at = ? "
+                        "WHERE doorbell_id = ?",
+                        (new_target, now, did),
+                    )
+                    wake_targets.append(new_target)
+                else:
+                    conn.execute(
+                        "UPDATE harness_doorbells SET escalated_to_lou_board_at = ? "
+                        "WHERE doorbell_id = ?",
+                        (now, did),
+                    )
+                assert chosen_disp is not None
+                with self._lock:
+                    self._expired_total[chosen_disp] = (
+                        self._expired_total.get(chosen_disp, 0) + 1
+                    )
+                events.append(
+                    {
+                        "doorbell_id": did,
+                        "previous_target": to_peer,
+                        "step": chosen_step,
+                        "disposition": chosen_disp,
+                        "new_target": new_target,
+                        "recorded_at": _iso(now),
+                    }
+                )
+        for target in wake_targets:
+            self._fire(target)
+        return events
 
     def ack(self, *, peer_id: str, lease_id: str, doorbell_ids: list[str]) -> dict[str, Any]:
         pid = validate_peer_id(peer_id)
@@ -503,6 +706,8 @@ class PeerRegistry:
                         "peer_id": r["peer_id"],
                         "family": r["family"],
                         "label": r["label"],
+                        "conversation_id": str(r["conversation_id"] or ""),
+                        "successor_peer_id": str(r["successor_peer_id"] or ""),
                         "kind": "interactive",
                         "lease_generation": int(r["lease_generation"]),
                         "registered_at": _iso(float(r["registered_at"])),
@@ -560,11 +765,18 @@ class PeerRegistry:
                 "SELECT to_peer, COUNT(*) AS n, MIN(created_at) AS oldest "
                 "FROM harness_doorbells WHERE acked_at IS NULL GROUP BY to_peer"
             ).fetchall()
+            lou_board_count = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM harness_doorbells "
+                    "WHERE acked_at IS NULL AND escalated_to_lou_board_at IS NOT NULL"
+                ).fetchone()[0]
+            )
         unacked = {str(r["to_peer"]): (int(r["n"]), float(r["oldest"])) for r in unacked_rows}
         with self._lock:
             sent = dict(self._sent_total)
             acked = dict(self._acked_total)
             rejected = dict(self._rejected_total)
+            expired = dict(self._expired_total)
 
         lines = [
             "# HELP beast_harness_peer_live Interactive peer lease is live (1) or expired (0).",
@@ -616,4 +828,18 @@ class PeerRegistry:
             age = max(0.0, now - oldest) if n else 0.0
             lbl = _format_labels((("to_peer", pid),))
             lines.append(f"beast_harness_peer_doorbell_oldest_unacked_age_seconds{lbl} {age:.1f}")
+        lines += [
+            "# HELP beast_harness_peer_doorbells_expired_total "
+            "Unread doorbells transitioned by TTL expiry disposition.",
+            "# TYPE beast_harness_peer_doorbells_expired_total counter",
+        ]
+        for disp, n in sorted(expired.items()):
+            lbl = _format_labels((("disposition", disp),))
+            lines.append(f"beast_harness_peer_doorbells_expired_total{lbl} {n}")
+        lines += [
+            "# HELP beast_harness_peer_doorbells_lou_board "
+            "Unacked doorbells escalated to terminal LouBoard disposition.",
+            "# TYPE beast_harness_peer_doorbells_lou_board gauge",
+            f"beast_harness_peer_doorbells_lou_board {lou_board_count}",
+        ]
         return lines

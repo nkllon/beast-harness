@@ -37,8 +37,8 @@ def _private_state_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(beast_peer, "STATE_DIR", tmp_path / "peers")
 
 
-def _peer_id(family: str, cwd: Path) -> str:
-    return beast_peer.default_peer_id(family, str(cwd))
+def _peer_id(family: str, cwd: Path, conversation_id: str = "s") -> str:
+    return beast_peer.default_peer_id(family, str(cwd), conversation_id)
 
 
 @pytest.fixture()
@@ -65,7 +65,12 @@ def env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
         }
     )
     # Explicit database paths beat the state dir: never touch a developer's live registry.
-    for name in ("BEAST_PEER_ID", "BEAST_HARNESS_PEERS_DB", "BEAST_HARNESS_DB"):
+    for name in (
+        "BEAST_PEER_ID",
+        "BEAST_CONVERSATION_ID",
+        "BEAST_HARNESS_PEERS_DB",
+        "BEAST_HARNESS_DB",
+    ):
         e.pop(name, None)
     e.pop("CLAUDE_ENV_FILE", None)
     return e
@@ -1748,7 +1753,7 @@ def test_a_hook_whose_output_never_got_out_does_not_mark_doorbells_shown(
     # stdout is closed: the hook cannot deliver, so nothing may be recorded as shown.
     proc = subprocess.run(
         [sys.executable, str(CLI), "hook", "--family", "codex", "--event", "prompt"],
-        input=json.dumps({"cwd": str(codex_dir)}),
+        input=json.dumps({"cwd": str(codex_dir), "session_id": "s"}),
         stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE,
         text=True,
@@ -1917,7 +1922,7 @@ def test_a_hook_alarm_around_emit_never_records_an_unwritten_doorbell(
     env = dict(env, BEAST_PEER_POLL_SECONDS="600")  # use the cache: no server needed
     proc = subprocess.run(
         [sys.executable, "-c", _FAULT_DRIVER, str(CLI), mode],
-        input=json.dumps({"cwd": str(tmp_path)}),
+        input=json.dumps({"cwd": str(tmp_path), "session_id": "s"}),
         capture_output=True,
         text=True,
         cwd=tmp_path,
