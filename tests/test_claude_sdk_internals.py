@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import importlib
 import json
 import sys
@@ -41,13 +42,16 @@ async def test_isolated_transport_starts_a_process_with_the_pinned_sdk(
         base_env={"PATH": "/usr/bin:/bin", "ANTHROPIC_AUTH_TOKEN": "must-not-leak"},
     )
     await transport.connect()
+    received = []
     try:
-        async for message in transport.read_messages():
-            assert message == {"type": "ready"}
-            break
+        async with asyncio.timeout(30):
+            async for message in transport.read_messages():
+                received.append(message)
+                break
     finally:
         await transport.force_close()
 
+    assert received == [{"type": "ready"}]
     child = json.loads(dump.read_text())
     assert "--permission-prompt-tool=stdio" in child["argv"]
     assert "AMBIENT_SECRET" not in child["env"]
@@ -75,4 +79,15 @@ def test_missing_validator_refuses_to_start(monkeypatch: pytest.MonkeyPatch) -> 
         monkeypatch, {"claude_agent_sdk.types": types.ModuleType("claude_agent_sdk.types")}
     )
     with pytest.raises(HarnessError, match="cannot be enforced"):
+        claude_driver._sdk_configure_can_use_tool()
+
+
+def test_a_broken_sdk_dependency_is_not_mistaken_for_an_old_layout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def missing_dependency(name: str):
+        raise ModuleNotFoundError("No module named 'anyio'", name="anyio")
+
+    monkeypatch.setattr(importlib, "import_module", missing_dependency)
+    with pytest.raises(ModuleNotFoundError, match="anyio"):
         claude_driver._sdk_configure_can_use_tool()
