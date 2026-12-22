@@ -430,6 +430,15 @@ class ReviewBudgetGate:
                         # Already checked when the round opened. The recorded base still
                         # holds if the previous round's reservation was released since.
                         required_base = bases[head_sha]
+                        if not required_base:
+                            # A joiner recorded before every session was checked can outlive
+                            # the opener. Its missing base must not switch the rule off.
+                            raise self._refuse(
+                                "not_delta",
+                                f"Round {round_number} of {pr} has no recorded base for head "
+                                f"{head_sha[:12]}, so a delta review cannot be verified; the "
+                                "review was not started. Escalate to the coordinator.",
+                            )
                 else:
                     if len(heads) >= self.policy.max_rounds:
                         listed = ", ".join(h[:12] for h in heads)
