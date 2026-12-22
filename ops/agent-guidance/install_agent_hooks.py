@@ -27,10 +27,10 @@ With --kiro-hooks (opt in; Kiro CLI V3 reads ~/.kiro/hooks; IDE delivery unverif
                                                file). PostToolUse is what reaches a Kiro session
                                                mid-task: after each tool call it surfaces any
                                                unread doorbell (polling the server at most every
-                                               KIRO_POST_TOOL_POLL_SECONDS). When --kiro is also
-                                               applied, or beast-default is already installed,
-                                               the file keeps only PostToolUse so start and
-                                               prompt doorbells are not injected twice.
+                                               KIRO_POST_TOOL_POLL_SECONDS). With --kiro too, CLI
+                                               sessions on beast-default see start/prompt
+                                               doorbells twice; --kiro-hooks-mid-task-only
+                                               keeps only PostToolUse (no start/prompt in IDE).
 No credentials are read or written. Antigravity IDE has no hook mechanism we could
 verify; it gets the GEMINI.md block and is covered by the unacked-doorbell alert.
 
@@ -134,7 +134,7 @@ def _kiro_hooks_change(*, mid_task_only: bool = False) -> tuple[Path, str | None
             },
         ],
     }
-    if mid_task_only:  # beast-default (--kiro) already injects at start and prompt
+    if mid_task_only:  # opt-in for Kiro CLI users on beast-default (--kiro), which already injects
         doc["hooks"] = [h for h in doc["hooks"] if h["trigger"] == "PostToolUse"]
     after = json.dumps(doc, indent=2) + "\n"
     return path, before, after.replace("\n", _newline(before or ""))
@@ -265,7 +265,9 @@ def _kiro_change() -> tuple[Path, str | None, str]:
     return path, before, after.replace("\n", _newline(before or ""))
 
 
-def plan(*, kiro: bool, kiro_hooks: bool = False) -> list[tuple[Path, str | None, str]]:
+def plan(
+    *, kiro: bool, kiro_hooks: bool = False, mid_task_only: bool = False
+) -> list[tuple[Path, str | None, str]]:
     changes: list[tuple[Path, str | None, str]] = []
     # LF always: a CRLF checkout would otherwise install "#!/usr/bin/env python3\r".
     src = (_read(HERE / "beast_peer.py") or "").replace("\r\n", "\n")
@@ -308,10 +310,7 @@ def plan(*, kiro: bool, kiro_hooks: bool = False) -> list[tuple[Path, str | None
     if kiro:
         changes.append(_kiro_change())
     if kiro_hooks:
-        agent = _read(HOME / ".kiro" / "agents" / "beast-default.json")
-        changes.append(
-            _kiro_hooks_change(mid_task_only=kiro or bool(agent and KIRO_DESCRIPTION in agent))
-        )
+        changes.append(_kiro_hooks_change(mid_task_only=mid_task_only))
     block = _read(HERE / "beast-peers.md") or ""
     if not block.strip():
         raise InstallError("beast-peers.md not found next to this script")
@@ -412,10 +411,22 @@ def main() -> int:
         action="store_true",
         help="also install ~/.kiro/hooks/beast-doorbells.json (Kiro mid-task doorbells)",
     )
+    parser.add_argument(
+        "--kiro-hooks-mid-task-only",
+        action="store_true",
+        help="with --kiro-hooks, write only PostToolUse (use when every Kiro session is a "
+        "Kiro CLI session on beast-default, so start/prompt doorbells are not doubled)",
+    )
     args = parser.parse_args()
+    if args.kiro_hooks_mid_task_only and not args.kiro_hooks:
+        parser.error("--kiro-hooks-mid-task-only requires --kiro-hooks")
     try:
         # validates everything before any write
-        changes = plan(kiro=args.kiro, kiro_hooks=args.kiro_hooks)
+        changes = plan(
+            kiro=args.kiro,
+            kiro_hooks=args.kiro_hooks,
+            mid_task_only=args.kiro_hooks_mid_task_only,
+        )
     except (InstallError, OSError) as exc:
         print(f"install_agent_hooks: {exc}")
         return 2
@@ -425,6 +436,11 @@ def main() -> int:
         else:
             state = "update" if before != after or _needs_exec_bit(path) else "unchanged"
         print(f"{state:>9}  {path}")
+    if args.kiro and args.kiro_hooks and not args.kiro_hooks_mid_task_only:
+        print(
+            "note: Kiro CLI sessions on beast-default get start/prompt doorbells from both "
+            "files; pass --kiro-hooks-mid-task-only if you never use the Kiro IDE."
+        )
     if args.kiro:
         print(f"{'set':>9}  kiro-cli settings chat.defaultAgent beast-default (if unset)")
     if not args.apply:

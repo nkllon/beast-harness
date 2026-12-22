@@ -2273,9 +2273,10 @@ def test_installer_refuses_unmanaged_kiro_hooks_file(tmp_path: Path) -> None:
     assert not (home / ".local" / "bin" / "beast-peer").exists()  # nothing written
 
 
-def test_kiro_hooks_are_off_by_default_and_drop_duplicates_with_kiro(tmp_path: Path) -> None:
+def test_kiro_hooks_are_off_by_default_and_mid_task_only_is_opt_in(tmp_path: Path) -> None:
     hooks = lambda h: h / ".kiro" / "hooks" / "beast-doorbells.json"  # noqa: E731
     triggers = lambda h: [x["trigger"] for x in json.loads(hooks(h).read_text())["hooks"]]  # noqa: E731
+    full = ["SessionStart", "UserPromptSubmit", "PostToolUse"]
     # Default and --kiro alone never write the global hooks file.
     for flags in ([], ["--kiro"]):
         home = tmp_path / f"off{len(flags)}"
@@ -2284,16 +2285,18 @@ def test_kiro_hooks_are_off_by_default_and_drop_duplicates_with_kiro(tmp_path: P
     # --kiro-hooks alone: all three triggers, each with the managed marker and a command action.
     solo = tmp_path / "solo"
     assert _install(solo, "--apply", "--kiro-hooks").returncode == 0
-    assert triggers(solo) == ["SessionStart", "UserPromptSubmit", "PostToolUse"]
+    assert triggers(solo) == full
     for h in json.loads(hooks(solo).read_text())["hooks"]:
         assert "managed-by" in h["description"] and h["action"]["type"] == "command"
-    # With --kiro in the same run, start and prompt come from beast-default only.
-    both = tmp_path / "both"
-    _install(both, "--apply", "--kiro", "--kiro-hooks")  # exit 1: no kiro-cli on test PATH
-    assert triggers(both) == ["PostToolUse"]
-    assert (both / ".kiro" / "agents" / "beast-default.json").exists()
-    # beast-default installed earlier: a later --kiro-hooks run also omits the duplicates.
-    later = tmp_path / "later"
-    _install(later, "--apply", "--kiro")
-    assert _install(later, "--apply", "--kiro-hooks").returncode == 0
-    assert triggers(later) == ["PostToolUse"]
+    # --kiro in either order never changes the file (IDE keeps start and prompt coverage).
+    for order, name in ((("--kiro", "--kiro-hooks"), "both"), (("--kiro-hooks",), "later")):
+        home = tmp_path / name
+        if name == "later":
+            _install(home, "--apply", "--kiro")
+        _install(home, "--apply", *order)  # --kiro exits 1 without kiro-cli on the test PATH
+        assert triggers(home) == full
+    # --kiro-hooks-mid-task-only is explicit, and needs --kiro-hooks.
+    only = tmp_path / "only"
+    assert _install(only, "--apply", "--kiro-hooks", "--kiro-hooks-mid-task-only").returncode == 0
+    assert triggers(only) == ["PostToolUse"]
+    assert _install(tmp_path / "bad", "--apply", "--kiro-hooks-mid-task-only").returncode == 2
