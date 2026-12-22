@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import importlib
 import importlib.util
 import inspect
 import json
@@ -13,7 +14,7 @@ import signal
 import tempfile
 import time
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -220,6 +221,31 @@ def _reject_consumer_oauth_token(api_key: str) -> None:
         )
 
 
+def _sdk_configure_can_use_tool() -> Callable[[Any], Any]:
+    """Return the SDK's own ``can_use_tool`` validator, wherever this release keeps it.
+
+    The SDK moved this private helper from ``types`` to ``_internal.permissions`` (#22). If
+    neither has it, fail: skipping it would start a reviewer with no permission callback.
+    """
+    for module_name, attribute in (
+        ("claude_agent_sdk._internal.permissions", "configure_can_use_tool"),
+        ("claude_agent_sdk.types", "_configure_can_use_tool"),
+    ):
+        try:
+            module = importlib.import_module(module_name)
+        except ModuleNotFoundError as exc:
+            if exc.name != module_name:
+                raise
+            continue
+        configure = getattr(module, attribute, None)
+        if configure is not None:
+            return configure
+    raise HarnessError(
+        "This claude-agent-sdk release has no known can_use_tool validator; refusing to start "
+        "a session whose tool permissions cannot be enforced."
+    )
+
+
 def _build_isolated_claude_transport(
     prompt: str,
     options: Any,
@@ -229,9 +255,8 @@ def _build_isolated_claude_transport(
     """Build a SubprocessCLITransport that never merges ambient os.environ into child env."""
     import anyio
     from claude_agent_sdk._internal.transport import subprocess_cli
-    from claude_agent_sdk.types import _configure_can_use_tool
 
-    configured_options = _configure_can_use_tool(options)
+    configured_options = _sdk_configure_can_use_tool()(options)
     isolated_base = {
         k: v for k, v in base_env.items() if k.upper() not in _DISALLOWED_CLAUDE_ENV_KEYS
     }
