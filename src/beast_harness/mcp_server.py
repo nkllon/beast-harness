@@ -909,8 +909,15 @@ class _BearerAuthAndHealthASGI:
         while True:
             await asyncio.sleep(self._expiry_sweep_interval_seconds)
             if self._peer_registry is not None:
-                with contextlib.suppress(Exception):
+                try:
                     await asyncio.to_thread(self._peer_registry.expire_unread_doorbells)
+                except Exception as exc:
+                    logger.warning(
+                        "doorbell_expiry_sweep_failed error=%s",
+                        type(exc).__name__,
+                        exc_info=True,
+                    )
+                    self._peer_registry.record_expiry_sweep_error()
 
     async def _lifespan(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
         # Run inner app lifespans and the server-side unread doorbell expiry sweep.

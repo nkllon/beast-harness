@@ -234,9 +234,11 @@ def test_expiry_monotonic_never_routes_backward_to_senders_successor(tmp_path: P
     ev2 = reg.expire_unread_doorbells()
     assert len(ev2) == 1 and ev2[0]["step"] == 3 and ev2[0]["disposition"] == "LouBoard"
     assert ev2[0]["new_target"] is None
+    reg.record_expiry_sweep_error()
     metrics = "\n".join(reg.prometheus_lines())
     assert 'beast_harness_peer_doorbell_policy_source{source="fallback"} 1' in metrics
     assert "beast_harness_peer_doorbell_policy_fallback_total 2" in metrics
+    assert "beast_harness_peer_doorbell_expiry_sweep_errors_total 1" in metrics
 
 
 def test_expiry_respects_destination_inbox_capacity_cap(tmp_path: Path) -> None:

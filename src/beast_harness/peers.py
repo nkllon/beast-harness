@@ -209,6 +209,7 @@ class PeerRegistry:
         self._cached_policy: DoorbellPolicy | None = None
         self._policy_loaded_at: float = 0.0
         self._policy_fallback_total: int = 0
+        self._expiry_sweep_errors_total: int = 0
         self._lock = threading.RLock()
         self._sent_total: dict[tuple[str, str], int] = {}
         self._acked_total: dict[str, int] = {}
@@ -851,6 +852,11 @@ class PeerRegistry:
             "acked_at": _iso(float(acked)) if acked is not None else None,
         }
 
+    def record_expiry_sweep_error(self) -> None:
+        """Increment the counter for failed background expiry sweeps."""
+        with self._lock:
+            self._expiry_sweep_errors_total += 1
+
     def _count_reject(self, reason: str) -> None:
         with self._lock:
             self._rejected_total[reason] = self._rejected_total.get(reason, 0) + 1
@@ -883,6 +889,7 @@ class PeerRegistry:
             expired = dict(self._expired_total)
             policy_source = self._cached_policy.source if self._cached_policy else "unset"
             policy_fallbacks = self._policy_fallback_total
+            sweep_errors = self._expiry_sweep_errors_total
 
         lines = [
             "# HELP beast_harness_peer_live Interactive peer lease is live (1) or expired (0).",
@@ -956,5 +963,9 @@ class PeerRegistry:
             "Times doorbell policy resolution fell back from ModelOps.",
             "# TYPE beast_harness_peer_doorbell_policy_fallback_total counter",
             f"beast_harness_peer_doorbell_policy_fallback_total {policy_fallbacks}",
+            "# HELP beast_harness_peer_doorbell_expiry_sweep_errors_total "
+            "Background doorbell expiry sweep failures.",
+            "# TYPE beast_harness_peer_doorbell_expiry_sweep_errors_total counter",
+            f"beast_harness_peer_doorbell_expiry_sweep_errors_total {sweep_errors}",
         ]
         return lines
