@@ -21,6 +21,16 @@ With --kiro (opt in, because Kiro CLI hooks live in an agent config):
   ~/.kiro/agents/beast-default.json            managed agent with agentSpawn/userPromptSubmit
                                                hooks (refuses to overwrite an unmanaged file)
   kiro-cli settings chat.defaultAgent          beast-default, only if unset or kiro_default
+With --kiro-hooks (opt in; Kiro CLI V3 reads ~/.kiro/hooks, Kiro IDE 1.7 loads it as user hooks):
+  ~/.kiro/hooks/beast-doorbells.json           SessionStart + UserPromptSubmit + PostToolUse
+                                               command hooks (refuses to overwrite an unmanaged
+                                               file). PostToolUse is what reaches a Kiro session
+                                               mid-task: after each tool call it surfaces any
+                                               unread doorbell (polling the server at most every
+                                               KIRO_POST_TOOL_POLL_SECONDS). Kiro CLI sessions on
+                                               beast-default (--kiro) then get the start and
+                                               prompt doorbells from both; drop one if that is
+                                               noisy.
 No credentials are read or written. Antigravity IDE has no hook mechanism we could
 verify; it gets the GEMINI.md block and is covered by the unacked-doorbell alert.
 
@@ -52,6 +62,8 @@ BEGIN = "<!-- beast-peer:begin -->"
 END = "<!-- beast-peer:end -->"
 KIRO_MANAGED = "managed-by: beast-peer install_agent_hooks.py"
 KIRO_DESCRIPTION = f"Kiro default agent plus Beast Network doorbell hooks ({KIRO_MANAGED})"
+KIRO_HOOKS_FILE = HOME / ".kiro" / "hooks" / "beast-doorbells.json"
+KIRO_POST_TOOL_POLL_SECONDS = 20
 BIN_MARKER = '"""beast-peer: automatic Beast Network peer membership and one-call doorbells.'
 STAMP = f"{time.strftime('%Y%m%d%H%M%S')}-{os.getpid()}"
 
@@ -74,6 +86,56 @@ HOOK_SPECS: dict[str, tuple[str, str, tuple[str, ...]]] = {
     "kiro-start": ("kiro", "session-start", ("--format", "plain")),
     "kiro-prompt": ("kiro", "prompt", ("--format", "plain")),
 }
+
+
+def _kiro_hooks_change() -> tuple[Path, str | None, str]:
+    path = KIRO_HOOKS_FILE
+    before = _read(path)
+    if before is not None:
+        try:
+            current = json.loads(before)
+            hooks = current["hooks"]
+            managed = bool(hooks) and all(
+                isinstance(h, dict) and KIRO_MANAGED in str(h.get("description", "")) for h in hooks
+            )
+        except (json.JSONDecodeError, KeyError, TypeError):
+            managed = False
+        if not managed:
+            raise InstallError(
+                f"{path} exists and is not managed by this installer; not touching it"
+            )
+    note = f"Beast Network doorbells ({KIRO_MANAGED})"
+    mid_task = f"env BEAST_PEER_POLL_SECONDS={KIRO_POST_TOOL_POLL_SECONDS} " + shlex.join(
+        [str(BIN), "hook", "--family", "kiro", "--event", "prompt", "--event-name", "PostToolUse"]
+    )
+    doc = {
+        "version": "v1",
+        "hooks": [
+            {
+                "name": "Beast doorbells: session start",
+                "description": note,
+                "trigger": "SessionStart",
+                "action": {"type": "command", "command": _cmd("kiro-start")},
+                "timeout": 30,
+            },
+            {
+                "name": "Beast doorbells: prompt",
+                "description": note,
+                "trigger": "UserPromptSubmit",
+                "action": {"type": "command", "command": _cmd("kiro-prompt")},
+                "timeout": 30,
+            },
+            {
+                "name": "Beast doorbells: mid-task",
+                "description": note,
+                "trigger": "PostToolUse",
+                "action": {"type": "command", "command": mid_task},
+                "timeout": 30,
+            },
+        ],
+    }
+    after = json.dumps(doc, indent=2) + "\n"
+    return path, before, after.replace("\n", _newline(before or ""))
 
 
 def _argv(key: str) -> list[str]:
@@ -201,7 +263,7 @@ def _kiro_change() -> tuple[Path, str | None, str]:
     return path, before, after.replace("\n", _newline(before or ""))
 
 
-def plan(*, kiro: bool) -> list[tuple[Path, str | None, str]]:
+def plan(*, kiro: bool, kiro_hooks: bool = False) -> list[tuple[Path, str | None, str]]:
     changes: list[tuple[Path, str | None, str]] = []
     # LF always: a CRLF checkout would otherwise install "#!/usr/bin/env python3\r".
     src = (_read(HERE / "beast_peer.py") or "").replace("\r\n", "\n")
@@ -243,6 +305,8 @@ def plan(*, kiro: bool) -> list[tuple[Path, str | None, str]]:
         changes.append((path, *_json_change(path, events, timeout)))
     if kiro:
         changes.append(_kiro_change())
+    if kiro_hooks:
+        changes.append(_kiro_hooks_change())
     block = _read(HERE / "beast-peers.md") or ""
     if not block.strip():
         raise InstallError("beast-peers.md not found next to this script")
@@ -338,9 +402,15 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=DESCRIPTION)
     parser.add_argument("--apply", action="store_true", help="make the changes (default: dry run)")
     parser.add_argument("--kiro", action="store_true", help="also install the Kiro CLI agent hooks")
+    parser.add_argument(
+        "--kiro-hooks",
+        action="store_true",
+        help="also install ~/.kiro/hooks/beast-doorbells.json (Kiro mid-task doorbells)",
+    )
     args = parser.parse_args()
     try:
-        changes = plan(kiro=args.kiro)  # validates everything before any write
+        # validates everything before any write
+        changes = plan(kiro=args.kiro, kiro_hooks=args.kiro_hooks)
     except (InstallError, OSError) as exc:
         print(f"install_agent_hooks: {exc}")
         return 2

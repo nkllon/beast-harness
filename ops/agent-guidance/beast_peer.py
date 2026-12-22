@@ -720,8 +720,8 @@ def render_doorbells(
 def watch_instruction(family: str, peer_id: str) -> str:
     """How this family keeps a doorbell watcher running, so a ring reaches it mid-turn.
 
-    Only families whose background-task behaviour we know get one. Kiro keeps the prompt
-    hooks until it answers on nkllon/beast-harness#8.
+    Only families whose background-task behaviour we know get one. Kiro cannot run one;
+    its mid-task path is the PostToolUse hook from install_agent_hooks.py --kiro-hooks.
     """
     cmd = f"beast-peer watch --as {peer_id}"
     if family == "claude-code":

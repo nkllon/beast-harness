@@ -17,6 +17,7 @@ import sys
 import time
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -2202,3 +2203,71 @@ def test_an_unexpected_watcher_error_prints_only_its_type(
     assert beast_peer.main(["watch", "--as", "codex-x-00000000"]) == 2
     err = capsys.readouterr().err
     assert "KeyError" in err and "SENTINEL" not in err
+
+
+def test_kiro_hooks_file_surfaces_a_doorbell_after_a_tool_call(
+    env: dict[str, str], tmp_path: Path
+) -> None:
+    """The installed ~/.kiro/hooks file, run the way Kiro runs it, shows a ring mid-task."""
+    home = Path(env["HOME"])
+    (home / ".kiro" / "steering").mkdir(parents=True)
+    assert _install(home, "--apply", "--kiro-hooks").returncode == 0
+    assert "update" not in _install(home, "--kiro-hooks").stdout  # idempotent
+    doc = json.loads((home / ".kiro" / "hooks" / "beast-doorbells.json").read_text())
+    assert doc["version"] == "v1"
+    by_trigger = {h["trigger"]: h for h in doc["hooks"]}
+    assert set(by_trigger) == {"SessionStart", "UserPromptSubmit", "PostToolUse"}
+    assert "matcher" not in by_trigger["PostToolUse"]  # every tool call
+    assert "TOKEN" not in json.dumps(doc) and "Bearer" not in json.dumps(doc)
+
+    # The installed command re-checks the server at most every 20 s; no waiting in a test.
+    throttle = "=20"
+
+    def run_hook(trigger: str, extra: dict[str, Any] | None = None) -> str:
+        payload = {
+            "hook_event_name": trigger,
+            "cwd": str(kiro_dir),
+            "session_id": "s",
+            **(extra or {}),
+        }
+        proc = subprocess.run(
+            ["sh", "-c", by_trigger[trigger]["action"]["command"].replace(throttle, "=0")],
+            input=json.dumps(payload),
+            capture_output=True,
+            text=True,
+            cwd=kiro_dir,
+            env=env,
+            timeout=300,
+        )
+        assert proc.returncode == 0 and proc.stderr == "", proc.stderr
+        return proc.stdout
+
+    kiro_dir, coord_dir = tmp_path / "kiro-ws", tmp_path / "coordinator"
+    kiro_dir.mkdir()
+    coord_dir.mkdir()
+    kiro_id = _peer_id("kiro", kiro_dir)
+    assert kiro_id in run_hook("SessionStart")  # plain stdout, as Kiro adds it to context
+    _hook(env, "claude-code", "session-start", coord_dir)
+    rung = json.loads(_run(env, ["ring", "--to", kiro_id, "--url", COMMENT], cwd=coord_dir).stdout)
+    bell = rung["rung"][0]["doorbell_id"]
+    tool = {"tool_name": "execute_bash", "tool_input": {}, "tool_response": {}}
+    out = json.loads(run_hook("PostToolUse", tool))
+    assert out["hookSpecificOutput"]["hookEventName"] == "PostToolUse"
+    assert COMMENT in out["hookSpecificOutput"]["additionalContext"]
+    assert bell in out["hookSpecificOutput"]["additionalContext"]
+    assert (
+        bell in json.loads(run_hook("PostToolUse", tool))["hookSpecificOutput"]["additionalContext"]
+    )
+    _run(env, ["ack", "--as", kiro_id, bell], cwd=kiro_dir)
+    assert run_hook("PostToolUse", tool) == ""  # quiet once acked
+
+
+def test_installer_refuses_unmanaged_kiro_hooks_file(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    (home / ".kiro" / "hooks").mkdir(parents=True)
+    mine = home / ".kiro" / "hooks" / "beast-doorbells.json"
+    mine.write_text('{"version": "v1", "hooks": [{"name": "mine"}]}')
+    proc = _install(home, "--apply", "--kiro-hooks")
+    assert proc.returncode == 2 and "not managed" in proc.stdout
+    assert json.loads(mine.read_text())["hooks"] == [{"name": "mine"}]
+    assert not (home / ".local" / "bin" / "beast-peer").exists()  # nothing written
