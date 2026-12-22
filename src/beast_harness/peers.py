@@ -66,6 +66,7 @@ DEFAULT_TTL_SECONDS = 1_800
 DEFAULT_UNREAD_TTL_SECONDS = 900  # PT15M fallback for wb:DefaultDoorbellPolicy
 EXPIRY_DISPOSITIONS: tuple[str, ...] = ("DeclaredSuccessor", "ReturnToSender", "LouBoard")
 POLICY_REFRESH_SECONDS = 300.0
+POLICY_LOAD_TIMEOUT_SECONDS = 5.0
 _ISO_DURATION_RE = re.compile(r"^PT(?:(?P<h>\d+)H)?(?:(?P<m>\d+)M)?(?:(?P<s>\d+)S)?$")
 
 
@@ -88,43 +89,68 @@ def _parse_iso_duration_seconds(value: str) -> int:
     return total
 
 
-def load_doorbell_policy_from_model() -> DoorbellPolicy:
-    """Read wb:DefaultDoorbellPolicy from ModelOps, with a logged fallback when unreachable."""
-    try:
-        from eudorus.authority_kernel.model_ops_api import ModelOps  # type: ignore[import-not-found]
+def load_doorbell_policy_from_model(
+    *, timeout_seconds: float = POLICY_LOAD_TIMEOUT_SECONDS
+) -> DoorbellPolicy:
+    """Read wb:DefaultDoorbellPolicy from ModelOps with a hard timeout and logged fallback."""
+    result: list[DoorbellPolicy] = []
+    err: list[BaseException] = []
 
-        with ModelOps.open(session_id="beast-harness-doorbell-policy") as ops:
-            raw = ops.read_work_board_doorbell_policy()
-        ttl_raw = raw.get("unread_ttl") if isinstance(raw, dict) else getattr(raw, "unread_ttl", "")
-        order_raw = (
-            raw.get("disposition_order")
-            if isinstance(raw, dict)
-            else getattr(raw, "disposition_order", ())
-        )
-        ttl_seconds = (
-            int(ttl_raw)
-            if isinstance(ttl_raw, int)
-            else _parse_iso_duration_seconds(str(ttl_raw or ""))
-        )
-        order = tuple(str(x).split("#")[-1] for x in (order_raw or ()))
-        if not order or order[-1] != "LouBoard":
-            raise PeerError(f"Invalid model dispositionOrder: {order!r}")
-        return DoorbellPolicy(
-            unread_ttl_seconds=ttl_seconds,
-            disposition_order=order,
-            source="model",
-        )
-    except Exception as exc:
-        LOGGER.warning(
-            "doorbell_policy_resolution source=fallback reason=%s unread_ttl_seconds=%d",
-            type(exc).__name__,
-            DEFAULT_UNREAD_TTL_SECONDS,
-        )
-        return DoorbellPolicy(
-            unread_ttl_seconds=DEFAULT_UNREAD_TTL_SECONDS,
-            disposition_order=EXPIRY_DISPOSITIONS,
-            source="fallback",
-        )
+    def _fetch() -> None:
+        try:
+            from eudorus.authority_kernel.model_ops_api import (  # type: ignore[import-not-found]
+                ModelOps,
+            )
+
+            with ModelOps.open(session_id="beast-harness-doorbell-policy") as ops:
+                raw = ops.read_work_board_doorbell_policy()
+            ttl_raw = (
+                raw.get("unread_ttl") if isinstance(raw, dict) else getattr(raw, "unread_ttl", "")
+            )
+            order_raw = (
+                raw.get("disposition_order")
+                if isinstance(raw, dict)
+                else getattr(raw, "disposition_order", ())
+            )
+            ttl_seconds = (
+                int(ttl_raw)
+                if isinstance(ttl_raw, int)
+                else _parse_iso_duration_seconds(str(ttl_raw or ""))
+            )
+            order = tuple(str(x).split("#")[-1] for x in (order_raw or ()))
+            if not order or order[-1] != "LouBoard":
+                raise PeerError(f"Invalid model dispositionOrder: {order!r}")
+            result.append(
+                DoorbellPolicy(
+                    unread_ttl_seconds=ttl_seconds,
+                    disposition_order=order,
+                    source="model",
+                )
+            )
+        except BaseException as exc:
+            err.append(exc)
+
+    worker = threading.Thread(target=_fetch, name="doorbell-policy-load", daemon=True)
+    worker.start()
+    worker.join(timeout=max(0.05, float(timeout_seconds)))
+    if result:
+        return result[0]
+    if worker.is_alive():
+        reason = f"TimeoutError: ModelOps policy load exceeded {timeout_seconds:.1f}s"
+    elif err:
+        reason = f"{type(err[0]).__name__}: {str(err[0])[:160]}"
+    else:
+        reason = "UnknownError: empty result"
+    LOGGER.warning(
+        "doorbell_policy_resolution source=fallback reason=%s unread_ttl_seconds=%d",
+        reason,
+        DEFAULT_UNREAD_TTL_SECONDS,
+    )
+    return DoorbellPolicy(
+        unread_ttl_seconds=DEFAULT_UNREAD_TTL_SECONDS,
+        disposition_order=EXPIRY_DISPOSITIONS,
+        source="fallback",
+    )
 MAX_UNACKED_PER_PEER = 100
 # peer_inbox long-poll: stay well under the MCP client's 5-minute SSE read timeout.
 MAX_WAIT_SECONDS = 120
@@ -210,6 +236,8 @@ class PeerRegistry:
         self._policy_loaded_at: float = 0.0
         self._policy_fallback_total: int = 0
         self._expiry_sweep_errors_total: int = 0
+        self._expiry_sweeps_total: dict[str, int] = {}
+        self._expiry_sweep_last_success_ts: float = 0.0
         self._lock = threading.RLock()
         self._sent_total: dict[tuple[str, str], int] = {}
         self._acked_total: dict[str, int] = {}
@@ -852,10 +880,20 @@ class PeerRegistry:
             "acked_at": _iso(float(acked)) if acked is not None else None,
         }
 
+    def record_expiry_sweep_outcome(self, outcome: str) -> None:
+        """Record outcome ('ok' or 'error') and last-success timestamp for expiry sweeps."""
+        clean = "ok" if outcome == "ok" else "error"
+        now = self._clock()
+        with self._lock:
+            self._expiry_sweeps_total[clean] = self._expiry_sweeps_total.get(clean, 0) + 1
+            if clean == "ok":
+                self._expiry_sweep_last_success_ts = now
+            else:
+                self._expiry_sweep_errors_total += 1
+
     def record_expiry_sweep_error(self) -> None:
         """Increment the counter for failed background expiry sweeps."""
-        with self._lock:
-            self._expiry_sweep_errors_total += 1
+        self.record_expiry_sweep_outcome("error")
 
     def _count_reject(self, reason: str) -> None:
         with self._lock:
@@ -890,6 +928,8 @@ class PeerRegistry:
             policy_source = self._cached_policy.source if self._cached_policy else "unset"
             policy_fallbacks = self._policy_fallback_total
             sweep_errors = self._expiry_sweep_errors_total
+            sweeps = dict(self._expiry_sweeps_total)
+            last_sweep_ok = self._expiry_sweep_last_success_ts
 
         lines = [
             "# HELP beast_harness_peer_live Interactive peer lease is live (1) or expired (0).",
@@ -967,5 +1007,17 @@ class PeerRegistry:
             "Background doorbell expiry sweep failures.",
             "# TYPE beast_harness_peer_doorbell_expiry_sweep_errors_total counter",
             f"beast_harness_peer_doorbell_expiry_sweep_errors_total {sweep_errors}",
+            "# HELP beast_harness_peer_expiry_sweeps_total "
+            "Background doorbell expiry sweeps by outcome (ok or error).",
+            "# TYPE beast_harness_peer_expiry_sweeps_total counter",
+        ]
+        for outcome, n in sorted(sweeps.items()):
+            lbl = _format_labels((("outcome", outcome),))
+            lines.append(f"beast_harness_peer_expiry_sweeps_total{lbl} {n}")
+        lines += [
+            "# HELP beast_harness_peer_expiry_sweep_last_success_timestamp_seconds "
+            "Unix timestamp of the last successful background expiry sweep (0 if none).",
+            "# TYPE beast_harness_peer_expiry_sweep_last_success_timestamp_seconds gauge",
+            f"beast_harness_peer_expiry_sweep_last_success_timestamp_seconds {last_sweep_ok:.1f}",
         ]
         return lines

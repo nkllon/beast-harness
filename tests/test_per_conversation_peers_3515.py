@@ -14,6 +14,8 @@ from beast_harness.peers import (
     DoorbellPolicy,
     PeerError,
     PeerRegistry,
+    _parse_iso_duration_seconds,
+    load_doorbell_policy_from_model,
 )
 
 _CLI_PATH = Path(__file__).resolve().parents[1] / "ops" / "agent-guidance" / "beast_peer.py"
@@ -234,11 +236,26 @@ def test_expiry_monotonic_never_routes_backward_to_senders_successor(tmp_path: P
     ev2 = reg.expire_unread_doorbells()
     assert len(ev2) == 1 and ev2[0]["step"] == 3 and ev2[0]["disposition"] == "LouBoard"
     assert ev2[0]["new_target"] is None
+    reg.record_expiry_sweep_outcome("ok")
     reg.record_expiry_sweep_error()
     metrics = "\n".join(reg.prometheus_lines())
     assert 'beast_harness_peer_doorbell_policy_source{source="fallback"} 1' in metrics
     assert "beast_harness_peer_doorbell_policy_fallback_total 2" in metrics
     assert "beast_harness_peer_doorbell_expiry_sweep_errors_total 1" in metrics
+    assert 'beast_harness_peer_expiry_sweeps_total{outcome="ok"} 1' in metrics
+    assert 'beast_harness_peer_expiry_sweeps_total{outcome="error"} 1' in metrics
+    assert "beast_harness_peer_expiry_sweep_last_success_timestamp_seconds 3001802.0" in metrics
+
+
+def test_iso_duration_parser_and_policy_fallback() -> None:
+    assert _parse_iso_duration_seconds("PT15M") == 900
+    assert _parse_iso_duration_seconds("PT1H30M5S") == 5405
+    with pytest.raises(PeerError):
+        _parse_iso_duration_seconds("invalid")
+    pol = load_doorbell_policy_from_model(timeout_seconds=0.1)
+    assert pol.unread_ttl_seconds == 900
+    assert pol.disposition_order == ("DeclaredSuccessor", "ReturnToSender", "LouBoard")
+    assert pol.source == "fallback"
 
 
 def test_expiry_respects_destination_inbox_capacity_cap(tmp_path: Path) -> None:
