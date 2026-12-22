@@ -31,6 +31,7 @@ Design rules (decided, see the PR description):
 from __future__ import annotations
 
 import contextlib
+import logging
 import re
 import secrets
 import sqlite3
@@ -39,11 +40,14 @@ import time
 import unicodedata
 import uuid
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from beast_harness.types import HarnessError, ensure_directory
+
+LOGGER = logging.getLogger(__name__)
 
 PEER_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{1,62}$")
 PEER_FAMILIES: frozenset[str] = frozenset({"claude-code", "codex", "antigravity", "kiro", "other"})
@@ -59,8 +63,68 @@ MAX_CONVERSATION_ID_CHARS = 128
 MIN_TTL_SECONDS = 60
 MAX_TTL_SECONDS = 86_400
 DEFAULT_TTL_SECONDS = 1_800
-DEFAULT_UNREAD_TTL_SECONDS = 900  # PT15M (wb:DefaultDoorbellPolicy)
+DEFAULT_UNREAD_TTL_SECONDS = 900  # PT15M fallback for wb:DefaultDoorbellPolicy
 EXPIRY_DISPOSITIONS: tuple[str, ...] = ("DeclaredSuccessor", "ReturnToSender", "LouBoard")
+POLICY_REFRESH_SECONDS = 300.0
+_ISO_DURATION_RE = re.compile(r"^PT(?:(?P<h>\d+)H)?(?:(?P<m>\d+)M)?(?:(?P<s>\d+)S)?$")
+
+
+@dataclass(frozen=True)
+class DoorbellPolicy:
+    """Resolved doorbell expiry policy (live model or logged fallback)."""
+
+    unread_ttl_seconds: int
+    disposition_order: tuple[str, ...]
+    source: str  # "model" or "fallback"
+
+
+def _parse_iso_duration_seconds(value: str) -> int:
+    m = _ISO_DURATION_RE.fullmatch((value or "").strip())
+    if not m or not any(m.groups()):
+        raise PeerError(f"Unsupported ISO-8601 duration: {value!r}")
+    total = int(m.group("h") or 0) * 3600 + int(m.group("m") or 0) * 60 + int(m.group("s") or 0)
+    if total < 1:
+        raise PeerError(f"Duration must be >= 1s: {value!r}")
+    return total
+
+
+def load_doorbell_policy_from_model() -> DoorbellPolicy:
+    """Read wb:DefaultDoorbellPolicy from ModelOps, with a logged fallback when unreachable."""
+    try:
+        from eudorus.authority_kernel.model_ops_api import ModelOps  # type: ignore[import-not-found]
+
+        with ModelOps.open(session_id="beast-harness-doorbell-policy") as ops:
+            raw = ops.read_work_board_doorbell_policy()
+        ttl_raw = raw.get("unread_ttl") if isinstance(raw, dict) else getattr(raw, "unread_ttl", "")
+        order_raw = (
+            raw.get("disposition_order")
+            if isinstance(raw, dict)
+            else getattr(raw, "disposition_order", ())
+        )
+        ttl_seconds = (
+            int(ttl_raw)
+            if isinstance(ttl_raw, int)
+            else _parse_iso_duration_seconds(str(ttl_raw or ""))
+        )
+        order = tuple(str(x).split("#")[-1] for x in (order_raw or ()))
+        if not order or order[-1] != "LouBoard":
+            raise PeerError(f"Invalid model dispositionOrder: {order!r}")
+        return DoorbellPolicy(
+            unread_ttl_seconds=ttl_seconds,
+            disposition_order=order,
+            source="model",
+        )
+    except Exception as exc:
+        LOGGER.warning(
+            "doorbell_policy_resolution source=fallback reason=%s unread_ttl_seconds=%d",
+            type(exc).__name__,
+            DEFAULT_UNREAD_TTL_SECONDS,
+        )
+        return DoorbellPolicy(
+            unread_ttl_seconds=DEFAULT_UNREAD_TTL_SECONDS,
+            disposition_order=EXPIRY_DISPOSITIONS,
+            source="fallback",
+        )
 MAX_UNACKED_PER_PEER = 100
 # peer_inbox long-poll: stay well under the MCP client's 5-minute SSE read timeout.
 MAX_WAIT_SECONDS = 120
@@ -134,10 +198,17 @@ class PeerRegistry:
         db_path: Path | str,
         *,
         clock: Callable[[], float] = time.time,
+        policy_loader: Callable[[], DoorbellPolicy] | None = None,
+        policy_refresh_seconds: float = POLICY_REFRESH_SECONDS,
     ) -> None:
         self.db_path = Path(db_path)
         ensure_directory(self.db_path.parent)
         self._clock = clock
+        self._policy_loader = policy_loader or load_doorbell_policy_from_model
+        self._policy_refresh_seconds = max(1.0, float(policy_refresh_seconds))
+        self._cached_policy: DoorbellPolicy | None = None
+        self._policy_loaded_at: float = 0.0
+        self._policy_fallback_total: int = 0
         self._lock = threading.RLock()
         self._sent_total: dict[tuple[str, str], int] = {}
         self._acked_total: dict[str, int] = {}
@@ -145,6 +216,24 @@ class PeerRegistry:
         self._expired_total: dict[str, int] = {}
         self._listeners: list[Callable[[str], None]] = []
         self._init_schema()
+
+    def resolve_policy(self, *, force: bool = False) -> DoorbellPolicy:
+        """Return the active doorbell expiry policy, refreshing periodically."""
+        now = self._clock()
+        with self._lock:
+            if (
+                not force
+                and self._cached_policy is not None
+                and (now - self._policy_loaded_at) < self._policy_refresh_seconds
+            ):
+                return self._cached_policy
+        policy = self._policy_loader()
+        with self._lock:
+            self._cached_policy = policy
+            self._policy_loaded_at = now
+            if policy.source != "model":
+                self._policy_fallback_total += 1
+        return policy
 
     def add_doorbell_listener(self, listener: Callable[[str], None]) -> None:
         """Call ``listener(to_peer)`` after each new doorbell is committed.
@@ -300,7 +389,7 @@ class PeerRegistry:
         label: str = "",
         ttl_seconds: int = DEFAULT_TTL_SECONDS,
         conversation_id: str = "",
-        successor_peer_id: str = "",
+        successor_peer_id: str | None = None,
     ) -> dict[str, Any]:
         pid = validate_peer_id(peer_id)
         fam = (family or "").strip().lower()
@@ -310,7 +399,8 @@ class PeerRegistry:
         conv_id = _clean_text(
             conversation_id, max_chars=MAX_CONVERSATION_ID_CHARS, field="conversation_id"
         )
-        succ = (successor_peer_id or "").strip()
+        succ_specified = successor_peer_id is not None
+        succ = (successor_peer_id or "").strip() if succ_specified else ""
         if succ:
             succ = validate_peer_id(succ)
             if succ == pid:
@@ -363,7 +453,8 @@ class PeerRegistry:
             generation = int(prev["lease_generation"]) + 1 if prev is not None else 1
             superseded_live = prev is not None and float(prev["expires_at"]) > now
             effective_conv = conv_id or (str(prev["conversation_id"]) if prev is not None else "")
-            effective_succ = succ or (str(prev["successor_peer_id"]) if prev is not None else "")
+            prev_succ = str(prev["successor_peer_id"]) if prev is not None else ""
+            effective_succ = succ if succ_specified else prev_succ
             conn.execute(
                 """
                 INSERT INTO harness_peers (peer_id, family, label, lease_id, lease_generation,
@@ -537,20 +628,18 @@ class PeerRegistry:
             "receiver_guidance": RECEIVER_GUIDANCE,
         }
 
-    def expire_unread_doorbells(
-        self, *, unread_ttl_seconds: int = DEFAULT_UNREAD_TTL_SECONDS
-    ) -> list[dict[str, Any]]:
-        """Apply wb:DefaultDoorbellPolicy TTL expiry dispositions to overdue unread doorbells.
+    def expire_unread_doorbells(self) -> list[dict[str, Any]]:
+        """Apply resolved wb:DefaultDoorbellPolicy TTL expiry dispositions to overdue doorbells.
 
-        Disposition order: DeclaredSuccessor (step 1) -> ReturnToSender (step 2) -> LouBoard (3).
-        LouBoard is terminal with new_target=None.
+        Disposition order is strictly monotonic: DeclaredSuccessor (step 1) -> ReturnToSender
+        (step 2) -> LouBoard (step 3, terminal with new_target=None). Enforces
+        MAX_UNACKED_PER_PEER on reroute destinations; full destinations fall through to the
+        next disposition (ending at LouBoard).
         """
-        try:
-            ttl = int(unread_ttl_seconds)
-        except (TypeError, ValueError, OverflowError) as exc:
-            raise PeerError("unread_ttl_seconds must be an integer.") from exc
+        policy = self.resolve_policy()
+        ttl = policy.unread_ttl_seconds
         if ttl < 1:
-            raise PeerError("unread_ttl_seconds must be at least 1.")
+            raise PeerError("Resolved unread_ttl_seconds must be at least 1.")
 
         events: list[dict[str, Any]] = []
         wake_targets: list[str] = []
@@ -577,15 +666,16 @@ class PeerRegistry:
                         (did,),
                     ).fetchall()
                 }
-                if 3 in prior_steps:
+                max_prior = max(prior_steps, default=0)
+                if max_prior >= 3:
                     continue
 
-                # Step 1: DeclaredSuccessor
                 chosen_step: int | None = None
                 chosen_disp: str | None = None
                 new_target: str | None = None
 
-                if 1 not in prior_steps:
+                # Step 1: DeclaredSuccessor (only if no prior step has run)
+                if max_prior < 1 and "DeclaredSuccessor" in policy.disposition_order:
                     prow = conn.execute(
                         "SELECT successor_peer_id FROM harness_peers WHERE peer_id = ?",
                         (to_peer,),
@@ -596,18 +686,31 @@ class PeerRegistry:
                             "SELECT peer_id, expires_at FROM harness_peers WHERE peer_id = ?",
                             (succ,),
                         ).fetchone()
-                        if srow is not None and float(srow["expires_at"]) > now:
+                        if (
+                            srow is not None
+                            and float(srow["expires_at"]) > now
+                            and self._unacked_count(conn, succ) < MAX_UNACKED_PER_PEER
+                        ):
                             chosen_step = 1
                             chosen_disp = "DeclaredSuccessor"
                             new_target = succ
 
-                # Step 2: ReturnToSender
-                if chosen_step is None and 2 not in prior_steps and from_peer != to_peer:
+                # Step 2: ReturnToSender (only if step < 2)
+                if (
+                    chosen_step is None
+                    and max_prior < 2
+                    and "ReturnToSender" in policy.disposition_order
+                    and from_peer != to_peer
+                ):
                     frow = conn.execute(
                         "SELECT peer_id, expires_at FROM harness_peers WHERE peer_id = ?",
                         (from_peer,),
                     ).fetchone()
-                    if frow is not None and float(frow["expires_at"]) > now:
+                    if (
+                        frow is not None
+                        and float(frow["expires_at"]) > now
+                        and self._unacked_count(conn, from_peer) < MAX_UNACKED_PER_PEER
+                    ):
                         chosen_step = 2
                         chosen_disp = "ReturnToSender"
                         new_target = from_peer
@@ -651,6 +754,7 @@ class PeerRegistry:
                         "step": chosen_step,
                         "disposition": chosen_disp,
                         "new_target": new_target,
+                        "policy_source": policy.source,
                         "recorded_at": _iso(now),
                     }
                 )
@@ -777,6 +881,8 @@ class PeerRegistry:
             acked = dict(self._acked_total)
             rejected = dict(self._rejected_total)
             expired = dict(self._expired_total)
+            policy_source = self._cached_policy.source if self._cached_policy else "unset"
+            policy_fallbacks = self._policy_fallback_total
 
         lines = [
             "# HELP beast_harness_peer_live Interactive peer lease is live (1) or expired (0).",
@@ -841,5 +947,14 @@ class PeerRegistry:
             "Unacked doorbells escalated to terminal LouBoard disposition.",
             "# TYPE beast_harness_peer_doorbells_lou_board gauge",
             f"beast_harness_peer_doorbells_lou_board {lou_board_count}",
+            "# HELP beast_harness_peer_doorbell_policy_source "
+            "Active doorbell policy resolution source (model, fallback, or unset).",
+            "# TYPE beast_harness_peer_doorbell_policy_source gauge",
+            f"beast_harness_peer_doorbell_policy_source"
+            f"{_format_labels((('source', policy_source),))} 1",
+            "# HELP beast_harness_peer_doorbell_policy_fallback_total "
+            "Times doorbell policy resolution fell back from ModelOps.",
+            "# TYPE beast_harness_peer_doorbell_policy_fallback_total counter",
+            f"beast_harness_peer_doorbell_policy_fallback_total {policy_fallbacks}",
         ]
         return lines

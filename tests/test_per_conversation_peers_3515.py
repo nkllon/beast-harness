@@ -9,7 +9,12 @@ from pathlib import Path
 
 import pytest
 
-from beast_harness.peers import PeerError, PeerRegistry
+from beast_harness.peers import (
+    MAX_UNACKED_PER_PEER,
+    DoorbellPolicy,
+    PeerError,
+    PeerRegistry,
+)
 
 _CLI_PATH = Path(__file__).resolve().parents[1] / "ops" / "agent-guidance" / "beast_peer.py"
 
@@ -104,11 +109,26 @@ def test_self_successor_rejected_and_conversation_metadata_exposed(tmp_path: Pat
     assert live[0]["conversation_id"] == "conv-xyz-1234"
     assert live[0]["successor_peer_id"] == "claude-eudorus-22222222"
 
+    # Omitting successor preserves it; passing "" explicitly clears it
+    preserved = reg.register(peer_id="claude-eudorus-11111111", family="claude-code")
+    assert preserved["successor_peer_id"] == "claude-eudorus-22222222"
+    cleared = reg.register(
+        peer_id="claude-eudorus-11111111", family="claude-code", successor_peer_id=""
+    )
+    assert cleared["successor_peer_id"] == ""
+
 
 def test_unread_ttl_expiry_chain_and_prometheus_metrics(tmp_path: Path) -> None:
     now = [2_000_000.0]
     woken: list[str] = []
-    reg = PeerRegistry(tmp_path / "peers.db", clock=lambda: now[0])
+    policy = DoorbellPolicy(
+        unread_ttl_seconds=900,
+        disposition_order=("DeclaredSuccessor", "ReturnToSender", "LouBoard"),
+        source="model",
+    )
+    reg = PeerRegistry(
+        tmp_path / "peers.db", clock=lambda: now[0], policy_loader=lambda: policy
+    )
     reg.add_doorbell_listener(woken.append)
 
     sender = reg.register(peer_id="claude-sender-11111111", family="claude-code", ttl_seconds=3600)
@@ -131,22 +151,23 @@ def test_unread_ttl_expiry_chain_and_prometheus_metrics(tmp_path: Path) -> None:
 
     # Before TTL: nothing expires
     now[0] += 899.0
-    assert reg.expire_unread_doorbells(unread_ttl_seconds=900) == []
+    assert reg.expire_unread_doorbells() == []
 
     # Step 1: DeclaredSuccessor
     now[0] += 2.0
-    step1 = reg.expire_unread_doorbells(unread_ttl_seconds=900)
+    step1 = reg.expire_unread_doorbells()
     assert len(step1) == 1
     assert step1[0]["doorbell_id"] == did
     assert step1[0]["step"] == 1
     assert step1[0]["disposition"] == "DeclaredSuccessor"
     assert step1[0]["new_target"] == succ["peer_id"]
+    assert step1[0]["policy_source"] == "model"
     assert woken == [succ["peer_id"]]
 
     # Step 2: ReturnToSender after another TTL
     woken.clear()
     now[0] += 901.0
-    step2 = reg.expire_unread_doorbells(unread_ttl_seconds=900)
+    step2 = reg.expire_unread_doorbells()
     assert len(step2) == 1
     assert step2[0]["step"] == 2
     assert step2[0]["disposition"] == "ReturnToSender"
@@ -156,7 +177,7 @@ def test_unread_ttl_expiry_chain_and_prometheus_metrics(tmp_path: Path) -> None:
     # Step 3: LouBoard (terminal, new_target=None)
     woken.clear()
     now[0] += 901.0
-    step3 = reg.expire_unread_doorbells(unread_ttl_seconds=900)
+    step3 = reg.expire_unread_doorbells()
     assert len(step3) == 1
     assert step3[0]["step"] == 3
     assert step3[0]["disposition"] == "LouBoard"
@@ -165,7 +186,7 @@ def test_unread_ttl_expiry_chain_and_prometheus_metrics(tmp_path: Path) -> None:
 
     # Terminal invariant: further sweeps are no-ops
     now[0] += 1800.0
-    assert reg.expire_unread_doorbells(unread_ttl_seconds=900) == []
+    assert reg.expire_unread_doorbells() == []
 
     metrics = "\n".join(reg.prometheus_lines())
     assert (
@@ -174,6 +195,95 @@ def test_unread_ttl_expiry_chain_and_prometheus_metrics(tmp_path: Path) -> None:
     assert 'beast_harness_peer_doorbells_expired_total{disposition="ReturnToSender"} 1' in metrics
     assert 'beast_harness_peer_doorbells_expired_total{disposition="LouBoard"} 1' in metrics
     assert "beast_harness_peer_doorbells_lou_board 1" in metrics
+    assert 'beast_harness_peer_doorbell_policy_source{source="model"} 1' in metrics
+
+
+def test_expiry_monotonic_never_routes_backward_to_senders_successor(tmp_path: Path) -> None:
+    """Codex P2 #1: ReturnToSender (step 2) must advance to LouBoard (3), never step 1."""
+    now = [3_000_000.0]
+    policy = DoorbellPolicy(900, ("DeclaredSuccessor", "ReturnToSender", "LouBoard"), "fallback")
+    reg = PeerRegistry(
+        tmp_path / "peers.db", clock=lambda: now[0], policy_loader=lambda: policy
+    )
+
+    sender_succ = reg.register(
+        peer_id="claude-ssucc-11111111", family="claude-code", ttl_seconds=3600
+    )
+    sender = reg.register(
+        peer_id="claude-sender-22222222",
+        family="claude-code",
+        ttl_seconds=3600,
+        successor_peer_id=sender_succ["peer_id"],
+    )
+    target = reg.register(peer_id="agy-nosucc-33333333", family="antigravity", ttl_seconds=300)
+
+    reg.notify(
+        from_peer=sender["peer_id"],
+        from_lease_id=sender["lease_id"],
+        to_peer=target["peer_id"],
+        url="https://github.com/energration/eudorus/issues/3515#issuecomment-77",
+    )
+
+    # Target has no successor -> step 2 ReturnToSender
+    now[0] += 901.0
+    ev1 = reg.expire_unread_doorbells()
+    assert len(ev1) == 1 and ev1[0]["step"] == 2 and ev1[0]["disposition"] == "ReturnToSender"
+
+    # Sender has a live successor, but step 2 already ran -> must go to terminal LouBoard (step 3)
+    now[0] += 901.0
+    ev2 = reg.expire_unread_doorbells()
+    assert len(ev2) == 1 and ev2[0]["step"] == 3 and ev2[0]["disposition"] == "LouBoard"
+    assert ev2[0]["new_target"] is None
+    metrics = "\n".join(reg.prometheus_lines())
+    assert 'beast_harness_peer_doorbell_policy_source{source="fallback"} 1' in metrics
+    assert "beast_harness_peer_doorbell_policy_fallback_total 2" in metrics
+
+
+def test_expiry_respects_destination_inbox_capacity_cap(tmp_path: Path) -> None:
+    """Codex P2 #2: rerouting never exceeds MAX_UNACKED_PER_PEER (100); falls through."""
+    now = [4_000_000.0]
+    policy = DoorbellPolicy(900, ("DeclaredSuccessor", "ReturnToSender", "LouBoard"), "model")
+    reg = PeerRegistry(
+        tmp_path / "peers.db", clock=lambda: now[0], policy_loader=lambda: policy
+    )
+
+    filler = reg.register(peer_id="codex-filler-11111111", family="codex", ttl_seconds=3600)
+    sender = reg.register(peer_id="claude-sender-22222222", family="claude-code", ttl_seconds=300)
+    succ = reg.register(peer_id="agy-full-33333333", family="antigravity", ttl_seconds=3600)
+    target = reg.register(
+        peer_id="agy-orig-44444444",
+        family="antigravity",
+        ttl_seconds=300,
+        successor_peer_id=succ["peer_id"],
+    )
+
+    reg.notify(
+        from_peer=sender["peer_id"],
+        from_lease_id=sender["lease_id"],
+        to_peer=target["peer_id"],
+        url="https://github.com/energration/eudorus/issues/3515#issuecomment-9999",
+    )
+
+    # Advance 850s, then fill successor's inbox with 100 fresh (non-expired) bells
+    now[0] += 850.0
+    for i in range(MAX_UNACKED_PER_PEER):
+        reg.notify(
+            from_peer=filler["peer_id"],
+            from_lease_id=filler["lease_id"],
+            to_peer=succ["peer_id"],
+            url=f"https://github.com/energration/eudorus/issues/3515#issuecomment-{1000 + i}",
+        )
+
+    # Advance 51s: target's bell is now 901s old (expired), successor has 100 fresh bells,
+    # and sender's 300s lease expired -> must fall straight to LouBoard without overfilling succ
+    now[0] += 51.0
+    events = reg.expire_unread_doorbells()
+    assert len(events) == 1
+    assert events[0]["previous_target"] == target["peer_id"]
+    assert events[0]["step"] == 3
+    assert events[0]["disposition"] == "LouBoard"
+    assert events[0]["new_target"] is None
+    assert reg.inbox(peer_id=succ["peer_id"], lease_id=succ["lease_id"])["unacked_doorbells"] == 100
 
 
 def test_legacy_sqlite_schema_migrates_cleanly(tmp_path: Path) -> None:

@@ -274,7 +274,7 @@ def build_mcp_server(substrate: HarnessSubstrate | None = None):
         label: str = "",
         ttl_seconds: int = DEFAULT_TTL_SECONDS,
         conversation_id: str = "",
-        successor_peer_id: str = "",
+        successor_peer_id: str | None = None,
     ) -> str:
         """Register this interactive agent session as a live Beast Network peer.
 
@@ -419,17 +419,6 @@ def build_mcp_server(substrate: HarnessSubstrate | None = None):
                     _registry().ack, peer_id=peer_id, lease_id=lease_id, doorbell_ids=doorbell_ids
                 )
             )
-        except Exception as exc:
-            return _err(exc)
-
-    @mcp.tool()
-    async def peer_expire_doorbells(unread_ttl_seconds: int = 900) -> str:
-        """Apply TTL expiry dispositions (DeclaredSuccessor -> ReturnToSender -> LouBoard)."""
-        try:
-            events = await _in_thread(
-                _registry().expire_unread_doorbells, unread_ttl_seconds=unread_ttl_seconds
-            )
-            return _ok({"expired": events, "count": len(events)})
         except Exception as exc:
             return _err(exc)
 
@@ -901,8 +890,10 @@ class _BearerAuthAndHealthASGI:
         ops_app: Any | None = None,
         operator_token: str | None = None,
         ops_service: ReconcileService | None = None,
+        peer_registry: PeerRegistry | None = None,
         metrics_token: str | None = None,
         metrics_public: bool = False,
+        expiry_sweep_interval_seconds: float = 30.0,
     ) -> None:
         self._app = app
         self._auth_token = auth_token
@@ -911,23 +902,42 @@ class _BearerAuthAndHealthASGI:
         self._ops_app = ops_app
         self._operator_token = operator_token
         self._ops_service = ops_service
+        self._peer_registry = peer_registry
+        self._expiry_sweep_interval_seconds = max(0.05, float(expiry_sweep_interval_seconds))
+
+    async def _expiry_sweep_loop(self) -> None:
+        while True:
+            await asyncio.sleep(self._expiry_sweep_interval_seconds)
+            if self._peer_registry is not None:
+                with contextlib.suppress(Exception):
+                    await asyncio.to_thread(self._peer_registry.expire_unread_doorbells)
 
     async def _lifespan(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
-        # Run both inner apps' lifespans (each owns an MCP session manager).
+        # Run inner app lifespans and the server-side unread doorbell expiry sweep.
         message = await receive()
         if message.get("type") != "lifespan.startup":
             return
         stack = contextlib.AsyncExitStack()
+        sweep_task: asyncio.Task[None] | None = None
         try:
-            for inner in (self._app, self._ops_app):
+            inners = (self._app, self._ops_app) if self._ops_app is not None else (self._app,)
+            for inner in inners:
                 await stack.enter_async_context(inner.router.lifespan_context(inner))
+            if self._peer_registry is not None:
+                sweep_task = asyncio.create_task(self._expiry_sweep_loop())
         except BaseException as exc:
+            if sweep_task is not None:
+                sweep_task.cancel()
             await stack.aclose()
             await send({"type": "lifespan.startup.failed", "message": str(exc)})
             return
         await send({"type": "lifespan.startup.complete"})
         await receive()
         try:
+            if sweep_task is not None:
+                sweep_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await sweep_task
             await stack.aclose()
         except BaseException as exc:
             await send({"type": "lifespan.shutdown.failed", "message": str(exc)})
@@ -935,7 +945,7 @@ class _BearerAuthAndHealthASGI:
         await send({"type": "lifespan.shutdown.complete"})
 
     async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
-        if scope.get("type") == "lifespan" and self._ops_app is not None:
+        if scope.get("type") == "lifespan":
             await self._lifespan(scope, receive, send)
             return
         if scope.get("type") != "http":
@@ -1189,8 +1199,14 @@ def build_streamable_http_app(
         streamable_http_path=streamable_http_path,
         transport_security=security,
     )
+    peer_registry = getattr(active_substrate, "peer_registry", None)
     if cleaned_operator is None:
-        return _BearerAuthAndHealthASGI(inner, auth_token=cleaned_token, **metrics_kwargs)
+        return _BearerAuthAndHealthASGI(
+            inner,
+            auth_token=cleaned_token,
+            peer_registry=peer_registry,
+            **metrics_kwargs,
+        )
 
     service = ops_service or ReconcileService.from_substrate(active_substrate)
     METRICS.register_collector("operator_reconcile", service.prometheus_lines)
@@ -1208,6 +1224,7 @@ def build_streamable_http_app(
         ops_app=ops_inner,
         operator_token=cleaned_operator,
         ops_service=service,
+        peer_registry=peer_registry,
         **metrics_kwargs,
     )
 
