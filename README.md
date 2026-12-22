@@ -38,7 +38,7 @@ An independent review must name a published `repo_url` and `review_pr="owner/rep
 
 The checks run before any worktree is built or any model is called, inside one SQLite write transaction:
 - **Rounds.** A PR gets at most `BEAST_HARNESS_REVIEW_MAX_ROUNDS` (default 2) rounds. A round is one distinct reviewed head; several families on the same head count as one round.
-- **Delta rule.** Every later round must pass `base_ref` set to the previous round's head.
+- **Delta rule.** Every session in a later round must pass `base_ref` set to the previous round's head, including a second reviewer on the same head.
 - **Sessions per head.** One head gets at most `BEAST_HARNESS_REVIEW_MAX_SESSIONS_PER_HEAD` (default 3) sessions.
 - **Rolling budget.** Each endpoint has a rolling 24-hour budget, kept in the unit that endpoint reports. Set it with `BEAST_HARNESS_REVIEW_BUDGETS`; the defaults are `{"codex-app-server": {"tokens": 3000000}, "kiro-cli": {"credits": 60}}`. Tokens are counted as non-cached input plus output.
   - The budget counts the endpoint's independent reviews only. A review counts while it was reserved or last updated in the window, or while it is still running.

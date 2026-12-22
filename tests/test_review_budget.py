@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -329,6 +331,52 @@ def test_round_cap_delta_rule_and_head_session_cap(tmp_path: Path):
     assert 'beast_harness_review_sessions_admitted_total{round="2"} 2' in metrics
     assert 'beast_harness_review_rounds_opened_total{round="1"} 2' in metrics
     assert 'beast_harness_review_rounds_opened_total{round="2"} 1' in metrics
+
+
+def test_every_session_of_a_later_round_must_be_a_delta(tmp_path: Path):
+    """A second reviewer cannot join round 2 with a full or unrelated diff."""
+    _, gate = _gate(tmp_path, max_rounds=2, max_sessions_per_head=3, daily_budgets={})
+    _reserve(gate, "s1", SHA_A, base=SHA_C)
+    # Round 1 has no previous head, so its sessions are free to differ.
+    assert _reserve(gate, "s2", SHA_A).round_number == 1
+    assert _reserve(gate, "s3", SHA_B, base=SHA_A).round_number == 2
+
+    for base in (None, SHA_C, SHA_B):
+        with pytest.raises(ReviewBudgetError) as exc:
+            _reserve(gate, "s4", SHA_B, base=base, endpoint_id="codex-app-server")
+        assert exc.value.reason == "not_delta"
+        assert SHA_A in str(exc.value)
+
+    # A refusal uses no slot, and the rule outlives round 1's reservations.
+    gate.release("s1")
+    gate.release("s2")
+    with pytest.raises(ReviewBudgetError) as exc:
+        _reserve(gate, "s4", SHA_B, base=SHA_C)
+    assert exc.value.reason == "not_delta"
+    assert _reserve(gate, "s4", SHA_B, base=SHA_A).round_number == 2
+    assert _reserve(gate, "s5", SHA_B, base=SHA_A).round_number == 2
+    assert 'beast_harness_review_refusals_total{reason="not_delta"} 4' in (
+        METRICS.render_prometheus_text()
+    )
+
+
+@pytest.mark.parametrize("base", [None, SHA_A, SHA_B, SHA_C])
+def test_later_round_without_a_recorded_base_is_refused(tmp_path: Path, base: str | None):
+    """A legacy joiner with no base cannot switch the delta rule off once the opener is gone."""
+    ledger, gate = _gate(tmp_path, max_rounds=2, max_sessions_per_head=3, daily_budgets={})
+    _reserve(gate, "s1", SHA_A)
+    _reserve(gate, "s2", SHA_B, base=SHA_A)
+    _reserve(gate, "legacy", SHA_B, base=SHA_A)
+    # Before every session was checked, a round-2 joiner could be recorded without a base.
+    with contextlib.closing(sqlite3.connect(str(ledger.db_path))) as conn, conn:
+        conn.execute("UPDATE review_rounds SET base_sha = NULL WHERE session_id = 'legacy'")
+    gate.release("s2")
+
+    with pytest.raises(ReviewBudgetError) as exc:
+        _reserve(gate, "s3", SHA_B, base=base)
+    assert exc.value.reason == "not_delta"
+    assert "no recorded base" in str(exc.value)
+    assert gate.admitted_pr("s3") is None
 
 
 def test_release_returns_the_round_slot(tmp_path: Path):
@@ -790,6 +838,7 @@ async def test_codex_token_usage_reaches_session_usage_and_metrics(tmp_path: Pat
     script = tmp_path / "fake_codex.py"
     script.write_text(
         """\
+import contextlib
 import json
 import sys
 
