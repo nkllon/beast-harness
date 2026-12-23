@@ -51,6 +51,12 @@ LOGGER = logging.getLogger(__name__)
 
 PEER_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{1,62}$")
 PEER_FAMILIES: frozenset[str] = frozenset({"claude-code", "codex", "antigravity", "kiro", "other"})
+# What a doorbell hook may report with its next peer_inbox read (#34): counts only.
+HOOK_TRIGGERS = ("SessionStart", "UserPromptSubmit", "BeforeAgent", "PostToolUse", "other")
+HOOK_SHOWN = "shown"
+HOOK_FAILURE_REASONS = ("server_call_failed", "timed_out", "output_failed")
+MAX_HOOK_REPORT_ENTRIES = 20
+MAX_HOOK_REPORT_COUNT = 10_000
 DOORBELL_URL_RE = re.compile(
     r"^https://github\.com/(?:energration|nkllon)/(?!\.{1,2}/)[A-Za-z0-9._-]{1,100}/"
     r"(?:issues|pull)/[0-9]{1,9}"
@@ -243,6 +249,8 @@ class PeerRegistry:
         self._acked_total: dict[str, int] = {}
         self._rejected_total: dict[str, int] = {}
         self._expired_total: dict[str, int] = {}
+        self._hook_shown_total: dict[tuple[str, str, str], int] = {}  # family, trigger, peer
+        self._hook_failures_total: dict[tuple[str, str, str], int] = {}  # family, trigger, reason
         self._listeners: list[Callable[[str], None]] = []
         self._init_schema()
 
@@ -479,6 +487,8 @@ class PeerRegistry:
                     del self._sent_total[key]
                 for key in gone:
                     self._acked_total.pop(key, None)
+                for shown_key in [k for k in self._hook_shown_total if k[2] in gone]:
+                    del self._hook_shown_total[shown_key]
             generation = int(prev["lease_generation"]) + 1 if prev is not None else 1
             superseded_live = prev is not None and float(prev["expires_at"]) > now
             effective_conv = conv_id or (str(prev["conversation_id"]) if prev is not None else "")
@@ -656,6 +666,47 @@ class PeerRegistry:
             "doorbells": [self._doorbell_view(r, now) for r in rows],
             "receiver_guidance": RECEIVER_GUIDANCE,
         }
+
+    def record_hook_report(self, *, peer_id: str, report: Any) -> dict[str, Any]:
+        """Count what a peer's doorbell hook says it showed, or failed to show.
+
+        ``report`` is a list of ``{"trigger", "outcome", "count"}``. It comes from a file on
+        the agent's machine, so anything malformed or out of range is dropped, never raised.
+        The caller has already checked the lease. The family is the registered one.
+        """
+        entries: list[tuple[str, str, int]] = []
+        if isinstance(report, list) and len(report) <= MAX_HOOK_REPORT_ENTRIES:
+            for item in report:
+                if not isinstance(item, dict):
+                    continue
+                trigger, outcome, count = (item.get(k) for k in ("trigger", "outcome", "count"))
+                if (
+                    not isinstance(trigger, str)
+                    or not isinstance(outcome, str)
+                    or outcome not in (HOOK_SHOWN, *HOOK_FAILURE_REASONS)
+                    or type(count) is not int  # a bool is not a count
+                    or not 1 <= count <= MAX_HOOK_REPORT_COUNT
+                ):
+                    continue
+                entries.append((trigger if trigger in HOOK_TRIGGERS else "other", outcome, count))
+        if not entries:
+            return {"family": "", "entries": []}
+        pid = validate_peer_id(peer_id)
+        with self._txn() as (conn, _now):  # so a registration can't prune this peer meanwhile
+            row = conn.execute(
+                "SELECT family FROM harness_peers WHERE peer_id = ?", (pid,)
+            ).fetchone()
+            if row is None:
+                return {"family": "", "entries": []}
+            family = str(row["family"])
+            with self._lock:
+                for trigger, outcome, count in entries:
+                    if outcome == HOOK_SHOWN:
+                        totals, key = self._hook_shown_total, (family, trigger, pid)
+                    else:
+                        totals, key = self._hook_failures_total, (family, trigger, outcome)
+                    totals[key] = totals.get(key, 0) + count
+        return {"family": family, "entries": entries}
 
     def expire_unread_doorbells(self) -> list[dict[str, Any]]:
         """Apply resolved wb:DefaultDoorbellPolicy TTL expiry dispositions to overdue doorbells.
@@ -925,6 +976,8 @@ class PeerRegistry:
             acked = dict(self._acked_total)
             rejected = dict(self._rejected_total)
             expired = dict(self._expired_total)
+            hook_shown = dict(self._hook_shown_total)
+            hook_failures = dict(self._hook_failures_total)
             policy_source = self._cached_policy.source if self._cached_policy else "unset"
             policy_fallbacks = self._policy_fallback_total
             sweep_errors = self._expiry_sweep_errors_total
@@ -981,6 +1034,28 @@ class PeerRegistry:
             age = max(0.0, now - oldest) if n else 0.0
             lbl = _format_labels((("to_peer", pid),))
             lines.append(f"beast_harness_peer_doorbell_oldest_unacked_age_seconds{lbl} {age:.1f}")
+        lines += [
+            "# HELP beast_harness_peer_hook_doorbells_shown_total "
+            "Doorbells a hook reported showing its agent (repeats count again).",
+            "# TYPE beast_harness_peer_hook_doorbells_shown_total counter",
+        ]
+        for (family, trigger, to), n in sorted(hook_shown.items()):
+            lbl = _format_labels((("family", family), ("trigger", trigger), ("to_peer", to)))
+            lines.append(f"beast_harness_peer_hook_doorbells_shown_total{lbl} {n}")
+        lines += [
+            "# HELP beast_harness_peer_hook_failures_total "
+            "Doorbell hook runs reported as failed, by reason (reported once it recovers).",
+            "# TYPE beast_harness_peer_hook_failures_total counter",
+        ]
+        # Every series starts at 0: increase() can't see the first failure of a new series.
+        for family in sorted(PEER_FAMILIES):
+            for trigger in HOOK_TRIGGERS:
+                for reason in HOOK_FAILURE_REASONS:
+                    lbl = _format_labels(
+                        (("family", family), ("trigger", trigger), ("reason", reason))
+                    )
+                    n = hook_failures.get((family, trigger, reason), 0)
+                    lines.append(f"beast_harness_peer_hook_failures_total{lbl} {n}")
         lines += [
             "# HELP beast_harness_peer_doorbells_expired_total "
             "Unread doorbells transitioned by TTL expiry disposition.",

@@ -59,6 +59,13 @@ ALLOWED_SPAN_ATTRIBUTES: frozenset[str] = frozenset(
         "step_count",
         "tool_call_count",
         "worktree_mode",
+        # peer_hook_report (#34): fixed words and counts only, never a peer or doorbell id.
+        "family",
+        "trigger",
+        "outcome",
+        "count",
+        "doorbells_shown",
+        "hook_failures",
     }
 )
 
