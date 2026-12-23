@@ -84,6 +84,11 @@ RECOVERY_BUDGET_SECONDS = 1.0
 MAX_HOOK_BELLS = 10  # shown per turn; `beast-peer inbox` lists every one
 POST_TOOL_EVENT = "PostToolUse"  # runs after every tool call: shows a doorbell once per session
 MAX_POST_TOOL_SESSIONS = 16  # sessions remembered per peer; a forgotten one is shown it again
+# Counts of what hooks showed or failed to show wait in the peer's state file and go out with
+# the next inbox read (#34): trigger, outcome and number only, within the server's limits.
+HOOK_TRIGGERS = ("SessionStart", "UserPromptSubmit", "BeforeAgent", POST_TOOL_EVENT, "other")
+HOOK_OUTCOMES = ("shown", "server_call_failed", "timed_out", "output_failed")
+MAX_HOOK_COUNT = 10_000
 INBOX_LIMIT = 100  # the server's maximum, and its cap on unacked doorbells per peer
 FAIL_BACKOFF_SECONDS = 60.0  # after a failed poll, prompt hooks use the cache for this long
 MAX_BODY_BYTES = 60_000  # GitHub's comment limit is 65,536 characters
@@ -645,9 +650,63 @@ def _store_poll(
     latest["last_poll"] = time.time()
 
 
+def _pending_counts(state: dict[str, Any]) -> dict[tuple[str, str], int]:
+    """(trigger, outcome) -> count not yet reported. Damaged entries are ignored."""
+    raw = state.get("hook_pending")
+    out: dict[tuple[str, str], int] = {}
+    for e in raw if isinstance(raw, list) else []:
+        if (
+            isinstance(e, dict)
+            and e.get("trigger") in HOOK_TRIGGERS
+            and e.get("outcome") in HOOK_OUTCOMES
+            and type(e.get("count")) is int
+            and e["count"] > 0
+        ):
+            key = (e["trigger"], e["outcome"])
+            out[key] = min(MAX_HOOK_COUNT, out.get(key, 0) + e["count"])
+    return out
+
+
+def _add_pending(state: dict[str, Any], entries: list[dict[str, Any]]) -> None:
+    merged = _pending_counts({"hook_pending": [*_as_report(_pending_counts(state)), *entries]})
+    state["hook_pending"] = _as_report(merged)
+
+
+def _as_report(counts: dict[tuple[str, str], int]) -> list[dict[str, Any]]:
+    return [{"trigger": t, "outcome": o, "count": n} for (t, o), n in counts.items()]
+
+
+def _take_pending(peer_id: str, state: dict[str, Any]) -> list[dict[str, Any]]:
+    """Move the pending counts out of the file, so hooks running at once can't both send them.
+
+    Best effort: if they can't be removed they aren't sent either, and stay for a later hook.
+    """
+    if not _pending_counts(state):  # the usual case: no lock, no write
+        return []
+    with contextlib.suppress(Exception), _locked(peer_id, timeout=0.5):
+        latest = load_state(peer_id)
+        report = _as_report(_pending_counts(latest))
+        latest.pop("hook_pending", None)
+        save_state(peer_id, latest)
+        return report
+    return []
+
+
+def _hook_trigger(event: str) -> str:
+    default = "SessionStart" if event == "session-start" else "UserPromptSubmit"
+    name = EVENT_NAME_OVERRIDE or default
+    return name if name in HOOK_TRIGGERS else "other"
+
+
 def poll_inbox(
-    mcp: StdioMcp, state: dict[str, Any], *, refresh_lease: bool = True
+    mcp: StdioMcp,
+    state: dict[str, Any],
+    *,
+    refresh_lease: bool = True,
+    report: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
+    """Read the inbox. ``report`` goes along with it, and is emptied once the server has it."""
+
     def fetch() -> dict[str, Any]:
         call_args: dict[str, Any] = {
             "peer_id": state["peer_id"],
@@ -656,6 +715,8 @@ def poll_inbox(
         }
         if not refresh_lease:
             call_args["refresh_lease"] = False
+        if report:
+            call_args["hook_report"] = report
         return mcp.call("peer_inbox", call_args)
 
     reply = fetch() if state.get("lease_id") else {}
@@ -670,6 +731,8 @@ def poll_inbox(
         reply = fetch()
     if not reply.get("ok"):
         raise PeerCliError(_one_line(reply.get("message") or "peer_inbox failed"))
+    if report and reply.get("hook_report_accepted") is True:  # an older server never says so
+        report.clear()
     return _valid_bells(reply.get("doorbells"))
 
 
@@ -878,13 +941,16 @@ def _hook(args: argparse.Namespace) -> None:
     if args.event == "prompt" and (backing_off or (fresh and state.get("lease_id"))):
         bells = cached
     else:
+        report = _take_pending(peer_id, state)
+        _HOOK_CONTEXT["report"] = report  # what the server doesn't take is put back afterwards
         try:
             with _mcp(min(CALL_TIMEOUT_SECONDS, max(1.0, HOOK_BUDGET_SECONDS - 4))) as mcp:
                 sent_at = time.time()
-                bells = poll_inbox(mcp, state)
+                bells = poll_inbox(mcp, state, report=report)
                 read_at = time.time()
                 _HOOK_CONTEXT["bells"] = [b for b in bells if b["doorbell_id"] not in acked | seen]
         except Exception as exc:
+            _HOOK_CONTEXT["failed"] = "server_call_failed"
             _note_failure(peer_id, state, loaded_lease)
             # Offline: still show doorbells the agent already had (they stay until acked),
             # in one message so JSON-format hooks emit exactly one object.
@@ -987,6 +1053,21 @@ def _run_bounded(seconds: float, fn: Any, *args: Any) -> bool:
     return False
 
 
+def _outcome_counts(
+    ctx: dict[str, Any], event: str, shown: int, timed_out: bool, output_failed: bool
+) -> list[dict[str, Any]]:
+    """What this hook run adds to the pending counts, plus any the server did not take."""
+    outcomes = {
+        "shown": shown,
+        "server_call_failed": int(ctx.get("failed") == "server_call_failed" and not timed_out),
+        "timed_out": int(timed_out),
+        "output_failed": int(output_failed),
+    }
+    trigger = _hook_trigger(event)
+    new = [{"trigger": trigger, "outcome": o, "count": n} for o, n in outcomes.items() if n]
+    return [*ctx.get("report", []), *new]
+
+
 def cmd_hook(args: argparse.Namespace) -> int:
     # Hard backstop: whatever blocks (a pipe, a lock, a slow disk), the hook ends in time.
     # The work, the output and the failure note each get their own one-shot alarm: known
@@ -998,17 +1079,9 @@ def cmd_hook(args: argparse.Namespace) -> int:
         ctx = dict(_HOOK_CONTEXT)
         if timed_out:
             _fallback_output(ctx, args.format, args.event)
+        had_output = bool(_HOOK_OUTPUT)
         _run_bounded(OUTPUT_BUDGET_SECONDS, _flush_hook_output)
-        if _HOOK_CONTEXT.get("flushed") and ctx.get("shown"):
-            # Only doorbells that reached the agent count as shown: otherwise the watcher
-            # would treat an undelivered one as seen. Losing this record costs a duplicate.
-            _run_bounded(
-                RECOVERY_BUDGET_SECONDS,
-                _record_shown,
-                ctx["peer_id"],
-                ctx["shown"],
-                ctx.get("once_for", ""),
-            )
+        flushed = bool(_HOOK_CONTEXT.get("flushed"))
         if timed_out and ctx:  # so later prompts back off
             _run_bounded(
                 RECOVERY_BUDGET_SECONDS,
@@ -1016,6 +1089,19 @@ def cmd_hook(args: argparse.Namespace) -> int:
                 ctx["peer_id"],
                 ctx["state"],
                 ctx["loaded_lease"],
+            )
+        # Only doorbells that reached the agent count as shown: otherwise the watcher
+        # would treat an undelivered one as seen. Losing this record costs a duplicate.
+        shown = ctx.get("shown", []) if flushed else []
+        counts = _outcome_counts(ctx, args.event, len(shown), timed_out, had_output and not flushed)
+        if ctx and (shown or counts):
+            _run_bounded(
+                RECOVERY_BUDGET_SECONDS,
+                _record_shown,
+                ctx["peer_id"],
+                shown,
+                ctx.get("once_for", ""),
+                counts,
             )
     except HookBudgetExceeded:  # an alarm landing between statements
         pass
@@ -1303,10 +1389,16 @@ def _post_tool_shown(state: dict[str, Any]) -> dict[str, list[str]]:
     }
 
 
-def _record_shown(peer_id: str, ids: list[str], once_for: str = "") -> None:
+def _record_shown(
+    peer_id: str,
+    ids: list[str],
+    once_for: str = "",
+    counts: list[dict[str, Any]] | None = None,
+) -> None:
     """Best effort: a lost record costs a duplicate, never a missed doorbell.
 
     ``once_for`` is the session a PostToolUse hook showed them to, else empty.
+    ``counts`` are added to the pending ones in the same write.
     """
     with contextlib.suppress(Exception), _locked(peer_id, timeout=0.5):
         latest = load_state(peer_id)
@@ -1314,7 +1406,10 @@ def _record_shown(peer_id: str, ids: list[str], once_for: str = "") -> None:
         if latest:
             _shown(latest, ids)
             changed = latest["shown_ids"] != before  # prompts re-show the same ones every turn
-            if once_for:
+            if counts:
+                _add_pending(latest, counts)
+                changed = True
+            if once_for and ids:
                 sessions = _post_tool_shown(latest)
                 merged = dict.fromkeys(sessions.pop(once_for, []) + ids)
                 sessions[once_for] = list(merged)[-500:]  # the server caps unacked ones at 100

@@ -2386,6 +2386,185 @@ def test_installed_post_tool_command_exits_quickly_with_the_server_down(
             assert (proc.returncode, proc.stdout, proc.stderr) == (0, "", ""), name
 
 
+def _pending(env: dict[str, str], pid: str) -> dict[tuple[str, str], int]:
+    st = json.loads((Path(env["BEAST_PEER_STATE_DIR"]) / f"{pid}.json").read_text())
+    return {(e["trigger"], e["outcome"]): e["count"] for e in st.get("hook_pending", [])}
+
+
+def _fake_server(tmp_path: Path, *, accepts: bool) -> tuple[str, Path]:
+    """A stdio MCP server that logs each tool call; without ``accepts``, an older one."""
+    log, script = tmp_path / "calls.jsonl", tmp_path / "fake_server.py"
+    script.write_text(
+        "import json, sys\n"
+        "for line in sys.stdin:\n"
+        "    m = json.loads(line)\n"
+        "    if 'id' not in m: continue\n"
+        "    r = {}\n"
+        "    if m['method'] == 'tools/call':\n"
+        f"        with open({str(log)!r}, 'a') as fh: fh.write(json.dumps(m['params']) + '\\n')\n"
+        f"        r = {{'ok': True, 'doorbells': [{_bell(1)!r}]}}\n"
+        f"        if {accepts!r} and 'hook_report' in m['params']['arguments']:\n"
+        "            r['hook_report_accepted'] = True\n"
+        "        r = {'structuredContent': r}\n"
+        "    print(json.dumps({'jsonrpc': '2.0', 'id': m['id'], 'result': r}), flush=True)\n"
+    )
+    return shlex.join([sys.executable, str(script)]), log
+
+
+def test_hook_counts_reach_the_servers_metrics(http_env: dict[str, str], tmp_path: Path) -> None:
+    """Two sessions sharing one peer each show the same doorbell: the server counts 2."""
+    import urllib.request
+
+    env, pid = http_env, "kiro-shared-00000000"
+    coord_dir, kiro_dir = tmp_path / "coord", tmp_path / "kiro"
+    coord_dir.mkdir()
+    kiro_dir.mkdir()
+    kiro = {**env, "BEAST_PEER_ID": pid}
+    _hook(env, "claude-code", "session-start", coord_dir)
+    _post_tool(kiro, kiro_dir, "a")  # registers the peer
+    _run(env, ["ring", "--to", pid, "--url", COMMENT], cwd=coord_dir)
+
+    def hook_metrics() -> list[str]:
+        text = urllib.request.urlopen(env["TEST_METRICS_URL"]).read().decode()
+        lines = [ln for ln in text.splitlines() if ln.startswith("beast_harness_peer_hook_")]
+        return [ln for ln in lines if not ln.endswith(" 0")]
+
+    assert "db-" in _post_tool(kiro, kiro_dir, "a")
+    assert hook_metrics() == []  # it goes out with the next read, not in a request of its own
+    assert "db-" in _post_tool(kiro, kiro_dir, "b")
+    # The server goes away for one call, and the hook says so once it is back.
+    down = {**kiro, "BEAST_PEER_MCP_CMD": "/nonexistent/proxy"}
+    assert _post_tool(down, kiro_dir, "b") == ""
+    _patch_state(env, pid, last_fail=0)
+    assert _post_tool(kiro, kiro_dir, "b") == ""
+    label = 'family="kiro",trigger="PostToolUse"'
+    assert hook_metrics() == [
+        f'beast_harness_peer_hook_doorbells_shown_total{{{label},to_peer="{pid}"}} 2',
+        f'beast_harness_peer_hook_failures_total{{{label},reason="server_call_failed"}} 1',
+    ]
+    assert _pending(env, pid) == {}
+    _post_tool(kiro, kiro_dir, "b")
+    assert len(hook_metrics()) == 2 and hook_metrics()[0].endswith(" 2")  # not sent again
+
+
+def test_hook_counts_use_no_extra_request_and_survive_an_older_server(
+    kiro_waiting: tuple[dict[str, str], Path, str], tmp_path: Path
+) -> None:
+    env, cwd, pid = kiro_waiting
+    shown = ("PostToolUse", "shown")
+    env["BEAST_PEER_MCP_CMD"], log = _fake_server(tmp_path, accepts=False)
+    assert "db-" in _post_tool(env, cwd)
+    assert _pending(env, pid) == {shown: 1}
+    for _ in range(2):  # an older server ignores the report: keep it, unchanged
+        assert _post_tool(env, cwd) == ""
+        assert _pending(env, pid) == {shown: 1}
+    env["BEAST_PEER_MCP_CMD"], _ = _fake_server(tmp_path, accepts=True)
+    assert _post_tool(env, cwd) == ""
+    assert _pending(env, pid) == {}
+    assert _post_tool(env, cwd) == ""
+    calls = [json.loads(ln) for ln in log.read_text().splitlines()]
+    assert [c["name"] for c in calls] == ["peer_inbox"] * 5  # one per hook run, as before
+    report = [{"trigger": "PostToolUse", "outcome": "shown", "count": 1}]
+    assert [c["arguments"].get("hook_report") for c in calls] == [
+        None,
+        report,
+        report,
+        report,
+        None,
+    ]
+
+
+def test_hook_failures_are_counted_by_reason(
+    kiro_waiting: tuple[dict[str, str], Path, str],
+) -> None:
+    env, cwd, pid = kiro_waiting
+    assert "db-" in _post_tool(env, cwd)  # no server; the cached doorbell is still shown
+    expected = {("PostToolUse", "server_call_failed"): 1, ("PostToolUse", "shown"): 1}
+    assert _pending(env, pid) == expected
+    _post_tool(env, cwd)  # backing off: no call was made, so none failed
+    assert _pending(env, pid) == expected
+
+    # The work budget runs out while the server hangs.
+    _patch_state(env, pid, last_fail=0, hook_pending=[], post_tool_shown=[])
+    hang = shlex.join([sys.executable, "-c", "import time; time.sleep(60)"])
+    slow = {**env, "BEAST_PEER_MCP_CMD": hang, "BEAST_PEER_HOOK_BUDGET_SECONDS": "0.5"}
+    assert "db-" in _post_tool(slow, cwd)
+    assert _pending(env, pid) == {("PostToolUse", "timed_out"): 1, ("PostToolUse", "shown"): 1}
+
+    # The doorbell can't be written out: a failure, and not a doorbell shown.
+    _patch_state(env, pid, hook_pending=[], post_tool_shown=[])
+    proc = subprocess.run(
+        [sys.executable, str(CLI), "hook", "--family", "kiro", "--event", "prompt"],
+        input=json.dumps({"cwd": str(cwd), "session_id": "s"}),
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        text=True,
+        cwd=cwd,
+        env=env,
+        timeout=300,
+        preexec_fn=lambda: os.close(1),
+    )
+    assert proc.returncode == 0
+    assert _pending(env, pid) == {("UserPromptSubmit", "output_failed"): 1}
+
+
+@pytest.mark.parametrize(
+    "damaged",
+    [5, {"a": 1}, [None, []], [{"trigger": ["x"], "outcome": {}, "count": 1}], [{"count": True}]],
+)
+def test_damaged_pending_counts_never_affect_the_hook(
+    kiro_waiting: tuple[dict[str, str], Path, str], tmp_path: Path, damaged: object
+) -> None:
+    env, cwd, pid = kiro_waiting
+    env["BEAST_PEER_MCP_CMD"], log = _fake_server(tmp_path, accepts=True)
+    _patch_state(env, pid, hook_pending=damaged)
+    assert "db-" in _post_tool(env, cwd)
+    assert _pending(env, pid) == {("PostToolUse", "shown"): 1}
+    assert "hook_report" not in log.read_text()
+
+
+def test_pending_counts_are_taken_once_and_stay_within_the_servers_limits() -> None:
+    from beast_harness import peers
+
+    assert set(beast_peer.HOOK_TRIGGERS) == set(peers.HOOK_TRIGGERS)
+    assert set(beast_peer.HOOK_OUTCOMES) == {peers.HOOK_SHOWN, *peers.HOOK_FAILURE_REASONS}
+    assert beast_peer.MAX_HOOK_COUNT == peers.MAX_HOOK_REPORT_COUNT
+    pid = "kiro-pending-00000000"
+    everything = [
+        {"trigger": t, "outcome": o, "count": 9_999}
+        for t in beast_peer.HOOK_TRIGGERS
+        for o in beast_peer.HOOK_OUTCOMES
+    ]
+    beast_peer.save_state(pid, {"peer_id": pid})
+    for _ in range(2):
+        beast_peer._record_shown(pid, [], "", everything)
+    state = beast_peer.load_state(pid)
+    # Two hooks loaded the same state; only one may send the counts.
+    first, second = beast_peer._take_pending(pid, state), beast_peer._take_pending(pid, state)
+    assert len(first) == peers.MAX_HOOK_REPORT_ENTRIES and second == []
+    assert {e["count"] for e in first} == {peers.MAX_HOOK_REPORT_COUNT}
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory modes")
+def test_counts_that_cannot_be_taken_are_not_sent(
+    kiro_waiting: tuple[dict[str, str], Path, str], tmp_path: Path
+) -> None:
+    """Otherwise an unwritable folder would send the same counts after every tool call."""
+    env, cwd, pid = kiro_waiting
+    env["BEAST_PEER_MCP_CMD"], log = _fake_server(tmp_path, accepts=True)
+    pending = [{"trigger": "PostToolUse", "outcome": "shown", "count": 1}]
+    _patch_state(env, pid, hook_pending=pending)
+    peers = Path(env["BEAST_PEER_STATE_DIR"])
+    (peers / f".{pid}.lock").touch(mode=0o600)
+    peers.chmod(0o500)
+    try:
+        assert "db-" in _post_tool(env, cwd)
+    finally:
+        peers.chmod(0o700)
+    assert "hook_report" not in log.read_text()
+    assert _pending(env, pid) == {("PostToolUse", "shown"): 1}
+
+
 def test_installer_refuses_unmanaged_kiro_hooks_file(tmp_path: Path) -> None:
     home = tmp_path / "home"
     (home / ".kiro" / "hooks").mkdir(parents=True)
