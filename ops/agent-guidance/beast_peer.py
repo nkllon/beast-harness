@@ -82,6 +82,8 @@ HOOK_BUDGET_SECONDS = _env_float("BEAST_PEER_HOOK_BUDGET_SECONDS", 20.0, 600.0) 
 OUTPUT_BUDGET_SECONDS = 2.0
 RECOVERY_BUDGET_SECONDS = 1.0
 MAX_HOOK_BELLS = 10  # shown per turn; `beast-peer inbox` lists every one
+POST_TOOL_EVENT = "PostToolUse"  # runs after every tool call: shows a doorbell once per session
+MAX_POST_TOOL_SESSIONS = 16  # sessions remembered per peer; a forgotten one is shown it again
 INBOX_LIMIT = 100  # the server's maximum, and its cap on unacked doorbells per peer
 FAIL_BACKOFF_SECONDS = 60.0  # after a failed poll, prompt hooks use the cache for this long
 MAX_BODY_BYTES = 60_000  # GitHub's comment limit is 65,536 characters
@@ -864,7 +866,14 @@ def _hook(args: argparse.Namespace) -> None:
     backing_off = 0 <= now - last_fail < FAIL_BACKOFF_SECONDS
     acked = set(_valid_ids(state.get("acked_ids")))
     cached = [b for b in _valid_bells(state.get("unread")) if b["doorbell_id"] not in acked]
-    _HOOK_CONTEXT.update(peer_id=peer_id, state=state, loaded_lease=loaded_lease, bells=cached)
+    # After a tool call, leave out what this session was already shown after an earlier one.
+    # Without a session id, sessions sharing this peer can't be told apart: repeat instead.
+    once_for = conversation_id if EVENT_NAME_OVERRIDE == POST_TOOL_EVENT else ""
+    seen = set(_post_tool_shown(state).get(once_for, [])) if once_for else set()
+    cached = [b for b in cached if b["doorbell_id"] not in seen]
+    _HOOK_CONTEXT.update(
+        peer_id=peer_id, state=state, loaded_lease=loaded_lease, bells=cached, once_for=once_for
+    )
 
     if args.event == "prompt" and (backing_off or (fresh and state.get("lease_id"))):
         bells = cached
@@ -874,7 +883,7 @@ def _hook(args: argparse.Namespace) -> None:
                 sent_at = time.time()
                 bells = poll_inbox(mcp, state)
                 read_at = time.time()
-                _HOOK_CONTEXT["bells"] = [b for b in bells if b["doorbell_id"] not in acked]
+                _HOOK_CONTEXT["bells"] = [b for b in bells if b["doorbell_id"] not in acked | seen]
         except Exception as exc:
             _note_failure(peer_id, state, loaded_lease)
             # Offline: still show doorbells the agent already had (they stay until acked),
@@ -886,6 +895,7 @@ def _hook(args: argparse.Namespace) -> None:
             if cached:
                 parts.append(render_doorbells(peer_id, cached))
             _emit(args.format, args.event, "\n".join(parts))
+            _HOOK_CONTEXT["shown"] = [b["doorbell_id"] for b in cached[:MAX_HOOK_BELLS]]
             return
         try:
             with _locked(peer_id):
@@ -915,7 +925,7 @@ def _hook(args: argparse.Namespace) -> None:
         except (PeerCliError, OSError):
             pass  # still show this turn's doorbells; the next prompt polls again
 
-    bells = [b for b in bells if b["doorbell_id"] not in acked]
+    bells = [b for b in bells if b["doorbell_id"] not in acked | seen]
     parts = [render_doorbells(peer_id, bells)] if bells else []
     if args.event == "session-start":
         if not bells:
@@ -992,7 +1002,13 @@ def cmd_hook(args: argparse.Namespace) -> int:
         if _HOOK_CONTEXT.get("flushed") and ctx.get("shown"):
             # Only doorbells that reached the agent count as shown: otherwise the watcher
             # would treat an undelivered one as seen. Losing this record costs a duplicate.
-            _run_bounded(RECOVERY_BUDGET_SECONDS, _record_shown, ctx["peer_id"], ctx["shown"])
+            _run_bounded(
+                RECOVERY_BUDGET_SECONDS,
+                _record_shown,
+                ctx["peer_id"],
+                ctx["shown"],
+                ctx.get("once_for", ""),
+            )
         if timed_out and ctx:  # so later prompts back off
             _run_bounded(
                 RECOVERY_BUDGET_SECONDS,
@@ -1273,14 +1289,40 @@ def _shown(state: dict[str, Any], ids: list[str]) -> None:
     state["shown_ids"] = list(dict.fromkeys(reversed(merged)))[:500][::-1]
 
 
-def _record_shown(peer_id: str, ids: list[str]) -> None:
-    """Best effort: a lost record costs a duplicate wake-up, never a missed doorbell."""
+def _post_tool_shown(state: dict[str, Any]) -> dict[str, list[str]]:
+    """Session id -> doorbells a PostToolUse hook already showed that session.
+
+    Per session, unlike shown_ids: sessions sharing a peer must each be shown a doorbell.
+    A damaged record reads as empty, so the doorbell is shown again, never hidden.
+    """
+    raw = state.get("post_tool_shown")
+    return {
+        e["session"]: _valid_ids(e.get("ids"))
+        for e in (raw if isinstance(raw, list) else [])
+        if isinstance(e, dict) and isinstance(e.get("session"), str)
+    }
+
+
+def _record_shown(peer_id: str, ids: list[str], once_for: str = "") -> None:
+    """Best effort: a lost record costs a duplicate, never a missed doorbell.
+
+    ``once_for`` is the session a PostToolUse hook showed them to, else empty.
+    """
     with contextlib.suppress(Exception), _locked(peer_id, timeout=0.5):
         latest = load_state(peer_id)
         before = _valid_ids(latest.get("shown_ids"))
         if latest:
             _shown(latest, ids)
-            if latest["shown_ids"] != before:  # prompts re-show the same ones every turn
+            changed = latest["shown_ids"] != before  # prompts re-show the same ones every turn
+            if once_for:
+                sessions = _post_tool_shown(latest)
+                merged = dict.fromkeys(sessions.pop(once_for, []) + ids)
+                sessions[once_for] = list(merged)[-500:]  # the server caps unacked ones at 100
+                latest["post_tool_shown"] = [  # a list: most recent last, oldest forgotten
+                    {"session": k, "ids": v} for k, v in sessions.items()
+                ][-MAX_POST_TOOL_SESSIONS:]
+                changed = True
+            if changed:
                 save_state(peer_id, latest)
 
 

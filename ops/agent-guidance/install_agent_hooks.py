@@ -21,12 +21,13 @@ With --kiro (opt in, because Kiro CLI hooks live in an agent config):
   ~/.kiro/agents/beast-default.json            managed agent with agentSpawn/userPromptSubmit
                                                hooks (refuses to overwrite an unmanaged file)
   kiro-cli settings chat.defaultAgent          beast-default, only if unset or kiro_default
-With --kiro-hooks (opt in; Kiro CLI V3 reads ~/.kiro/hooks; IDE delivery unverified):
+With --kiro-hooks (opt in; read by Kiro CLI V3 and the Kiro IDE):
   ~/.kiro/hooks/beast-doorbells.json           SessionStart + UserPromptSubmit + PostToolUse
                                                command hooks (refuses to overwrite an unmanaged
                                                file). PostToolUse is what reaches a Kiro session
-                                               mid-task: after each tool call it surfaces any
-                                               unread doorbell (polling the server at most every
+                                               mid-task: after a tool call it surfaces each
+                                               unread doorbell once per session (polling the
+                                               server at most every
                                                KIRO_POST_TOOL_POLL_SECONDS). With --kiro too, CLI
                                                sessions on beast-default see start/prompt
                                                doorbells twice; --kiro-hooks-mid-task-only
@@ -95,7 +96,8 @@ def _kiro_hooks_change(*, mid_task_only: bool = False) -> tuple[Path, str | None
         try:
             current = json.loads(before)
             hooks = current["hooks"]
-            managed = bool(hooks) and all(
+            # An empty list holds no hook of anyone's to protect.
+            managed = isinstance(hooks, list) and all(
                 isinstance(h, dict) and KIRO_MANAGED in str(h.get("description", "")) for h in hooks
             )
         except (json.JSONDecodeError, KeyError, TypeError):
