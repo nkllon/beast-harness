@@ -687,3 +687,133 @@ async def test_waiting_watchers_are_visible_in_metrics(tmp_path: Path) -> None:
     assert 'beast_harness_peer_inbox_waiters{peer="codex-eudorus"}' not in (
         render_prometheus_metrics()
     )
+
+
+def _hook_series(registry: PeerRegistry) -> dict[str, int]:
+    """Non-zero hook counters, as rendered for Prometheus."""
+    lines = [ln for ln in registry.prometheus_lines() if ln.startswith("beast_harness_peer_hook_")]
+    return {k: int(v) for k, v in (ln.rsplit(" ", 1) for ln in lines) if v != "0"}
+
+
+def _entry(count: Any = 1, trigger: Any = "PostToolUse", outcome: Any = "shown") -> dict[str, Any]:
+    return {"trigger": trigger, "outcome": outcome, "count": count}
+
+
+SHOWN = "beast_harness_peer_hook_doorbells_shown_total"
+FAILED = "beast_harness_peer_hook_failures_total"
+
+
+def test_hook_report_counts_by_family_trigger_and_outcome(registry: PeerRegistry) -> None:
+    _pair(registry)
+    # Two sessions sharing one peer each show the same doorbell: that is two showings.
+    for _ in range(2):
+        registry.record_hook_report(peer_id="codex-eudorus", report=[_entry()])
+    registry.record_hook_report(
+        peer_id="codex-eudorus",
+        report=[_entry(3, outcome="timed_out"), _entry(4, trigger="secret-looking-trigger")],
+    )
+    assert _hook_series(registry) == {
+        f'{SHOWN}{{family="codex",trigger="PostToolUse",to_peer="codex-eudorus"}}': 2,
+        f'{SHOWN}{{family="codex",trigger="other",to_peer="codex-eudorus"}}': 4,
+        f'{FAILED}{{family="codex",trigger="PostToolUse",reason="timed_out"}}': 3,
+    }
+
+
+def test_hook_failure_series_start_at_zero(registry: PeerRegistry) -> None:
+    """increase() can't see the first failure of a series that didn't exist before it."""
+    text = "\n".join(registry.prometheus_lines())
+    assert f'{FAILED}{{family="kiro",trigger="PostToolUse",reason="server_call_failed"}} 0' in text
+
+
+@pytest.mark.parametrize(
+    "report",
+    [
+        None,
+        "x",
+        {"trigger": "PostToolUse"},
+        [],
+        [None, 5, []],
+        [_entry(0), _entry(-1), _entry(10_001), _entry(True), _entry(1.0), _entry("1")],
+        [_entry(outcome="db-0000000000000001"), _entry(outcome=["shown"]), _entry(trigger=7)],
+        [_entry()] * 21,
+    ],
+)
+def test_bad_hook_reports_are_dropped(registry: PeerRegistry, report: Any) -> None:
+    _pair(registry)
+    assert registry.record_hook_report(peer_id="codex-eudorus", report=report)["entries"] == []
+    assert _hook_series(registry) == {}
+
+
+def test_hook_shown_counts_are_pruned_with_their_peer(
+    registry: PeerRegistry, clock: _Clock
+) -> None:
+    registry.register(peer_id="claude-tmp", family="claude-code", ttl_seconds=60)
+    registry.record_hook_report(
+        peer_id="claude-tmp", report=[_entry(), _entry(outcome="output_failed")]
+    )
+    clock.now += 31 * 86_400
+    registry.register(peer_id="claude-tmp", family="kiro")
+    assert _hook_series(registry) == {
+        f'{FAILED}{{family="claude-code",trigger="PostToolUse",reason="output_failed"}}': 1
+    }
+
+
+@pytest.mark.asyncio
+async def test_peer_inbox_carries_a_hook_report_and_traces_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from beast_harness import telemetry
+
+    spans: list[dict[str, Any]] = []
+    monkeypatch.setenv("BEAST_HARNESS_OTLP_ENDPOINT", "http://127.0.0.1:1/v1/traces")
+    monkeypatch.setattr(telemetry._OTLP_EXPORTER, "enqueue", lambda _e, _s, sp: spans.append(sp))
+    registry = PeerRegistry(tmp_path / "peers.sqlite3")
+    mcp = build_mcp_server(_substrate(tmp_path, registry))
+    a, b = _pair(registry)
+    registry.notify(
+        from_peer="claude-coordinator",
+        from_lease_id=a["lease_id"],
+        to_peer="codex-eudorus",
+        url=COMMENT,
+        note="NOTE-SENTINEL",
+    )
+    base = {"peer_id": "codex-eudorus", "lease_id": b["lease_id"]}
+
+    async def inbox(**extra: Any) -> dict[str, Any]:
+        return _json(await mcp.call_tool("peer_inbox", {**base, **extra}))
+
+    # An ordinary read says nothing about reports and makes no span.
+    body = await inbox()
+    assert body["ok"] and "hook_report_accepted" not in body and spans == []
+
+    # A report without a valid lease is not counted.
+    assert (await inbox(lease_id="wrong", hook_report=[_entry()]))["ok"] is False
+    assert _hook_series(registry) == {} and spans == []
+
+    # Bad content: still an ordinary reply, accepted so the hook forgets it, and no span.
+    for bad in ("x", {"a": 1}, [_entry("x")], 7):
+        body = await inbox(hook_report=bad)
+        assert body["ok"] and body["hook_report_accepted"] is True, bad
+        assert len(body["doorbells"]) == 1
+    assert _hook_series(registry) == {} and spans == []
+
+    # Counted once, also by a long-poll, which reads the inbox more than once.
+    report = [_entry(2), _entry(1, outcome="timed_out")]
+    for extra in ({}, {"wait_seconds": 1, "ignore_doorbell_ids": []}):
+        assert (await inbox(hook_report=report, **extra))["hook_report_accepted"] is True
+    assert sorted(_hook_series(registry).values()) == [2, 4]
+    assert [s["name"] for s in spans] == ["peer_hook_report"] * 2
+    attrs = {a["key"]: a["value"] for a in spans[0]["attributes"]}
+    assert set(attrs) == {"family", "doorbells_shown", "hook_failures"}
+    assert len(spans[0]["events"]) == 2
+    traced = json.dumps(spans)
+    for private in ("NOTE-SENTINEL", COMMENT, "codex-eudorus", b["lease_id"], "db-"):
+        assert private not in traced
+
+    # Recording fails: the read still succeeds and the hook is told to keep its counts.
+    def boom(**_kw: Any) -> None:
+        raise RuntimeError("disk full")
+
+    monkeypatch.setattr(registry, "record_hook_report", boom)
+    body = await inbox(hook_report=report)
+    assert body["ok"] and body["hook_report_accepted"] is False and len(body["doorbells"]) == 1
