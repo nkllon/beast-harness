@@ -78,6 +78,9 @@ DEFAULT_MCP_CMD = str(_PROXY) if _PROXY else "beast-harness-mcp-proxy"
 # Capped well below the server's lease TTL: prompt hooks inside the window renew nothing.
 POLL_INTERVAL_SECONDS = _env_float("BEAST_PEER_POLL_SECONDS", 60.0, 600.0)
 CALL_TIMEOUT_SECONDS = _env_float("BEAST_PEER_TIMEOUT_SECONDS", 15.0, 600.0)
+# A ring keeps trying an unreachable server this long, so a deploy does not lose it (#38).
+RING_RETRY_SECONDS = _env_float("BEAST_PEER_RING_RETRY_SECONDS", 60.0, 600.0)
+RING_RETRY_INTERVAL_SECONDS = _env_float("BEAST_PEER_RING_RETRY_INTERVAL_SECONDS", 2.0, 60.0) or 2.0
 # Hard wall-clock budget for one hook run. Installed hooks have a 30 s timeout and never set
 # this; the override exists only so tests can start a cold local server on a slow disk.
 HOOK_BUDGET_SECONDS = _env_float("BEAST_PEER_HOOK_BUDGET_SECONDS", 20.0, 600.0) or 20.0
@@ -89,7 +92,7 @@ MAX_POST_TOOL_SESSIONS = 16  # sessions remembered per peer; a forgotten one is 
 # Counts of what hooks showed or failed to show wait in the peer's state file and go out with
 # the next inbox read (#34): trigger, outcome and number only, within the server's limits.
 HOOK_TRIGGERS = ("SessionStart", "UserPromptSubmit", "BeforeAgent", POST_TOOL_EVENT, "other")
-HOOK_OUTCOMES = ("shown", "server_call_failed", "timed_out", "output_failed")
+HOOK_OUTCOMES = ("shown", "server_call_failed", "timed_out", "output_failed", "ring_failed")
 MAX_HOOK_COUNT = 10_000
 INBOX_LIMIT = 100  # the server's maximum, and its cap on unacked doorbells per peer
 FAIL_BACKOFF_SECONDS = 60.0  # after a failed poll, prompt hooks use the cache for this long
@@ -145,7 +148,36 @@ PEER_ID_RULE = "bad peer id: it must match [a-z0-9][a-z0-9._-]{1,62}"
 
 
 class PeerCliError(RuntimeError):
-    pass
+    """A failure with a safe message. ``kind`` names a reply failure in fixed words (#38)."""
+
+    def __init__(self, message: str, kind: str | None = None) -> None:
+        super().__init__(message)
+        self.kind = kind
+
+
+# What a failed call is called. Fixed words only: the reply itself is never printed, because
+# it could quote a credential. Only an unreachable server is worth retrying.
+MSG_UNREACHABLE = "beast-harness is unreachable"
+MSG_CREDENTIAL = "beast-harness refused the credential"
+MSG_TOOL = "beast-harness refused the tool call"
+_CREDENTIAL_HINTS = (
+    "401", "403", "unauthor", "forbidden", "credential", "bearer", "token", "authenticat",
+)  # fmt: skip
+_UNREACHABLE_HINTS = (
+    "connect", "refused", "unreachable", "timed out", "timeout", "disconnect", "reset by",
+    "name or service", "nodename", "resolve", "502", "503", "504", "bad gateway",
+    "unavailable", "network", "eof", "broken pipe",
+)  # fmt: skip
+
+
+def classify_failure(text: str) -> PeerCliError:
+    """Name the kind of failure behind a reply that was an error or not JSON."""
+    low = text.lower()
+    if any(h in low for h in _CREDENTIAL_HINTS):
+        return PeerCliError(MSG_CREDENTIAL, "credential")
+    if any(h in low for h in _UNREACHABLE_HINTS):
+        return PeerCliError(MSG_UNREACHABLE, "unreachable")
+    return PeerCliError(MSG_TOOL, "tool")
 
 
 class HookBudgetExceeded(BaseException):
@@ -293,7 +325,7 @@ class StdioMcp:
     def _remaining(self) -> float:
         remaining = self._deadline - time.monotonic()
         if remaining <= 0:
-            raise PeerCliError("beast-harness did not answer in time")
+            raise PeerCliError("beast-harness did not answer in time", "unreachable")
         return remaining
 
     def _send(self, msg: dict[str, Any]) -> None:
@@ -303,11 +335,11 @@ class StdioMcp:
         while data:
             _, writable, _ = select.select([], [fd], [], self._remaining())
             if not writable:
-                raise PeerCliError("beast-harness did not answer in time")
+                raise PeerCliError("beast-harness did not answer in time", "unreachable")
             try:
                 data = data[os.write(fd, data) :]
             except BrokenPipeError as exc:
-                raise PeerCliError("beast-harness proxy exited") from exc
+                raise PeerCliError("beast-harness proxy exited", "unreachable") from exc
 
     def _readline(self) -> bytes:
         assert self._proc.stdout is not None
@@ -315,10 +347,10 @@ class StdioMcp:
         while b"\n" not in self._buf:
             readable, _, _ = select.select([fd], [], [], self._remaining())
             if not readable:
-                raise PeerCliError("beast-harness did not answer in time")
+                raise PeerCliError("beast-harness did not answer in time", "unreachable")
             chunk = os.read(fd, 65536)
             if not chunk:
-                raise PeerCliError("beast-harness proxy exited")
+                raise PeerCliError("beast-harness proxy exited", "unreachable")
             self._buf += chunk
             if len(self._buf) > 8 * 1024 * 1024:
                 raise PeerCliError("beast-harness reply too large")
@@ -338,18 +370,23 @@ class StdioMcp:
                 continue  # notifications / server requests are ignored
             if "error" in msg:
                 err = msg["error"] if isinstance(msg["error"], dict) else {}
-                raise PeerCliError(f"MCP error: {_one_line(err.get('message', ''))}")
+                raise PeerCliError(f"MCP error: {_one_line(err.get('message', ''))}", "tool")
             return msg.get("result")
 
     def call(self, tool: str, args: dict[str, Any]) -> dict[str, Any]:
         result = self._request("tools/call", {"name": tool, "arguments": args}) or {}
         payload: Any = result.get("structuredContent") if isinstance(result, dict) else None
-        if payload is None and isinstance(result, dict):
+        texts: list[str] = []
+        if isinstance(result, dict):
             texts = [
                 c.get("text", "")
                 for c in result.get("content") or []
                 if isinstance(c, dict) and c.get("type") == "text"
             ]
+        if isinstance(result, dict) and result.get("isError") is True:
+            # The proxy or the server said so in plain text. Name the kind, never the text.
+            raise classify_failure(" ".join(t for t in texts if isinstance(t, str)))
+        if payload is None and isinstance(result, dict):
             payload = texts[0] if texts else "{}"
         if isinstance(payload, dict) and isinstance(payload.get("result"), str):
             payload = payload["result"]
@@ -357,7 +394,7 @@ class StdioMcp:
             try:
                 payload = json.loads(payload)
             except json.JSONDecodeError as exc:
-                raise PeerCliError(f"unexpected {tool} reply") from exc
+                raise classify_failure(payload) from exc
         if not isinstance(payload, dict):
             raise PeerCliError(f"unexpected {tool} reply")
         return payload
@@ -1283,6 +1320,62 @@ def post_comment(issue: str, body: str, peer_id: str) -> str:
     )
 
 
+def _ring_failure_words(exc: BaseException) -> str:
+    """Fixed words for why a ring failed. Never the reply: it could quote a credential."""
+    if isinstance(exc, PeerCliError):
+        if exc.kind in {"unreachable", "credential", "tool"}:
+            return str(exc)
+        text = str(exc)
+        if text in _WATCH_SAFE_ERRORS or text.startswith("cannot start beast-harness proxy"):
+            return text.split(":")[0]
+        # An ok:false answer from a peer tool, a lock or a lease problem: the server answered.
+        return MSG_TOOL
+    return _watch_diag(exc)
+
+
+def _who_was_notified(rung: list[str], missed: list[str]) -> str:
+    if not rung:
+        return "Nobody was notified."
+    return f"Notified: {', '.join(rung)}. Not notified: {', '.join(missed)}."
+
+
+def _note_ring_failed(state: dict[str, Any], count: int) -> None:
+    """Count the undelivered rings; they reach Prometheus with the next hook report."""
+    if count < 1:
+        return
+    pid = state["peer_id"]
+    with contextlib.suppress(Exception), _locked(pid, timeout=0.5):
+        latest = load_state(pid) or dict(state)
+        _add_pending(latest, [{"trigger": "other", "outcome": "ring_failed", "count": count}])
+        save_state(pid, latest)
+
+
+def _ring_with_retry(
+    state: dict[str, Any], to: str, url: str, note: str, deadline: float
+) -> dict[str, Any]:
+    """Ring one peer, trying an unreachable server again until the deadline.
+
+    Safe to repeat: the server answers a repeat of the same sender, recipient and comment
+    with the doorbell it already made (deduplicated), so a lost reply never rings twice.
+    """
+    while True:
+        try:
+            with _mcp() as mcp:
+                return _with_lease(
+                    mcp,
+                    state,
+                    "peer_notify",
+                    {"from_peer": state["peer_id"], "to": to, "url": url, "note": note},
+                )
+        except PeerCliError as exc:
+            if (
+                exc.kind != "unreachable"
+                or time.monotonic() + RING_RETRY_INTERVAL_SECONDS > deadline
+            ):
+                raise
+        time.sleep(RING_RETRY_INTERVAL_SECONDS)
+
+
 def cmd_ring(args: argparse.Namespace) -> int:
     for to in args.to:
         if not PEER_ID_RE.fullmatch(to):
@@ -1321,28 +1414,26 @@ def cmd_ring(args: argparse.Namespace) -> int:
                 f"--issue must look like owner/repo#123 with owner in {', '.join(ALLOWED_OWNERS)}"
             )
         url = post_comment(args.issue, body, state["peer_id"])
-    results = []
+    results: list[dict[str, Any]] = []
+    deadline = time.monotonic() + RING_RETRY_SECONDS
     try:
-        with _mcp() as mcp:
-            for to in args.to:
-                reply = _with_lease(
-                    mcp,
-                    state,
-                    "peer_notify",
-                    {"from_peer": state["peer_id"], "to": to, "url": url, "note": note},
-                )
-                results.append(
-                    {
-                        "to": to,
-                        "doorbell_id": reply["doorbell_id"],
-                        "recipient_live": reply.get("recipient_live"),
-                    }
-                )
+        for to in args.to:
+            reply = _ring_with_retry(state, to, url, note, deadline)
+            results.append(
+                {
+                    "to": to,
+                    "doorbell_id": reply["doorbell_id"],
+                    "recipient_live": reply.get("recipient_live"),
+                }
+            )
     except Exception as exc:
+        rung = [r["to"] for r in results]
+        missed = [t for t in args.to if t not in rung]
+        _note_ring_failed(state, len(missed))
         raise PeerCliError(
-            f"{_one_line(exc, 200)}. The comment is at {url}; "
-            f"rung so far: {[r['to'] for r in results]}. "
-            "Retry with beast-peer ring --url <that url> (no duplicate comment)."
+            f"{_ring_failure_words(exc)}. {_who_was_notified(rung, missed)} "
+            f"The comment is at {url}. Retry with: beast-peer ring --as {state['peer_id']} "
+            f"--url {url} " + " ".join(f"--to {t}" for t in missed)
         ) from exc
     print(json.dumps({"comment_url": url, "from_peer": state["peer_id"], "rung": results}))
     return 0
@@ -1563,6 +1654,9 @@ def _watch_poll(
 
 
 _WATCH_SAFE_ERRORS = (
+    MSG_UNREACHABLE,
+    MSG_CREDENTIAL,
+    MSG_TOOL,
     "beast-harness did not answer in time",
     "beast-harness proxy exited",
     "beast-harness reply too large",

@@ -427,7 +427,7 @@ async def test_discover_survives_peer_store_failure(tmp_path: Path) -> None:
         METRICS.unregister_collector("interactive_peers")
 
 
-def test_dedup_is_per_sender_generation(registry: PeerRegistry) -> None:
+def test_a_repeat_ring_after_re_registering_is_not_a_second_bell(registry: PeerRegistry) -> None:
     a, _ = _pair(registry)
     first = registry.notify(
         from_peer="claude-coordinator",
@@ -442,7 +442,8 @@ def test_dedup_is_per_sender_generation(registry: PeerRegistry) -> None:
         to_peer="codex-eudorus",
         url=ISSUE,
     )
-    assert second["deduplicated"] is False and second["doorbell_id"] != first["doorbell_id"]
+    # A retry after a lost reply may carry a new lease: it must find the first doorbell (#38).
+    assert second["deduplicated"] is True and second["doorbell_id"] == first["doorbell_id"]
 
 
 def test_reclaimed_id_starts_clean(registry: PeerRegistry, clock: _Clock) -> None:
@@ -735,7 +736,7 @@ def test_hook_failure_series_start_at_zero(registry: PeerRegistry) -> None:
         [None, 5, []],
         [_entry(0), _entry(-1), _entry(10_001), _entry(True), _entry(1.0), _entry("1")],
         [_entry(outcome="db-0000000000000001"), _entry(outcome=["shown"]), _entry(trigger=7)],
-        [_entry()] * 21,
+        [_entry()] * 26,
     ],
 )
 def test_bad_hook_reports_are_dropped(registry: PeerRegistry, report: Any) -> None:

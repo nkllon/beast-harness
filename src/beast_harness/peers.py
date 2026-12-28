@@ -54,8 +54,8 @@ PEER_FAMILIES: frozenset[str] = frozenset({"claude-code", "codex", "antigravity"
 # What a doorbell hook may report with its next peer_inbox read (#34): counts only.
 HOOK_TRIGGERS = ("SessionStart", "UserPromptSubmit", "BeforeAgent", "PostToolUse", "other")
 HOOK_SHOWN = "shown"
-HOOK_FAILURE_REASONS = ("server_call_failed", "timed_out", "output_failed")
-MAX_HOOK_REPORT_ENTRIES = 20
+HOOK_FAILURE_REASONS = ("server_call_failed", "timed_out", "output_failed", "ring_failed")
+MAX_HOOK_REPORT_ENTRIES = 25  # every trigger with every outcome
 MAX_HOOK_REPORT_COUNT = 10_000
 DOORBELL_URL_RE = re.compile(
     r"^https://github\.com/(?:energration|nkllon)/(?!\.{1,2}/)[A-Za-z0-9._-]{1,100}/"
@@ -583,8 +583,8 @@ class PeerRegistry:
                 raise PeerError(f"Unknown peer {recipient!r}; harness_discover lists live_peers.")
             existing = conn.execute(
                 "SELECT doorbell_id FROM harness_doorbells WHERE to_peer = ? AND from_peer = ? "
-                "AND from_lease_generation = ? AND url = ? AND acked_at IS NULL",
-                (recipient, sender, int(srow["lease_generation"]), clean_url),
+                "AND url = ? AND acked_at IS NULL",
+                (recipient, sender, clean_url),
             ).fetchone()
             if existing is not None:
                 return {
