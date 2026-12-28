@@ -873,6 +873,19 @@ def _read_hook_stdin() -> dict[str, Any]:
     return payload if isinstance(payload, dict) else {}
 
 
+def _record_move(peer_id: str, family: str, real: str) -> None:
+    """Save a peer's new directory at once, even when this hook run asks the server nothing.
+
+    A command without ``--as`` finds its peer by directory, so a stale one could make it act
+    as another chat that is registered there.
+    """
+    with contextlib.suppress(PeerCliError, OSError), _locked(peer_id):
+        latest = load_state(peer_id)
+        if latest.get("lease_id") and latest.get("family") == family:
+            latest["cwd"] = real
+            save_state(peer_id, latest)
+
+
 def _hook(args: argparse.Namespace) -> None:
     global EVENT_NAME_OVERRIDE
     EVENT_NAME_OVERRIDE = args.event_name or ""
@@ -930,6 +943,8 @@ def _hook(args: argparse.Namespace) -> None:
             )
         return
     loaded_lease = state.get("lease_id")
+    if loaded_lease and state.get("cwd") != real:
+        _record_move(peer_id, args.family, real)
     state.update({"peer_id": peer_id, "family": args.family, "cwd": real})
     if conversation_id:
         state["conversation_id"] = conversation_id

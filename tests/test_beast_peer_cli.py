@@ -2300,6 +2300,27 @@ def test_three_chats_in_one_folder_and_one_that_moves(env: dict[str, str], tmp_p
     assert chats["two"] in out and bell in out
 
 
+def test_a_move_between_polls_never_acts_as_the_chat_already_there(
+    env: dict[str, str], tmp_path: Path
+) -> None:
+    """The prompt hook asks the server nothing within the poll interval; the move still counts."""
+    env["BEAST_PEER_POLL_SECONDS"] = "600"
+    first, second, empty = tmp_path / "first", tmp_path / "second", tmp_path / "empty"
+    for folder in (first, second, empty):
+        folder.mkdir()
+    mover = _peer_id("claude-code", first, "mover")
+    _start(env, first, "mover")
+    _start(env, second, "resident")
+    ring = ["ring", "--to", _peer_id("claude-code", second, "resident"), "--url", COMMENT]
+
+    _start(env, empty, "mover", "prompt")
+    assert json.loads(_run(env, ring, cwd=empty).stdout)["from_peer"] == mover
+
+    _start(env, second, "mover", "prompt")
+    refused = _run(env, ring, cwd=second, ok=False)
+    assert refused.returncode != 0 and "pass --as" in refused.stderr
+
+
 def _post_tool(env: dict[str, str], cwd: Path, session: str | None = "s") -> str:
     """One PostToolUse hook run; it must always exit 0 with a clean stderr."""
     payload = {"cwd": str(cwd)} | ({"session_id": session} if session else {})
