@@ -41,7 +41,11 @@ class FakeHarness:
     """Just enough of the server: leases, and peer_notify with the real dedup rule."""
 
     def __init__(self) -> None:
-        self.mode = "ok"  # ok | drop_first_reply | credential | tool_error
+        self.mode = (
+            "ok"  # ok | drop_first_reply | credential | tool_error | misleading | no_code ...
+        )
+        self.drop_all = False
+        self.reject_to: set[str] = set()
         self.bells: dict[tuple[str, str, str], str] = {}
         self.notify_calls = 0
         self.dropped = False
@@ -52,6 +56,8 @@ class FakeHarness:
             return {"ok": True, "lease_id": "lease-1", "lease_generation": 1}
         if tool != "peer_notify":
             return {"ok": False, "message": "unexpected tool"}
+        if args["to"] in self.reject_to:
+            return {"tool_error": "Unknown peer"}
         with self.lock:
             self.notify_calls += 1
             key = (args["from_peer"], args["to"], args["url"])
@@ -79,9 +85,28 @@ def _serve(fake: FakeHarness, port: int) -> ThreadingHTTPServer:
                 return
             if fake.mode == "tool_error":
                 reply: dict[str, Any] = {"tool_error": f"Unknown tool: {MARKER}"}
+            elif fake.mode == "misleading":  # words that look like other kinds of failure
+                reply = {"tool_error": f"Unknown peer 'x-token-audit' x-40312345 {MARKER}"}
+            elif fake.mode == "no_code":
+                reply = {"tool_error": f"connection refused 401 {MARKER}", "no_code": True}
+            elif fake.mode == "rpc_error":
+                reply = {"rpc_error": {"message": f"bad bearer {SECRET} {MARKER}"}}
+            elif fake.mode == "rpc_error_coded":
+                reply = {
+                    "rpc_error": {
+                        "message": SECRET,
+                        "data": {"beast_harness_failure": "credential"},
+                    }
+                }
             else:
                 reply = fake.handle(body["tool"], body["arguments"])
-                if fake.mode == "drop_first_reply" and body["tool"] == "peer_notify":
+                if body["tool"] == "peer_notify" and body["arguments"]["to"] in fake.reject_to:
+                    reply = {"tool_error": f"Unknown peer {MARKER}"}
+                elif fake.drop_all and body["tool"] == "peer_notify":
+                    fake.handle("peer_notify", body["arguments"])  # taken, then the reply is lost
+                    self.connection.close()
+                    return
+                elif fake.mode == "drop_first_reply" and body["tool"] == "peer_notify":
                     if not fake.dropped:
                         fake.dropped = True
                         self.connection.close()  # the server took the ring; the reply is lost
@@ -290,7 +315,8 @@ def test_a_partial_failure_says_who_was_and_was_not_notified(
     finally:
         server.server_close()
     assert proc.returncode != 0
-    assert f"Notified: {TARGET}. Not notified: claude-other-00000003." in proc.stderr
+    assert f"Notified: {TARGET}." in proc.stderr
+    assert "Not notified: claude-other-00000003" in proc.stderr
     assert "Nobody was notified" not in proc.stderr
     assert {"trigger": "other", "outcome": "ring_failed", "count": 1} in _pending(env)
 
@@ -301,15 +327,106 @@ def test_the_watcher_prints_the_same_fixed_words() -> None:
 
 
 @pytest.mark.parametrize(
-    ("text", "kind"),
+    ("carrier", "kind"),
     [
-        ("All connection attempts failed", "unreachable"),
-        ("Server disconnected without sending a response.", "unreachable"),
-        ("Client error '401 Unauthorized' for url 'x'", "credential"),
-        ("Unknown tool: peer_notify", "tool"),
-        ("", "tool"),
+        ({"beast_harness_failure": "unreachable"}, "unreachable"),
+        ({"beast_harness_failure": "lost"}, "lost"),
+        ({"beast_harness_failure": "credential"}, "credential"),
+        ({"beast_harness_failure": "tool"}, "tool"),
+        ({"beast_harness_failure": {"http_status": 401}}, "credential"),
+        ({"beast_harness_failure": {"http_status": 403}}, "credential"),
+        ({"beast_harness_failure": {"http_status": 503}}, "lost"),
+        ({"beast_harness_failure": {"http_status": 404}}, "unknown"),
+        ({"beast_harness_failure": "network token 403"}, "unknown"),
+        ({}, "unknown"),
+        (None, "unknown"),
     ],
 )
-def test_failure_kinds(text: str, kind: str) -> None:
-    err = beast_peer.classify_failure(text)
-    assert err.kind == kind and text not in str(err) or text == ""
+def test_the_kind_comes_from_the_code_and_never_from_text(carrier: Any, kind: str) -> None:
+    assert beast_peer.failure_from_code(carrier).kind == kind
+
+
+def test_a_reply_text_that_looks_like_another_failure_stays_what_the_code_says(
+    env: dict[str, str], fake: FakeHarness, tmp_path: Path
+) -> None:
+    fake.mode = "misleading"
+    server = _serve(fake, port := _free_port())
+    try:
+        started = time.monotonic()
+        proc = _ring(env, port, tmp_path)
+    finally:
+        server.shutdown()
+    assert "beast-harness refused the tool call" in proc.stderr
+    assert "Nobody was notified." in proc.stderr
+    assert MARKER not in proc.stderr and "x-token-audit" not in proc.stderr
+    assert time.monotonic() - started < 10  # a tool refusal is not retried as unreachable
+
+
+def test_a_failure_without_a_code_is_called_unknown_and_not_confirmed(
+    env: dict[str, str], fake: FakeHarness, tmp_path: Path
+) -> None:
+    fake.mode = "no_code"
+    server = _serve(fake, port := _free_port())
+    try:
+        proc = _ring(env, port, tmp_path)
+    finally:
+        server.shutdown()
+    assert "beast-harness failed for an unknown reason" in proc.stderr
+    assert f"Not confirmed: {TARGET}" in proc.stderr
+    assert "Nobody was notified" not in proc.stderr
+    assert MARKER not in proc.stderr and "refused the credential" not in proc.stderr
+
+
+def test_a_json_rpc_error_is_named_from_its_code_and_never_printed(
+    env: dict[str, str], fake: FakeHarness, tmp_path: Path
+) -> None:
+    for mode, words in (
+        ("rpc_error", "beast-harness failed for an unknown reason"),
+        ("rpc_error_coded", "beast-harness refused the credential"),
+    ):
+        fake.mode = mode
+        server = _serve(fake, port := _free_port())
+        try:
+            proc = _ring(env, port, tmp_path)
+        finally:
+            server.shutdown()
+        assert words in proc.stderr
+        assert SECRET not in proc.stderr + proc.stdout
+        assert MARKER not in proc.stderr + proc.stdout
+        assert "MCP error" not in proc.stderr
+
+
+def test_when_every_reply_is_lost_the_ring_says_not_confirmed_not_nobody(
+    env: dict[str, str], fake: FakeHarness, tmp_path: Path
+) -> None:
+    env["BEAST_PEER_RING_RETRY_SECONDS"] = "2"
+    fake.drop_all = True
+    server = _serve(fake, port := _free_port())
+    try:
+        proc = _ring(env, port, tmp_path)
+    finally:
+        server.shutdown()
+    assert proc.returncode != 0
+    assert len(fake.bells) == 1  # the server did take it, once
+    assert f"Not confirmed: {TARGET} (beast-harness did not answer in time)" in proc.stderr
+    assert "Nobody was notified" not in proc.stderr
+    assert "Not notified" not in proc.stderr
+
+
+def test_one_bad_recipient_does_not_stop_the_others(
+    env: dict[str, str], fake: FakeHarness, tmp_path: Path
+) -> None:
+    other = "claude-other-00000003"
+    third = "codex-third-00000004"
+    fake.reject_to = {TARGET}
+    server = _serve(fake, port := _free_port())
+    try:
+        proc = _ring(env, port, tmp_path, TARGET, other, third)
+    finally:
+        server.shutdown()
+    assert proc.returncode != 0
+    assert f"Notified: {other}, {third}." in proc.stderr
+    assert f"Not notified: {TARGET} (beast-harness refused the tool call)." in proc.stderr
+    assert {to for (_, to, _) in fake.bells} == {other, third}
+    assert f"--to {TARGET}" in proc.stderr and f"--to {other}" not in proc.stderr
+    assert MARKER not in proc.stderr
