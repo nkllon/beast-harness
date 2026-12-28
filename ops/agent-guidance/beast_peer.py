@@ -17,9 +17,11 @@ route around it. So nothing here depends on an agent remembering guidance:
   blocks on a server-side long-poll (no client polling) and exits, printing the doorbell,
   the moment one arrives. The agent's harness then tells it, even mid-turn.
 
-Identity: the peer id is ``<family>-<directory name>-<8 hex of the full path>``
-(or ``BEAST_PEER_ID``). Sessions of one family in one directory share that peer and
-its inbox on purpose ("the Codex agent working in eudorus").
+Identity: the peer id is ``<family>-chat-<8 hex of the conversation id>`` (or
+``BEAST_PEER_ID``). A conversation keeps it when it changes directory, is compacted or is
+resumed, and no two conversations share one. An agent whose hook gives no conversation id
+gets ``<family>-<directory name>-<8 hex of the full path>``, which is shared by every
+session of that family in that directory.
 
 Stdlib only. Talks MCP over stdio to the credential-free proxy
 (``~/.local/bin/beast-harness-mcp-proxy``); never sees or stores the bearer.
@@ -392,6 +394,13 @@ def _slug(text: str) -> str:
     return re.sub(r"[^a-z0-9._-]+", "-", text.lower()).strip("-._") or "session"
 
 
+def _conversation_digest(conversation_id: str) -> str:
+    conv = (conversation_id or "").strip()
+    if not conv:
+        return ""
+    return hashlib.sha256(b"conversation\x00" + conv.encode("utf-8", "replace")).hexdigest()
+
+
 def default_peer_id(family: str, cwd: str, conversation_id: str = "") -> str:
     override = os.environ.get("BEAST_PEER_ID", "").strip()
     if override:
@@ -402,10 +411,17 @@ def default_peer_id(family: str, cwd: str, conversation_id: str = "") -> str:
 
 
 def _computed_peer_id(family: str, cwd: str, conversation_id: str = "") -> str:
+    """One address per conversation, whatever directory it is in.
+
+    A conversation keeps its id when it changes directory, is compacted or is resumed. The
+    directory is only a label (``beast-peer peers`` shows it). Without a conversation id there
+    is nothing better than the directory, so sessions of a family there share one peer.
+    """
+    digest = _conversation_digest(conversation_id)
+    if digest:
+        return f"{FAMILY_PREFIX[family]}-chat-{digest[:8]}"
     real = os.path.realpath(cwd)
-    conv = (conversation_id or "").strip()
-    seed = os.fsencode(real) + (b"\x00" + conv.encode("utf-8") if conv else b"")
-    tag = hashlib.sha256(seed).hexdigest()[:8]
+    tag = hashlib.sha256(os.fsencode(real)).hexdigest()[:8]
     base = _slug(os.path.basename(real.rstrip("/")))[:40].rstrip("-._")
     return f"{FAMILY_PREFIX[family]}-{base}-{tag}"
 
@@ -857,6 +873,19 @@ def _read_hook_stdin() -> dict[str, Any]:
     return payload if isinstance(payload, dict) else {}
 
 
+def _record_move(peer_id: str, family: str, real: str) -> None:
+    """Save a peer's new directory at once, even when this hook run asks the server nothing.
+
+    A command without ``--as`` finds its peer by directory, so a stale one could make it act
+    as another chat that is registered there.
+    """
+    with contextlib.suppress(PeerCliError, OSError), _locked(peer_id):
+        latest = load_state(peer_id)
+        if latest.get("lease_id") and latest.get("family") == family:
+            latest["cwd"] = real
+            save_state(peer_id, latest)
+
+
 def _hook(args: argparse.Namespace) -> None:
     global EVENT_NAME_OVERRIDE
     EVENT_NAME_OVERRIDE = args.event_name or ""
@@ -881,16 +910,17 @@ def _hook(args: argparse.Namespace) -> None:
             detail = _one_line(exc) if isinstance(exc, PeerCliError) else type(exc).__name__
             _emit(args.format, args.event, f"Beast Network peer offline ({detail}).")
         return
+    # A conversation owns its peer in every directory; only without one does the directory decide.
     same_owner = (
-        state.get("cwd") in (None, real)
-        and (not conversation_id or state.get("conversation_id") in (None, "", conversation_id))
+        state.get("conversation_id") in (None, "", conversation_id)
+        if conversation_id
+        else state.get("cwd") in (None, real)
     )
     if not same_owner and not override:
         # Hash collision with another directory or conversation: fall back to a longer, distinct id.
-        seed = os.fsencode(real) + (
-            b"\x00" + conversation_id.encode("utf-8") if conversation_id else b""
-        )
-        digest = hashlib.sha256(seed).hexdigest()[:16]
+        digest = (
+            _conversation_digest(conversation_id) or hashlib.sha256(os.fsencode(real)).hexdigest()
+        )[:16]
         peer_id = f"{FAMILY_PREFIX[args.family]}-{digest}"
         try:
             with _locked(peer_id):
@@ -913,6 +943,8 @@ def _hook(args: argparse.Namespace) -> None:
             )
         return
     loaded_lease = state.get("lease_id")
+    if loaded_lease and state.get("cwd") != real:
+        _record_move(peer_id, args.family, real)
     state.update({"peer_id": peer_id, "family": args.family, "cwd": real})
     if conversation_id:
         state["conversation_id"] = conversation_id

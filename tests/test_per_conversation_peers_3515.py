@@ -49,6 +49,18 @@ def test_per_conversation_peer_id_distinct_and_stable(tmp_path: Path, monkeypatc
     assert wb_pattern.fullmatch(pid_legacy)
 
 
+def test_a_conversation_keeps_its_id_in_every_directory(tmp_path: Path, monkeypatch) -> None:
+    cli = _load_cli()
+    monkeypatch.delenv("BEAST_PEER_ID", raising=False)
+    main, worktree = tmp_path / "eudorus", tmp_path / "eudorus" / ".worktrees" / "fix"
+    worktree.mkdir(parents=True)
+    ids = {cli.default_peer_id("claude-code", str(d), "conv-1") for d in (main, worktree)}
+    assert len(ids) == 1
+    assert ids != {cli.default_peer_id("codex", str(main), "conv-1")}  # one family per id
+    # Without a conversation id the directory still decides.
+    assert cli.default_peer_id("codex", str(main)) != cli.default_peer_id("codex", str(worktree))
+
+
 def test_passive_inbox_read_does_not_refresh_or_revive_expired_lease(tmp_path: Path) -> None:
     now = [1_000_000.0]
     reg = PeerRegistry(tmp_path / "peers.db", clock=lambda: now[0])
