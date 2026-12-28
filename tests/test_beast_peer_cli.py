@@ -610,7 +610,7 @@ def test_peer_ids_do_not_collide_across_same_named_directories(
     a, b = tmp_path / "a" / "repo", tmp_path / "b" / "repo"
     a.mkdir(parents=True)
     b.mkdir(parents=True)
-    ida, idb = _peer_id("codex", a), _peer_id("codex", b)
+    ida, idb = _peer_id("codex", a, ""), _peer_id("codex", b, "")  # no conversation id
     assert ida != idb and ida.startswith("codex-repo-") and idb.startswith("codex-repo-")
 
 
@@ -2270,6 +2270,34 @@ def test_kiro_hooks_file_surfaces_a_doorbell_after_a_tool_call(
     assert run_hook("PostToolUse", tool) == ""
     _run(env, ["ack", "--as", kiro_id, bell, later], cwd=kiro_dir)
     assert run_hook("UserPromptSubmit") == ""  # quiet once acked
+
+
+def _start(env: dict[str, str], cwd: Path, session: str, event: str = "session-start") -> str:
+    args = ["hook", "--family", "claude-code", "--event", event]
+    payload = json.dumps({"cwd": str(cwd), "session_id": session})
+    return _run(env, args, cwd=cwd, stdin=payload).stdout
+
+
+def test_three_chats_in_one_folder_and_one_that_moves(env: dict[str, str], tmp_path: Path) -> None:
+    """beast-harness#41: a ring reaches only the chat it names, and follows it to a new folder."""
+    env["BEAST_PEER_POLL_SECONDS"] = "0"
+    folder, moved = tmp_path / "eudorus", tmp_path / "elsewhere"
+    folder.mkdir()
+    moved.mkdir()
+    chats = {c: _peer_id("claude-code", folder, c) for c in ("one", "two", "three")}
+    assert len(set(chats.values())) == 3
+    for chat, pid in chats.items():
+        assert pid in _start(env, folder, chat)
+    rung = _run(
+        env, ["ring", "--as", chats["one"], "--to", chats["two"], "--url", COMMENT], cwd=folder
+    )
+    bell = json.loads(rung.stdout)["rung"][0]["doorbell_id"]
+    assert bell not in _start(env, folder, "one", "prompt")
+    assert bell not in _start(env, folder, "three", "prompt")
+    # The named chat changes folder, then restarts there: same address, ring still waiting.
+    assert bell in _start(env, moved, "two", "prompt")
+    out = _start(env, moved, "two")
+    assert chats["two"] in out and bell in out
 
 
 def _post_tool(env: dict[str, str], cwd: Path, session: str | None = "s") -> str:
