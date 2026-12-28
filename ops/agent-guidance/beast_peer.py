@@ -1458,6 +1458,10 @@ def cmd_ring(args: argparse.Namespace) -> int:
     for to in args.to:  # one bad recipient never stops the rest
         try:
             reply = _ring_with_retry(state, to, url, note, deadline)
+            doorbell_id = reply.get("doorbell_id") if isinstance(reply, dict) else None
+            if not isinstance(doorbell_id, str) or not DOORBELL_ID_RE.fullmatch(doorbell_id):
+                # The server may have taken the ring, but nothing confirms it.
+                raise PeerCliError(MSG_UNKNOWN, "unknown")
         except Exception as exc:
             words = _ring_failure_words(exc)
             (unconfirmed if _may_have_reached_server(exc) else refused)[to] = words
@@ -1465,7 +1469,7 @@ def cmd_ring(args: argparse.Namespace) -> int:
         results.append(
             {
                 "to": to,
-                "doorbell_id": reply["doorbell_id"],
+                "doorbell_id": doorbell_id,
                 "recipient_live": reply.get("recipient_live"),
             }
         )

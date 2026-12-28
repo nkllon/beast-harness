@@ -46,6 +46,7 @@ class FakeHarness:
         )
         self.drop_all = False
         self.reject_to: set[str] = set()
+        self.no_id_to: set[str] = set()
         self.bells: dict[tuple[str, str, str], str] = {}
         self.notify_calls = 0
         self.dropped = False
@@ -58,6 +59,8 @@ class FakeHarness:
             return {"ok": False, "message": "unexpected tool"}
         if args["to"] in self.reject_to:
             return {"tool_error": "Unknown peer"}
+        if args["to"] in self.no_id_to:
+            return {"ok": True, "recipient_live": True}  # no doorbell_id
         with self.lock:
             self.notify_calls += 1
             key = (args["from_peer"], args["to"], args["url"])
@@ -430,3 +433,22 @@ def test_one_bad_recipient_does_not_stop_the_others(
     assert {to for (_, to, _) in fake.bells} == {other, third}
     assert f"--to {TARGET}" in proc.stderr and f"--to {other}" not in proc.stderr
     assert MARKER not in proc.stderr
+
+
+def test_a_reply_without_a_doorbell_id_is_not_confirmed_and_the_rest_are_rung(
+    env: dict[str, str], fake: FakeHarness, tmp_path: Path
+) -> None:
+    other = "claude-other-00000003"
+    third = "codex-third-00000004"
+    fake.no_id_to = {TARGET}  # the bad reply is first of three
+    server = _serve(fake, port := _free_port())
+    try:
+        proc = _ring(env, port, tmp_path, TARGET, other, third)
+    finally:
+        server.shutdown()
+    assert proc.returncode != 0
+    assert "Traceback" not in proc.stderr and "KeyError" not in proc.stderr
+    assert f"Notified: {other}, {third}." in proc.stderr
+    assert f"Not confirmed: {TARGET}" in proc.stderr
+    assert {to for (_, to, _) in fake.bells} == {other, third}
+    assert f"--to {TARGET}" in proc.stderr and f"--to {other}" not in proc.stderr
