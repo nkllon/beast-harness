@@ -265,6 +265,7 @@ def build_mcp_server(substrate: HarnessSubstrate | None = None):
             body: dict[str, Any] = {
                 "endpoints": [ep.model_dump(mode="json") for ep in eps],
                 "disabled_endpoints": active_substrate.disabled_endpoints,
+                "unknown_disabled_endpoints": active_substrate.unknown_disabled_endpoints,
             }
             registry = getattr(active_substrate, "peer_registry", None)
             body["live_peers"] = []

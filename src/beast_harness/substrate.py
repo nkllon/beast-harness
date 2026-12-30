@@ -76,28 +76,48 @@ def _supports_repo_mount(ep: EndpointDescriptor) -> bool:
     return bool(_REPO_MOUNT_CAPS.intersection(ep.capabilities))
 
 
+_DEFAULT_DISABLED_REASON = "disabled by operator"
+
+
 def parse_disabled_endpoints(raw: str | None) -> dict[str, str]:
     """Parse BEAST_HARNESS_DISABLED_ENDPOINTS into ``{endpoint_id: reason}``.
 
-    Syntax: comma-separated ``endpoint_id`` or ``endpoint_id:reason`` entries, e.g.
+    Syntax: comma-separated ``name`` or ``name:reason`` entries, for example
     ``antigravity-sdk:monthly spend cap reached,kiro-cli``.
+
+    Names are matched case-insensitively and without surrounding spaces; they are stored
+    lower-case. A hyphen is not an underscore: ``antigravity_sdk`` matches no endpoint and
+    is reported as unknown (see ``HarnessSubstrate.unknown_disabled_endpoints``).
+
+    Commas inside a reason: a comma-separated part continues the previous entry's reason
+    when the previous entry has a reason and the part's name (the text before its first
+    colon, or the whole part) contains whitespace, because an endpoint name never does.
+    ``antigravity-sdk:cap reached, back in January`` is one entry. A part whose name is a
+    single word always starts a new entry, so a typo such as ``kiro_cli`` after a reason is
+    still reported as unknown. The cost is that a reason ending in a single word after a
+    comma (``cap reached, soon``) is read as an entry named ``soon`` and reported as
+    unknown; the endpoint before it is still disabled.
     """
     result: dict[str, str] = {}
     if not raw or not raw.strip():
         return result
-    for entry in raw.split(","):
-        cleaned = entry.strip()
+    last: str | None = None
+    last_has_reason = False
+    for part in raw.split(","):
+        cleaned = part.strip()
         if not cleaned:
             continue
-        if ":" in cleaned:
-            ep_id, reason = cleaned.split(":", 1)
-            ep_id = ep_id.strip()
-            reason = reason.strip() or "disabled by operator"
-        else:
-            ep_id = cleaned
-            reason = "disabled by operator"
-        if ep_id:
-            result[ep_id] = reason
+        name, sep, reason = cleaned.partition(":")
+        name = name.strip().lower()
+        reason = reason.strip()
+        if last is not None and last_has_reason and any(ch.isspace() for ch in name):
+            result[last] = f"{result[last]}, {cleaned}"
+            continue
+        if not name:
+            continue
+        has_reason = bool(sep) and bool(reason)
+        result[name] = reason if has_reason else _DEFAULT_DISABLED_REASON
+        last, last_has_reason = name, has_reason
     return result
 
 
@@ -139,8 +159,10 @@ class HarnessSubstrate:
         # Operator-applied allowlist of local driver ids (None = every registered driver).
         # Only an operator reconcile against the active ModelOps deployment model sets it.
         self._enabled_driver_ids: frozenset[str] | None = None
+        # Everything the operator named, matched or not. Enforcement uses all of it; only
+        # names that match a local endpoint are reported as disabled (see disabled_endpoints).
         self._disabled_endpoints: dict[str, str] = {
-            str(k).strip(): (str(v).strip() or "disabled by operator")
+            str(k).strip().lower(): (str(v).strip() or _DEFAULT_DISABLED_REASON)
             for k, v in (disabled_endpoints or {}).items()
             if str(k).strip()
         }
@@ -165,6 +187,22 @@ class HarnessSubstrate:
         self._active_tracked_sessions: dict[str, str] = {}
         for drv_id in self._drivers_by_id:
             METRICS.register_endpoint(drv_id)
+        unknown = self.unknown_disabled_endpoints
+        METRICS.register_collector(
+            "unknown_disabled_endpoints",
+            lambda: [
+                "# HELP beast_harness_unknown_disabled_endpoints Names in "
+                "BEAST_HARNESS_DISABLED_ENDPOINTS that match no local endpoint (typos).",
+                "# TYPE beast_harness_unknown_disabled_endpoints gauge",
+                f"beast_harness_unknown_disabled_endpoints {len(unknown)}",
+            ],
+        )
+        if unknown:
+            logger.error(
+                "BEAST_HARNESS_DISABLED_ENDPOINTS names match no local endpoint and disable "
+                "nothing local: %s",
+                ", ".join(sorted(unknown)),
+            )
 
     async def _all_endpoints(self) -> list[EndpointDescriptor]:
         endpoints_by_id: dict[str, EndpointDescriptor] = {}
@@ -199,6 +237,9 @@ class HarnessSubstrate:
                         ep.endpoint_id,
                     )
                     continue
+                disabled_reason = self._disabled_reason_for(ep.endpoint_id)
+                if disabled_reason is not None:
+                    ep = ep.model_copy(update={"alive": False, "disabled_reason": disabled_reason})
                 normalized = self._normalize_trust_tier(ep)
                 endpoints_by_id[normalized.endpoint_id] = normalized
 
@@ -208,15 +249,40 @@ class HarnessSubstrate:
         return self._enabled_driver_ids is None or driver_id in self._enabled_driver_ids
 
     def _disabled_reason_for(self, endpoint_id: str, driver_id: str | None = None) -> str | None:
-        if endpoint_id in self._disabled_endpoints:
-            return self._disabled_endpoints[endpoint_id]
-        if driver_id is not None and driver_id in self._disabled_endpoints:
-            return self._disabled_endpoints[driver_id]
+        endpoint_key = endpoint_id.strip().lower()
+        if endpoint_key in self._disabled_endpoints:
+            return self._disabled_endpoints[endpoint_key]
+        driver_key = driver_id.strip().lower() if driver_id is not None else None
+        if driver_key is not None and driver_key in self._disabled_endpoints:
+            return self._disabled_endpoints[driver_key]
         return None
+
+    def _local_endpoint_names(self) -> set[str]:
+        """Lower-case ids of every local driver and the endpoints it announces."""
+        names: set[str] = set()
+        for drv in self._drivers_by_id.values():
+            if drv is self._beast_peer_driver:
+                continue
+            names.add(drv.driver_id.strip().lower())
+            for raw_ttl in drv.announce_capabilities_ttl():
+                for ep in parse_and_validate_capability_ttl(raw_ttl, alive=False):
+                    names.add(ep.endpoint_id.strip().lower())
+        return names
 
     @property
     def disabled_endpoints(self) -> dict[str, str]:
-        return dict(self._disabled_endpoints)
+        """Switched-off local endpoints only: names that match one and really are off."""
+        known = self._local_endpoint_names()
+        return {k: v for k, v in self._disabled_endpoints.items() if k in known}
+
+    @property
+    def unknown_disabled_endpoints(self) -> dict[str, str]:
+        """Configured names that match no local endpoint (typos, or remote peers).
+
+        Remote peer endpoints are still held back when named, but cannot be checked here.
+        """
+        known = self._local_endpoint_names()
+        return {k: v for k, v in self._disabled_endpoints.items() if k not in known}
 
     def _require_followup_driver_enabled(self, session: SessionRecord) -> None:
         endpoint_id = getattr(session, "endpoint_id", None) or session.driver_id
@@ -317,6 +383,8 @@ class HarnessSubstrate:
         candidate_pool = (
             [ep for ep in all_eps if _supports_repo_mount(ep)] if repo_url is not None else all_eps
         )
+        # A disabled endpoint is never chosen automatically, whatever only_alive says.
+        candidate_pool = [ep for ep in candidate_pool if ep.disabled_reason is None]
 
         if target_endpoint_id is not None:
             disabled_reason = self._disabled_reason_for(target_endpoint_id)
