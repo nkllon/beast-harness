@@ -13,8 +13,15 @@ from beast_harness.drivers.antigravity_driver import AntigravitySdkDriver
 from beast_harness.ledger import SessionLedger
 from beast_harness.ref_verifier import PublishedRefVerifier
 from beast_harness.secrets import EnvSecretProvider
-from beast_harness.substrate import HarnessSubstrate
-from beast_harness.types import ExecutionPosture, HarnessError, RunState
+from beast_harness.substrate import HarnessSubstrate, parse_disabled_endpoints
+from beast_harness.telemetry import METRICS, render_prometheus_metrics
+from beast_harness.types import (
+    CapabilityValidationError,
+    DiscoveryQuery,
+    ExecutionPosture,
+    HarnessError,
+    RunState,
+)
 
 
 def test_antigravity_capability_ttl_shacl_and_default_model(tmp_path: Path) -> None:
@@ -28,9 +35,22 @@ def test_antigravity_capability_ttl_shacl_and_default_model(tmp_path: Path) -> N
     assert ep.endpoint_id == "antigravity-sdk"
     assert ep.models[0].model_family == "google"
     assert ep.models[0].model_identifier == "gemini-3.8-flash"
-    assert {"background", "turn_timeout_seconds", "model", "thinking_effort"} <= set(
-        ep.facets.keys()
+    assert {
+        "background",
+        "turn_timeout_seconds",
+        "max_tool_calls",
+        "model",
+        "thinking_effort",
+    } <= set(ep.facets.keys())
+
+    cfg_default = drv.build_local_agent_config(
+        workspace_path=None,
+        posture=ExecutionPosture.OBSERVE_ONLY,
+        facets={},
+        api_key="sk-gem-test",
     )
+    assert cfg_default.model == "gemini-3.8-flash"
+    assert cfg_default.models is not None and cfg_default.models[0].name == "gemini-3.8-flash"
 
     cfg = drv.build_local_agent_config(
         workspace_path=None,
@@ -135,11 +155,12 @@ async def test_antigravity_async_lifecycle_followup_structured_and_cancel(
     assert done.answer == "AGY_INITIAL_OK"
     assert done.structured_output == {"summary": "clean", "blocking": False}
 
-    # Initial config must have absolute app_data_dir under state_root and unset default model
+    # Initial config must have absolute app_data_dir under state_root and pinned default model
     first_cfg = captured_configs[0]
     assert first_cfg.app_data_dir == str((state_root / "app_data").resolve())
     assert first_cfg.conversation_id is None
-    assert first_cfg.model is None
+    assert first_cfg.model == "gemini-3.8-flash"
+    assert done.driver_diagnostics["model"] == first_cfg.model
 
     # Follow-up must reuse real captured conversation_id and same save_dir
     fu = await substrate.send(
@@ -164,3 +185,181 @@ async def test_antigravity_async_lifecycle_followup_structured_and_cancel(
     cancelled = await substrate.cancel(sleeping.session_id)
     assert cancelled.status == RunState.CANCELLED
     assert cancel_calls["count"] >= 1
+
+
+@pytest.mark.asyncio
+async def test_antigravity_tool_call_limit_aborts_mid_tool_call_without_verdict(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from google import antigravity as agy
+
+    METRICS.reset()
+    cancel_calls = {"count": 0}
+    captured_prompts: list[str] = []
+
+    class ToolCall:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+    class _LoopingResponse:
+        @property
+        def chunks(self):
+            async def _gen():
+                for i in range(5):
+                    yield ToolCall(f"VIEW_FILE_{i}")
+
+            return _gen()
+
+        async def text(self) -> str:
+            return "PARTIAL_VERDICT_MUST_NOT_BE_RETURNED"
+
+        async def cancel(self) -> None:
+            cancel_calls["count"] += 1
+
+    class _LoopingAgent:
+        def __init__(self, *, config: Any) -> None:
+            self._config = config
+            self.conversation_id = "conv-tool-cap-1"
+
+        async def __aenter__(self) -> _LoopingAgent:
+            return self
+
+        async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+            return None
+
+        async def chat(self, prompt: str) -> _LoopingResponse:
+            captured_prompts.append(prompt)
+            return _LoopingResponse()
+
+    monkeypatch.setattr(agy, "Agent", _LoopingAgent)
+
+    drv = AntigravitySdkDriver(
+        secrets=EnvSecretProvider({"GEMINI_API_KEY": "test_gemini_key"}),
+        state_root=tmp_path / "agy_cap",
+        stop_cleanup_timeout_seconds=0.05,
+    )
+    substrate = HarnessSubstrate(
+        ledger=SessionLedger(tmp_path / "sessions.db"),
+        ref_verifier=PublishedRefVerifier(tmp_path / "worktrees"),
+        drivers=[drv],
+    )
+
+    rec = await substrate.start(
+        prompt="Review this PR.",
+        target_endpoint_id="antigravity-sdk",
+        posture=ExecutionPosture.OBSERVE_ONLY,
+        facets={"background": False, "max_tool_calls": 2},
+    )
+    assert rec.status == RunState.ERROR
+    assert rec.driver_phase == "tool_call_limit"
+    assert rec.answer is None
+    assert rec.structured_output is None
+    assert rec.error_detail is not None and "tool_call_limit" in rec.error_detail
+    assert cancel_calls["count"] >= 1
+    assert rec.driver_diagnostics["max_tool_calls"] == 2
+    assert rec.driver_diagnostics["tool_call_count"] == 3
+    assert "At most 2 tool calls" in captured_prompts[0]
+    prom = render_prometheus_metrics()
+    assert 'beast_harness_driver_tool_call_limit_total{endpoint="antigravity-sdk"} 1' in prom
+
+
+@pytest.mark.asyncio
+async def test_antigravity_tool_call_limit_survives_hanging_stop(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from google import antigravity as agy
+
+    class ToolCall:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+    class _HangingStopResponse:
+        @property
+        def chunks(self):
+            async def _gen():
+                yield ToolCall("LIST_DIR")
+                yield ToolCall("VIEW_FILE")
+
+            return _gen()
+
+        async def text(self) -> str:
+            return "NEVER"
+
+        async def cancel(self) -> None:
+            await asyncio.sleep(30)
+
+    class _HangingExitAgent:
+        def __init__(self, *, config: Any) -> None:
+            self.conversation_id = "conv-hanging-stop"
+
+        async def __aenter__(self) -> _HangingExitAgent:
+            return self
+
+        async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+            await asyncio.sleep(30)
+
+        async def chat(self, prompt: str) -> _HangingStopResponse:
+            return _HangingStopResponse()
+
+    monkeypatch.setattr(agy, "Agent", _HangingExitAgent)
+
+    drv = AntigravitySdkDriver(
+        secrets=EnvSecretProvider({"GEMINI_API_KEY": "test_gemini_key"}),
+        state_root=tmp_path / "agy_hang",
+        stop_cleanup_timeout_seconds=0.05,
+    )
+    substrate = HarnessSubstrate(
+        ledger=SessionLedger(tmp_path / "sessions.db"),
+        ref_verifier=PublishedRefVerifier(tmp_path / "worktrees"),
+        drivers=[drv],
+    )
+
+    rec = await asyncio.wait_for(
+        substrate.start(
+            prompt="Review this PR.",
+            target_endpoint_id="antigravity-sdk",
+            posture=ExecutionPosture.OBSERVE_ONLY,
+            facets={"background": False, "max_tool_calls": 1},
+        ),
+        timeout=2.0,
+    )
+    assert rec.status == RunState.ERROR
+    assert rec.driver_phase == "tool_call_limit"
+    assert rec.answer is None
+
+
+@pytest.mark.asyncio
+async def test_disabled_endpoints_discover_and_fail_closed_start(tmp_path: Path) -> None:
+    parsed = parse_disabled_endpoints("antigravity-sdk:monthly spend cap reached, kiro-cli")
+    assert parsed == {
+        "antigravity-sdk": "monthly spend cap reached",
+        "kiro-cli": "disabled by operator",
+    }
+
+    drv = AntigravitySdkDriver(
+        secrets=EnvSecretProvider({"GEMINI_API_KEY": "test_gemini_key"}),
+        state_root=tmp_path / "agy_disabled",
+    )
+    substrate = HarnessSubstrate(
+        ledger=SessionLedger(tmp_path / "sessions.db"),
+        ref_verifier=PublishedRefVerifier(tmp_path / "worktrees"),
+        drivers=[drv],
+        disabled_endpoints=parsed,
+    )
+
+    live_eps = await substrate.discover(DiscoveryQuery(only_alive=True))
+    assert all(ep.endpoint_id != "antigravity-sdk" for ep in live_eps)
+
+    all_eps = await substrate.discover(DiscoveryQuery(only_alive=False))
+    agy_ep = next(ep for ep in all_eps if ep.endpoint_id == "antigravity-sdk")
+    assert agy_ep.alive is False
+    assert agy_ep.disabled_reason == "monthly spend cap reached"
+
+    with pytest.raises(CapabilityValidationError, match="monthly spend cap reached"):
+        await substrate.start(
+            prompt="Review this PR.",
+            target_endpoint_id="antigravity-sdk",
+            posture=ExecutionPosture.OBSERVE_ONLY,
+        )

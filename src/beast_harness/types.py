@@ -210,6 +210,7 @@ class EndpointDescriptor(BaseModel):
     cost_tier: CostTier | None = None
     latency_class: LatencyClass | None = None
     alive: bool = True
+    disabled_reason: str | None = None
     capability_graph_digest: str = ""
 
 
