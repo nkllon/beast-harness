@@ -734,7 +734,11 @@ class MetricsRegistry:
             turn_dur = "beast_harness_driver_turn_duration_seconds"
             lines.append(f"# HELP {turn_dur} Completed driver turn duration in seconds.")
             lines.append(f"# TYPE {turn_dur} histogram")
-            for (endpoint, status), series in sorted(self._driver_turn_durations.items()):
+            turns = {
+                (ep, "finished"): _HistogramSeries(buckets=_TURN_DURATION_BUCKETS)
+                for ep in self._sessions_active
+            } | self._driver_turn_durations
+            for (endpoint, status), series in sorted(turns.items()):
                 for upper, cnt in zip(series.buckets, series.counts, strict=True):
                     lbl = _format_labels(
                         (("endpoint", endpoint), ("status", status), ("le", f"{upper:g}"))

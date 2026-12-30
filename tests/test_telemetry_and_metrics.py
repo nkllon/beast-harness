@@ -876,9 +876,14 @@ def test_failure_counters_start_at_zero_and_then_count() -> None:
     claude, agy = _classify_claude_stderr_retry, _classify_agy_error
     for reason in ("timeout", claude("429")[0], claude("529")[0], agy("429")[0], agy("529")[0]):
         assert retry % (reason, 0) in text
+    done = RunState.FINISHED.value
+    turns = f'driver_turn_duration_seconds_count{{endpoint="kiro-cli",status="{done}"}} %d\n'
+    assert turns % 0 in text
 
+    metrics.observe_driver_turn(endpoint="kiro-cli", status=done, duration_seconds=3.0)
     metrics.inc_worktree_fetch(result="error", reason="git_error")
     metrics.inc_driver_retry(endpoint="kiro-cli", reason="timeout")
     text = metrics.render_prometheus_text()
     assert fetch % ("git_error", 1) in text and fetch % ("git_error", 0) not in text
     assert retry % ("timeout", 1) in text and retry % ("timeout", 0) not in text
+    assert turns % 1 in text and turns % 0 not in text
