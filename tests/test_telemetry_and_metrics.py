@@ -16,15 +16,20 @@ from typing import Any
 import httpx
 import pytest
 
-from beast_harness.drivers.antigravity_driver import AntigravitySdkDriver
-from beast_harness.drivers.claude_driver import ClaudeSdkDriver
+from beast_harness.drivers.antigravity_driver import AntigravitySdkDriver, _classify_agy_error
+from beast_harness.drivers.claude_driver import ClaudeSdkDriver, _classify_claude_stderr_retry
 from beast_harness.ledger import SessionLedger
 from beast_harness.mcp_server import build_mcp_server, build_streamable_http_app
-from beast_harness.ref_verifier import PublishedRefVerifier, _sanitize_git_stderr
+from beast_harness.ref_verifier import (
+    PublishedRefVerifier,
+    _classify_git_error,
+    _sanitize_git_stderr,
+)
 from beast_harness.secrets import EnvSecretProvider
 from beast_harness.substrate import HarnessSubstrate
 from beast_harness.telemetry import (
     METRICS,
+    MetricsRegistry,
     flush_spans,
     render_prometheus_metrics,
     sanitize_attributes,
@@ -238,7 +243,7 @@ async def test_antigravity_background_timeout_enforced_fail_closed(
     assert res.state == RunState.ERROR
     assert res.driver_phase == "timed_out"
     assert res.error_detail is not None and "timed out" in res.error_detail.lower()
-    assert 'beast_harness_driver_retries_total{endpoint="antigravity-sdk",reason="timeout"}' in (
+    assert 'beast_harness_driver_retries_total{endpoint="antigravity-sdk",reason="timeout"} 1' in (
         render_prometheus_metrics()
     )
 
@@ -343,10 +348,10 @@ async def test_claude_background_timeout_and_live_429_diagnostics(
     assert "sk-ant-secret-xyz" not in final.error_detail
     metrics = render_prometheus_metrics()
     assert (
-        'beast_harness_driver_retries_total{endpoint="claude-sdk",reason="rate_limit_429"}'
+        'beast_harness_driver_retries_total{endpoint="claude-sdk",reason="rate_limit_429"} 1'
         in metrics
     )
-    assert 'beast_harness_driver_retries_total{endpoint="claude-sdk",reason="timeout"}' in metrics
+    assert 'beast_harness_driver_retries_total{endpoint="claude-sdk",reason="timeout"} 1' in metrics
 
 
 @pytest.mark.asyncio
@@ -853,3 +858,27 @@ async def test_claude_force_close_kills_surviving_descendant_after_leader_exits(
             break
         await asyncio.sleep(0.05)
     assert alive is False, f"Descendant PID {child_pid} survived force_close()"
+
+
+def test_failure_counters_start_at_zero_and_then_count() -> None:
+    """The first failure after a restart must be an increase from 0, not a new series (#45)."""
+    metrics = MetricsRegistry()
+    metrics.register_endpoint("kiro-cli")
+    text = metrics.render_prometheus_text()
+    fetch = 'beast_harness_worktree_fetch_total{result="error",reason="%s"} %d\n'
+    retry = 'beast_harness_driver_retries_total{endpoint="kiro-cli",reason="%s"} %d\n'
+    reasons = {
+        _classify_git_error(stderr)
+        for stderr in ("401", "not our ref", "x.lock", "bad object", "anything else")
+    }
+    for reason in reasons | {"timeout", "os_error"}:
+        assert fetch % (reason, 0) in text
+    claude, agy = _classify_claude_stderr_retry, _classify_agy_error
+    for reason in ("timeout", claude("429")[0], claude("529")[0], agy("429")[0], agy("529")[0]):
+        assert retry % (reason, 0) in text
+
+    metrics.inc_worktree_fetch(result="error", reason="git_error")
+    metrics.inc_driver_retry(endpoint="kiro-cli", reason="timeout")
+    text = metrics.render_prometheus_text()
+    assert fetch % ("git_error", 1) in text and fetch % ("git_error", 0) not in text
+    assert retry % ("timeout", 1) in text and retry % ("timeout", 0) not in text

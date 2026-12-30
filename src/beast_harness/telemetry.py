@@ -458,6 +458,18 @@ class _HistogramSeries:
                 self.counts[idx] += 1
 
 
+# Failures that alarms watch are shown as 0 from the start: a counter that only appears with its
+# first failure starts at 1, and `increase(...) > 0` never sees that one (#45).
+_FETCH_ERROR_REASONS = (
+    "timeout",
+    "os_error",
+    "auth_failed",
+    "ref_not_found",
+    "lock_contention",
+    "corrupt_cache",
+    "git_error",
+)
+_DRIVER_RETRY_REASONS = ("timeout", "rate_limit_429", "overloaded_529")
 _REVIEW_REFUSAL_REASONS = (
     "missing_pr",
     "pr_mismatch",
@@ -692,7 +704,8 @@ class MetricsRegistry:
                 "Total git worktree fetch attempts by result and reason."
             )
             lines.append("# TYPE beast_harness_worktree_fetch_total counter")
-            for (result, reason), count in sorted(self._worktree_fetches.items()):
+            fetches = {("error", rsn): 0 for rsn in _FETCH_ERROR_REASONS} | self._worktree_fetches
+            for (result, reason), count in sorted(fetches.items()):
                 lbl = _format_labels((("result", result), ("reason", reason)))
                 lines.append(f"beast_harness_worktree_fetch_total{lbl} {count}")
 
@@ -740,7 +753,8 @@ class MetricsRegistry:
                 "Driver retries, timeouts, and stalls by endpoint and reason."
             )
             lines.append("# TYPE beast_harness_driver_retries_total counter")
-            for (endpoint, reason), count in sorted(self._driver_retries.items()):
+            zeros = {(ep, rsn): 0 for ep in self._sessions_active for rsn in _DRIVER_RETRY_REASONS}
+            for (endpoint, reason), count in sorted((zeros | self._driver_retries).items()):
                 lbl = _format_labels((("endpoint", endpoint), ("reason", reason)))
                 lines.append(f"beast_harness_driver_retries_total{lbl} {count}")
             lines.extend(self._review_lines())
