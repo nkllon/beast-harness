@@ -37,6 +37,50 @@ _OBSERVE_GUARDRAIL = (
 
 _DEFAULT_ANTIGRAVITY_MODEL = "gemini-3.8-flash"
 _DEFAULT_ANTIGRAVITY_TURN_TIMEOUT_SECONDS = 300.0
+# Default hard cap calibrated from p95 (=101) of finished antigravity-sdk sessions (#46).
+_DEFAULT_ANTIGRAVITY_MAX_TOOL_CALLS = 100
+_MAX_ANTIGRAVITY_TOOL_CALLS = 500
+_DEFAULT_STOP_CLEANUP_TIMEOUT_SECONDS = 5.0
+
+
+class _ToolCallLimitError(Exception):
+    """Raised internally when a turn exceeds its configured max_tool_calls cap."""
+
+    def __init__(self, *, tool_calls: int, limit: int) -> None:
+        self.tool_calls = tool_calls
+        self.limit = limit
+        super().__init__(f"tool_call_limit ({tool_calls}/{limit})")
+
+
+def _resolve_model_name(facets: dict[str, Any]) -> str:
+    raw = facets.get("model")
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    return _DEFAULT_ANTIGRAVITY_MODEL
+
+
+def _resolve_max_tool_calls(facets: dict[str, Any]) -> int:
+    if "max_tool_calls" not in facets or facets["max_tool_calls"] is None:
+        return _DEFAULT_ANTIGRAVITY_MAX_TOOL_CALLS
+    raw = facets["max_tool_calls"]
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        raise CapabilityValidationError(
+            f"max_tool_calls must be an integer between 1 and {_MAX_ANTIGRAVITY_TOOL_CALLS}."
+        )
+    if raw < 1 or raw > _MAX_ANTIGRAVITY_TOOL_CALLS:
+        raise CapabilityValidationError(
+            f"max_tool_calls must be between 1 and {_MAX_ANTIGRAVITY_TOOL_CALLS}, got {raw}."
+        )
+    return raw
+
+
+def _format_tool_budget_suffix(max_tool_calls: int) -> str:
+    warn_at = max(1, int(max_tool_calls * 0.8))
+    return (
+        f"\n\n[TOOL-CALL BUDGET: At most {max_tool_calls} tool calls are permitted in this turn. "
+        f"Synthesize and return your final answer well before reaching {warn_at} tool calls; "
+        f"exceeding {max_tool_calls} aborts the turn with no verdict.]"
+    )
 
 
 def _redact_api_key(text: str, api_key: str | None) -> str:
@@ -135,6 +179,7 @@ class _ActiveAgyRun:
     model: str = _DEFAULT_ANTIGRAVITY_MODEL
     prompt_bytes: int = 0
     turn_timeout_seconds: float = _DEFAULT_ANTIGRAVITY_TURN_TIMEOUT_SECONDS
+    max_tool_calls: int = _DEFAULT_ANTIGRAVITY_MAX_TOOL_CALLS
     step_count: int = 0
     tool_call_count: int = 0
     audit_events: list[dict[str, Any]] = field(default_factory=list)
@@ -151,6 +196,7 @@ class _ActiveAgyRun:
             "last_activity_seconds_ago": round(max(0.0, now - self.last_event_monotonic), 2),
             "prompt_bytes": self.prompt_bytes,
             "turn_timeout_seconds": self.turn_timeout_seconds,
+            "max_tool_calls": self.max_tool_calls,
             "model": self.model,
             "step_count": self.step_count,
             "tool_call_count": self.tool_call_count,
@@ -169,10 +215,12 @@ class AntigravitySdkDriver:
         secrets: SecretProvider | ChainedSecretProvider,
         state_root: Path,
         secret_key_name: str = "GEMINI_API_KEY",
+        stop_cleanup_timeout_seconds: float = _DEFAULT_STOP_CLEANUP_TIMEOUT_SECONDS,
     ) -> None:
         self._secrets = ensure_chained_secret_provider(secrets)
         self._state_root = Path(state_root)
         self._secret_key_name = secret_key_name
+        self._stop_cleanup_timeout_seconds = max(0.01, float(stop_cleanup_timeout_seconds))
         self._active_runs: dict[str, _ActiveAgyRun] = {}
         self._completed_runs: dict[str, DriverRunResult] = {}
         self._resolved_conv_ids: dict[str, str] = {}
@@ -196,6 +244,9 @@ class AntigravitySdkDriver:
         str_schema = json.dumps({"type": "string", "minLength": 1})
         bool_schema = json.dumps({"type": "boolean"})
         timeout_schema = json.dumps({"type": "number", "minimum": 1.0, "maximum": 3600.0})
+        max_tools_schema = json.dumps(
+            {"type": "integer", "minimum": 1, "maximum": _MAX_ANTIGRAVITY_TOOL_CALLS}
+        )
         ttl = f"""\
 @prefix bh: <{BH_NS}> .
 @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
@@ -253,6 +304,12 @@ class AntigravitySdkDriver:
         bh:forCapability bh:RepoFreePrompt ;
         bh:facetKey "turn_timeout_seconds" ;
         bh:inputJsonSchema '{timeout_schema}'
+    ] ;
+    bh:supportsFacet [
+        a bh:CapabilityFacetContract ;
+        bh:forCapability bh:RepoFreePrompt ;
+        bh:facetKey "max_tool_calls" ;
+        bh:inputJsonSchema '{max_tools_schema}'
     ] .
 """
         return [ttl]
@@ -320,14 +377,13 @@ class AntigravitySdkDriver:
         ):
             response_schema = _json_schema_to_pydantic_model(facets["structured_output_schema"])
 
-        explicit_model = facets.get("model")
+        resolved_model = _resolve_model_name(facets)
         models_list: list[Any] | None = None
         if "thinking_effort" in facets and resolved_key:
-            model_name = str(explicit_model or _DEFAULT_ANTIGRAVITY_MODEL)
             level = agy.ThinkingLevel(str(facets["thinking_effort"]))
             models_list = [
                 agy.ModelTarget(
-                    name=model_name,
+                    name=resolved_model,
                     types=[agy.ModelType.TEXT],
                     endpoint=agy.GeminiAPIEndpoint(
                         api_key=resolved_key,
@@ -350,8 +406,8 @@ class AntigravitySdkDriver:
             cfg_kwargs["app_data_dir"] = str(Path(app_data_dir).resolve())
         if models_list is not None:
             cfg_kwargs["models"] = models_list
-        elif explicit_model:
-            cfg_kwargs["model"] = str(explicit_model)
+        else:
+            cfg_kwargs["model"] = resolved_model
         if resolved_key:
             cfg_kwargs["api_key"] = resolved_key
 
@@ -433,9 +489,11 @@ class AntigravitySdkDriver:
         timeout_s = float(
             facets.get("turn_timeout_seconds") or _DEFAULT_ANTIGRAVITY_TURN_TIMEOUT_SECONDS
         )
-        model_name = str(facets.get("model") or _DEFAULT_ANTIGRAVITY_MODEL)
+        max_tool_calls = _resolve_max_tool_calls(facets)
+        model_name = _resolve_model_name(facets)
         prompt_bytes = len(prompt.encode("utf-8"))
         started = time.monotonic()
+        cleanup_timeout_s = self._stop_cleanup_timeout_seconds
 
         async def _run_turn() -> DriverRunResult:
             try:
@@ -461,6 +519,7 @@ class AntigravitySdkDriver:
                     "prompt_bytes": prompt_bytes,
                     "estimated_tokens": max(1, prompt_bytes // 4),
                     "turn_timeout_seconds": timeout_s,
+                    "max_tool_calls": max_tool_calls,
                 },
             ) as span:
                 try:
@@ -478,12 +537,27 @@ class AntigravitySdkDriver:
                         api_key=api_key,
                     )
 
+                    async def _run_bounded_cleanup(
+                        coro: Any, *, timeout: float = cleanup_timeout_s
+                    ) -> None:
+                        cleanup_task = asyncio.create_task(coro)
+                        c_done, _ = await asyncio.wait({cleanup_task}, timeout=timeout)
+                        if not c_done:
+                            cleanup_task.cancel()
+                            with contextlib.suppress(Exception):
+                                await asyncio.wait({cleanup_task}, timeout=min(1.0, timeout))
+                        else:
+                            with contextlib.suppress(Exception):
+                                cleanup_task.result()
+
                     async def _execute_chat() -> tuple[str, dict[str, Any] | None, str]:
-                        async with agy.Agent(config=cfg) as agent:
+                        agent = agy.Agent(config=cfg)
+                        entered = await agent.__aenter__()
+                        try:
                             if holder:
                                 holder[0].phase = "awaiting_model"
                                 holder[0].last_event_monotonic = time.monotonic()
-                            response = await agent.chat(prompt)
+                            response = await entered.chat(prompt)
                             if holder:
                                 holder[0].response = response
 
@@ -508,6 +582,17 @@ class AntigravitySdkDriver:
                                                     "name": str(tname),
                                                 }
                                             )
+                                            if holder[0].tool_call_count > max_tool_calls:
+                                                if hasattr(response, "cancel"):
+                                                    with contextlib.suppress(Exception):
+                                                        await _run_bounded_cleanup(
+                                                            response.cancel(),
+                                                            timeout=cleanup_timeout_s,
+                                                        )
+                                                raise _ToolCallLimitError(
+                                                    tool_calls=holder[0].tool_call_count,
+                                                    limit=max_tool_calls,
+                                                )
                                     else:
                                         is_thought = bool(getattr(chunk, "is_thought", False))
                                         if holder:
@@ -541,7 +626,7 @@ class AntigravitySdkDriver:
                                 elif isinstance(parsed, dict):
                                     structured = parsed
 
-                            real_cid = getattr(agent, "conversation_id", None)
+                            real_cid = getattr(entered, "conversation_id", None)
                             native_id = (
                                 real_cid.strip()
                                 if isinstance(real_cid, str) and real_cid.strip()
@@ -550,17 +635,12 @@ class AntigravitySdkDriver:
                             if holder and isinstance(real_cid, str) and real_cid.strip():
                                 holder[0].real_conv_id = real_cid.strip()
                             return text, structured, native_id
-
-                    async def _run_bounded_cleanup(coro: Any, *, timeout: float = 5.0) -> None:
-                        cleanup_task = asyncio.create_task(coro)
-                        c_done, _ = await asyncio.wait({cleanup_task}, timeout=timeout)
-                        if not c_done:
-                            cleanup_task.cancel()
+                        finally:
                             with contextlib.suppress(Exception):
-                                await asyncio.wait({cleanup_task}, timeout=1.0)
-                        else:
-                            with contextlib.suppress(Exception):
-                                cleanup_task.result()
+                                await _run_bounded_cleanup(
+                                    agent.__aexit__(None, None, None),
+                                    timeout=cleanup_timeout_s,
+                                )
 
                     chat_task = asyncio.create_task(_execute_chat())
                     try:
@@ -615,6 +695,48 @@ class AntigravitySdkDriver:
                         trace_id=trace_id,
                         driver_phase="completed",
                         driver_diagnostics=holder[0].build_diagnostics() if holder else {},
+                    )
+                except _ToolCallLimitError as exc:
+                    elapsed = round(max(0.0, time.monotonic() - started), 2)
+                    if holder:
+                        holder[0].phase = "tool_call_limit"
+                    METRICS.inc_driver_tool_call_limit(endpoint="antigravity-sdk")
+                    METRICS.observe_driver_turn(
+                        endpoint="antigravity-sdk",
+                        status=RunState.ERROR.value,
+                        duration_seconds=elapsed,
+                    )
+                    span.set_attribute("tool_call_limit_hit", True)
+                    span.add_event(
+                        "driver_tool_call_limit",
+                        {
+                            "duration_seconds": elapsed,
+                            "tool_call_count": exc.tool_calls,
+                            "max_tool_calls": exc.limit,
+                        },
+                    )
+                    span.set_error("ToolCallLimitError", "tool_call_limit")
+                    native_id = (
+                        (holder[0].real_conv_id if holder else None)
+                        or resume_conv_id
+                        or provisional_id
+                    )
+                    diag = holder[0].build_diagnostics() if holder else {}
+                    return DriverRunResult(
+                        native_agent_id=native_id,
+                        run_id=run_id,
+                        state=RunState.ERROR,
+                        answer=None,
+                        structured_output=None,
+                        audit_events=list(holder[0].audit_events) if holder else [],
+                        error_detail=(
+                            f"AntigravitySdkDriver turn {run_id!r} stopped: tool_call_limit "
+                            f"({exc.tool_calls}/{exc.limit} tool calls, elapsed={elapsed}s). "
+                            "Review incomplete; no verdict produced."
+                        ),
+                        trace_id=trace_id,
+                        driver_phase="tool_call_limit",
+                        driver_diagnostics=diag,
                     )
                 except TimeoutError:
                     elapsed = round(max(0.0, time.monotonic() - started), 2)
@@ -727,6 +849,7 @@ class AntigravitySdkDriver:
             model=model_name,
             prompt_bytes=prompt_bytes,
             turn_timeout_seconds=timeout_s,
+            max_tool_calls=max_tool_calls,
             trace_id=trace_id,
         )
         holder.append(active)
@@ -765,9 +888,11 @@ class AntigravitySdkDriver:
         provisional_id = f"agy-{uuid.uuid4().hex[:12]}"
         run_id = f"{provisional_id}-run-1"
         ws_path = repo_ref.local_worktree_path if repo_ref is not None else None
+        max_tool_calls = _resolve_max_tool_calls(facets)
         effective_prompt = f"{prompt}{_format_repo_context_suffix(repo_ref)}"
         if posture == ExecutionPosture.OBSERVE_ONLY or independent_review:
             effective_prompt = f"{effective_prompt}{_OBSERVE_GUARDRAIL}"
+        effective_prompt = f"{effective_prompt}{_format_tool_budget_suffix(max_tool_calls)}"
 
         save_dir = self._state_root / provisional_id
         active = self._spawn_turn(
@@ -819,11 +944,13 @@ class AntigravitySdkDriver:
             await self._finalize_active(active)
 
         merged_facets = {**session.facets, **facets}
+        max_tool_calls = _resolve_max_tool_calls(merged_facets)
         effective_prompt = (
             f"{prompt}{_OBSERVE_GUARDRAIL}"
             if session.posture == ExecutionPosture.OBSERVE_ONLY
             else prompt
         )
+        effective_prompt = f"{effective_prompt}{_format_tool_budget_suffix(max_tool_calls)}"
         resume_conv_id = self._resolved_conv_ids.get(
             session.native_agent_id,
             session.native_agent_id,

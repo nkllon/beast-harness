@@ -480,6 +480,7 @@ class MetricsRegistry:
         self._sessions_active: dict[str, int] = {}
         self._driver_turn_durations: dict[tuple[str, str], _HistogramSeries] = {}
         self._driver_retries: dict[tuple[str, str], int] = {}
+        self._driver_tool_call_limits: dict[str, int] = {}
         self._review_tokens: dict[tuple[str, str, str], int] = {}
         self._review_credits: dict[tuple[str, str], float] = {}
         self._review_tool_calls: dict[tuple[str, str], int] = {}
@@ -512,6 +513,7 @@ class MetricsRegistry:
             self._sessions_active.clear()
             self._driver_turn_durations.clear()
             self._driver_retries.clear()
+            self._driver_tool_call_limits.clear()
             self._review_tokens.clear()
             self._review_credits.clear()
             self._review_tool_calls.clear()
@@ -529,6 +531,7 @@ class MetricsRegistry:
             return
         with self._lock:
             self._sessions_active.setdefault(cleaned, 0)
+            self._driver_tool_call_limits.setdefault(cleaned, 0)
 
     def inc_worktree_fetch(
         self, *, result: str, reason: str, duration_seconds: float | None = None
@@ -573,6 +576,11 @@ class MetricsRegistry:
         with self._lock:
             key = (ep, rsn)
             self._driver_retries[key] = self._driver_retries.get(key, 0) + 1
+
+    def inc_driver_tool_call_limit(self, *, endpoint: str) -> None:
+        ep = (endpoint or "unknown").strip()
+        with self._lock:
+            self._driver_tool_call_limits[ep] = self._driver_tool_call_limits.get(ep, 0) + 1
 
     def record_review_usage(self, *, endpoint: str, model: str, usage: Mapping[str, Any]) -> None:
         """Add one finished review session's normalized usage (beast_harness.usage, #14)."""
@@ -743,6 +751,15 @@ class MetricsRegistry:
             for (endpoint, reason), count in sorted(self._driver_retries.items()):
                 lbl = _format_labels((("endpoint", endpoint), ("reason", reason)))
                 lines.append(f"beast_harness_driver_retries_total{lbl} {count}")
+
+            lines.append(
+                "# HELP beast_harness_driver_tool_call_limit_total "
+                "Driver turns aborted because they exceeded max_tool_calls (#46)."
+            )
+            lines.append("# TYPE beast_harness_driver_tool_call_limit_total counter")
+            for endpoint, count in sorted(self._driver_tool_call_limits.items()):
+                lbl = _format_labels((("endpoint", endpoint),))
+                lines.append(f"beast_harness_driver_tool_call_limit_total{lbl} {count}")
             lines.extend(self._review_lines())
             collectors = list(self._collectors.items())
 

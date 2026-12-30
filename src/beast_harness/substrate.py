@@ -76,6 +76,31 @@ def _supports_repo_mount(ep: EndpointDescriptor) -> bool:
     return bool(_REPO_MOUNT_CAPS.intersection(ep.capabilities))
 
 
+def parse_disabled_endpoints(raw: str | None) -> dict[str, str]:
+    """Parse BEAST_HARNESS_DISABLED_ENDPOINTS into ``{endpoint_id: reason}``.
+
+    Syntax: comma-separated ``endpoint_id`` or ``endpoint_id:reason`` entries, e.g.
+    ``antigravity-sdk:monthly spend cap reached,kiro-cli``.
+    """
+    result: dict[str, str] = {}
+    if not raw or not raw.strip():
+        return result
+    for entry in raw.split(","):
+        cleaned = entry.strip()
+        if not cleaned:
+            continue
+        if ":" in cleaned:
+            ep_id, reason = cleaned.split(":", 1)
+            ep_id = ep_id.strip()
+            reason = reason.strip() or "disabled by operator"
+        else:
+            ep_id = cleaned
+            reason = "disabled by operator"
+        if ep_id:
+            result[ep_id] = reason
+    return result
+
+
 class HarnessSubstrate:
     def __init__(
         self,
@@ -91,6 +116,7 @@ class HarnessSubstrate:
         state_root: Path | None = None,
         review_budget: ReviewBudgetGate | None = None,
         verdict_poster: ReviewPoster | None = None,
+        disabled_endpoints: Mapping[str, str] | None = None,
     ) -> None:
         self._ledger = ledger
         # Spend/round caps for independent reviews (#14). Always present (fail closed): a
@@ -113,6 +139,11 @@ class HarnessSubstrate:
         # Operator-applied allowlist of local driver ids (None = every registered driver).
         # Only an operator reconcile against the active ModelOps deployment model sets it.
         self._enabled_driver_ids: frozenset[str] | None = None
+        self._disabled_endpoints: dict[str, str] = {
+            str(k).strip(): (str(v).strip() or "disabled by operator")
+            for k, v in (disabled_endpoints or {}).items()
+            if str(k).strip()
+        }
         self.peer_registry = peer_registry
         if peer_registry is not None:
             METRICS.register_collector("interactive_peers", peer_registry.prometheus_lines)
@@ -151,6 +182,11 @@ class HarnessSubstrate:
                     local_endpoint_ids.add(ep.endpoint_id)
                     if not enabled:
                         continue
+                    disabled_reason = self._disabled_reason_for(ep.endpoint_id, drv.driver_id)
+                    if disabled_reason is not None:
+                        ep = ep.model_copy(
+                            update={"alive": False, "disabled_reason": disabled_reason}
+                        )
                     normalized = self._normalize_trust_tier(ep)
                     endpoints_by_id[normalized.endpoint_id] = normalized
 
@@ -171,7 +207,24 @@ class HarnessSubstrate:
     def _driver_enabled(self, driver_id: str) -> bool:
         return self._enabled_driver_ids is None or driver_id in self._enabled_driver_ids
 
+    def _disabled_reason_for(self, endpoint_id: str, driver_id: str | None = None) -> str | None:
+        if endpoint_id in self._disabled_endpoints:
+            return self._disabled_endpoints[endpoint_id]
+        if driver_id is not None and driver_id in self._disabled_endpoints:
+            return self._disabled_endpoints[driver_id]
+        return None
+
+    @property
+    def disabled_endpoints(self) -> dict[str, str]:
+        return dict(self._disabled_endpoints)
+
     def _require_followup_driver_enabled(self, session: SessionRecord) -> None:
+        endpoint_id = getattr(session, "endpoint_id", None) or session.driver_id
+        disabled_reason = self._disabled_reason_for(endpoint_id, session.driver_id)
+        if disabled_reason is not None:
+            raise CapabilityValidationError(
+                f"Endpoint {endpoint_id!r} is disabled: {disabled_reason}"
+            )
         if session.driver_id != getattr(self._beast_peer_driver, "driver_id", None) and not (
             self._driver_enabled(session.driver_id)
         ):
@@ -266,6 +319,11 @@ class HarnessSubstrate:
         )
 
         if target_endpoint_id is not None:
+            disabled_reason = self._disabled_reason_for(target_endpoint_id)
+            if disabled_reason is not None:
+                raise CapabilityValidationError(
+                    f"Endpoint {target_endpoint_id!r} is disabled: {disabled_reason}"
+                )
             matched = [ep for ep in all_eps if ep.endpoint_id == target_endpoint_id]
             if not matched:
                 raise NoMatchingEndpointError(
@@ -273,6 +331,10 @@ class HarnessSubstrate:
                     "live/registered endpoints."
                 )
             endpoint = matched[0]
+            if endpoint.disabled_reason is not None:
+                raise CapabilityValidationError(
+                    f"Endpoint {endpoint.endpoint_id!r} is disabled: {endpoint.disabled_reason}"
+                )
             if repo_url is not None and not _supports_repo_mount(endpoint):
                 raise CapabilityValidationError(
                     f"Endpoint {endpoint.endpoint_id!r} does not support repository mounting "
@@ -917,4 +979,7 @@ def create_default_substrate(
         admitted_capability_digests=effective_admitted,
         secrets=effective_secrets,
         state_root=root,
+        disabled_endpoints=parse_disabled_endpoints(
+            env_source.get("BEAST_HARNESS_DISABLED_ENDPOINTS", "")
+        ),
     )
